@@ -136,6 +136,40 @@ fn assert_locked(e: &CmdError) {
     assert!(!e.message.is_empty() && e.message.len() < 500);
 }
 
+/// `since` of a record: an RFC 3339 UTC timestamp, `2026-11-27T10:00:00Z` with an optional fraction.
+fn assert_rfc3339_utc(since: &str) {
+    let b = since.as_bytes();
+    let digits = |from: usize, to: usize| (from..to).all(|i| b.get(i).is_some_and(u8::is_ascii_digit));
+    let num = |from: usize, to: usize| since.get(from..to).and_then(|t| t.parse::<u32>().ok()).unwrap_or(u32::MAX);
+    let shape = digits(0, 4)
+        && b.get(4) == Some(&b'-')
+        && digits(5, 7)
+        && b.get(7) == Some(&b'-')
+        && digits(8, 10)
+        && b.get(10) == Some(&b'T')
+        && digits(11, 13)
+        && b.get(13) == Some(&b':')
+        && digits(14, 16)
+        && b.get(16) == Some(&b':')
+        && digits(17, 19);
+    let rest = since.get(19..).unwrap_or("");
+    let tail = rest == "Z"
+        || rest.strip_prefix('.').and_then(|f| f.strip_suffix('Z')).is_some_and(|f| !f.is_empty() && f.bytes().all(|c| c.is_ascii_digit()));
+    assert!(shape && tail, "not an RFC 3339 UTC timestamp: {since:?}");
+    assert!(
+        (1..=12).contains(&num(5, 7)) && (1..=31).contains(&num(8, 10)) && num(11, 13) < 24 && num(14, 16) < 60 && num(17, 19) <= 60,
+        "{since:?}"
+    );
+}
+
+/// What a live (or killed) holder wrote: kind of process, pid and a valid start time.
+fn assert_record_of(ws: &Path, pid: u32) {
+    let record = Holder::parse(&std::fs::read(ws.join(".local/lock.json")).unwrap());
+    assert_eq!(record.pid, Some(pid));
+    assert!(matches!(record.process.as_deref(), Some("app" | "cli" | "mcp")), "{record:?}");
+    assert_rfc3339_utc(record.since.as_deref().unwrap_or_else(|| panic!("a record names when the holder started: {record:?}")));
+}
+
 fn holder_pid(e: &CmdError) -> Option<u64> {
     e.details.get("holder")?.get("pid")?.as_u64()
 }
@@ -169,6 +203,7 @@ fn at_l0_11_a_a_second_process_waits_then_is_refused_while_a_command_holds_the_l
     let (mut child, ready, go) = hold_job(&fx, "pages/child.md", "from the child");
     wait_for(&mut child, &ready);
 
+    assert_record_of(&fx.ws, child.id());
     let h0 = full_state(&fx.ws);
     let local0 = local_files(&fx.ws);
     let e = s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")])).unwrap_err();
@@ -325,9 +360,9 @@ fn the_read_only_and_root_gates_come_before_the_lock() {
     drop(guard);
 }
 
-/// `recovery` is absent (R1: `null`, R2: the key is left out).
+/// `recovery` is absent: the key is left out (commands.md 2: only when a journal was found).
 fn no_recovery(opened: &Value) -> bool {
-    opened.get("recovery").is_none_or(Value::is_null)
+    opened.get("recovery").is_none()
 }
 
 // ADR 0008 #3 (spec gate-1.5): the open tries the lock once and never recovers without it; the
@@ -363,9 +398,9 @@ fn a_read_write_open_never_recovers_while_another_process_holds_the_lock() {
     drop(guard);
     s.set_lock_wait(LONG);
     write_ok(&mut s, &[("pages/z.md", "z")]);
-    let mut expect = r.before.clone();
+    let mut expect = r.after.clone();
     expect.insert("pages/z.md".to_string(), b"z".to_vec());
-    assert_eq!(content(&fx.ws), expect, "the next mutating command recovers first (back to before), then writes");
+    assert_eq!(content(&fx.ws), expect, "the next mutating command recovers first (forward to after), then writes");
     assert!(journal_files(&fx.ws).is_empty());
 }
 
@@ -416,9 +451,7 @@ fn at_l0_11_b_a_lock_left_by_a_killed_process_is_detected_and_cleared_on_open() 
     child.0.wait().unwrap();
     assert!(record_left(&fx.ws), "a killed holder leaves a trace");
     // The result of the open only says that a stale lock was cleared; who left it is on disk.
-    let left = Holder::parse(&std::fs::read(fx.ws.join(".local/lock.json")).unwrap());
-    assert_eq!(left.pid, Some(child.id()));
-    assert!(left.process.is_some(), "the record names the process kind");
+    assert_record_of(&fx.ws, child.id());
 
     let mut s = bare_session();
     s.set_lock_wait(LONG);
@@ -441,21 +474,23 @@ fn plant_stale(ws: &Path, record: &str) {
 const DEAD: &str = "{\"process\": \"cli\", \"pid\": 4242, \"host\": null, \"since\": \"2026-11-27T10:00:00Z\"}\n";
 
 #[test]
-fn a_stale_lock_with_a_journal_is_rolled_back_under_the_lock() {
+fn a_stale_lock_with_a_journal_is_replayed_under_the_lock() {
     let r = reference();
-    // Every target is in the "after" state and the head is still there.
-    let fx = crashed(&r, r.c - 1);
-    assert_eq!(content(&fx.ws), r.after, "the planted state is the one after");
+    // The commit point was passed and two targets were applied when the holder died.
+    let fx = crashed(&r, r.h + 2);
+    assert_ne!(content(&fx.ws), r.after, "the planted state is half applied");
     plant_stale(&fx.ws, DEAD);
 
     let mut s = bare_session();
     s.set_lock_wait(LONG);
     let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
     assert_eq!(opened["staleLock"], json!(true));
-    assert_eq!(opened["recovery"]["state"], json!("rolled_back"));
-    assert_eq!(content(&fx.ws), r.before);
+    assert_eq!(opened["recovery"]["failed"], json!([]));
+    assert!(opened["recovery"]["replayed"].as_u64().is_some_and(|n| n > 0), "{opened}");
+    assert_eq!(content(&fx.ws), r.after, "the journal is replayed forward");
     assert!(!record_left(&fx.ws));
-    assert!(journal_files(&fx.ws).is_empty(), "no head and no blob remain");
+    assert!(journal_files(&fx.ws).is_empty(), "no journal and no temporary remain");
+    assert!(leftovers(&fx.ws).is_empty());
 }
 
 #[test]
@@ -473,32 +508,20 @@ fn a_stale_record_naming_a_live_pid_is_still_stale() {
 #[test]
 fn a_mutating_command_clears_a_stale_lock_and_recovers_first() {
     let r = reference();
-    let planted = crashed(&r, r.c - 1);
-    assert_eq!(content(&planted.ws), r.after);
+    let planted = crashed(&r, r.h + 2);
+    assert_ne!(content(&planted.ws), r.after, "half applied, the journal and the temporaries still there");
 
     let fx = clone_fixture(&r.base);
     let mut s = session_waiting(&fx, LONG);
-    // The state of a crashed commit appears under the open session: the "after" files, the
-    // journal and a record left by a holder that died.
-    for (path, bytes) in &r.after {
-        let p = fx.ws.join(path);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, bytes).unwrap();
-    }
-    for path in r.before.keys().filter(|p| !r.after.contains_key(*p)) {
-        std::fs::remove_file(fx.ws.join(path)).unwrap();
-    }
-    for rel in journal_files(&planted.ws) {
-        let to = fx.ws.join(&rel);
-        std::fs::create_dir_all(to.parent().unwrap()).unwrap();
-        std::fs::copy(planted.ws.join(&rel), to).unwrap();
-    }
+    // The state of a crashed commit appears under the open session: half-applied targets, the
+    // temporaries, the journal and a record left by a holder that died.
+    copy_state(&planted, &fx);
     plant_stale(&fx.ws, DEAD);
 
     write_ok(&mut s, &[("pages/x.md", "x")]);
-    let mut expect = r.before.clone();
+    let mut expect = r.after.clone();
     expect.insert("pages/x.md".to_string(), b"x".to_vec());
-    assert_eq!(content(&fx.ws), expect, "recovered to the state before, then the command's own change");
+    assert_eq!(content(&fx.ws), expect, "recovered forward to the state after, then the command's own change");
     assert!(!record_left(&fx.ws));
     assert!(journal_files(&fx.ws).is_empty());
 }
