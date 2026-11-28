@@ -24,7 +24,12 @@ impl<'a> Ctx<'a> {
             return Ok(v.clone());
         }
         match self.session.files() {
-            Some(f) => Ok(f.read(path)?),
+            Some(f) => {
+                let bytes = f.read(path)?;
+                // What the commit's hash check compares against (ADR 0008 #4).
+                self.session.note_seen(path, bytes.as_deref());
+                Ok(bytes)
+            }
             None => Err(no_workspace()),
         }
     }

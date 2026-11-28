@@ -6,13 +6,13 @@ use std::time::Duration;
 
 use notecraft_model::{GenError, Settings, Workspace as Model};
 use notecraft_store::{
-    CorruptReason, JOURNAL_HEAD, Journal, LockError, OpenMode, Project, ReadOnlyReason, RelPath, StoreError, Workspace, format_created,
+    CorruptReason, JOURNAL_DIR, Journal, LockError, OpenMode, Project, ReadOnlyReason, StoreError, Swept, Workspace, format_created,
 };
 use serde_json::{Map, Value, json};
 
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::DiskFiles;
-use crate::journal::{Recovery, recover};
+use crate::journal::recover;
 use crate::lock::me;
 use crate::registry::Lifecycle;
 use crate::roots::{Roots, confine};
@@ -117,47 +117,46 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
     let mode = if params.get("readOnly").and_then(Value::as_bool) == Some(true) { OpenMode::ReadOnly } else { OpenMode::ReadWrite };
     let mut workspace = Workspace::open(&project, mode).map_err(store_error)?;
     let writable = writable(session, workspace.dir());
-    let mut recovery = Value::Null;
+    let mut recovery: Option<Value> = None;
     let mut stale_lock = false;
-    let mut may_recover = false;
+    let mut busy = false;
     if workspace.read_only().is_none() && writable {
         // One try, no wait (ADR 0008 #10). The lock comes first: recovery and the sweep run only
         // while it is held (ADR 0007 #7). A busy lock means a live writer whose journal is its
         // own: the workspace opens read-write and the next command recovers under the lock.
         match workspace.lock(&me(session.process()), Duration::ZERO) {
             Ok(guard) => {
-                may_recover = true;
                 stale_lock = guard.stale().is_some();
-                // Roll back an interrupted multi-file command before anything else (ADR 0006 #6).
+                // Replay an interrupted multi-file command forward before anything else
+                // (ADR 0008 #6), then sweep what no journal names.
                 let mut files = DiskFiles(workspace.clone());
-                match recover(&mut files) {
-                    Recovery::Nothing => {
-                        sweep(session.roots(), &workspace);
+                let found = recover(&mut files);
+                if found.failed.is_empty() {
+                    let rolled_back = sweep(session.roots(), &workspace).map_or(0, |s| s.temporaries);
+                    if found.journals > 0 {
+                        recovery = Some(json!({ "replayed": found.replayed, "rolledBack": rolled_back, "failed": [] }));
                     }
-                    Recovery::RolledBack { command, restored } => {
-                        recovery = json!({ "state": "rolled_back", "command": command, "restored": restored });
-                        sweep(session.roots(), &workspace);
-                    }
-                    Recovery::Refused(r) => {
-                        recovery = json!({
-                            "state": "refused",
-                            "reason": r.reason,
-                            "command": r.command,
-                            "paths": r.paths,
-                            "message": r.message,
-                        });
-                        workspace = workspace.with_read_only(ReadOnlyReason::Recovery);
-                    }
+                } else {
+                    recovery = Some(json!({ "replayed": found.replayed, "rolledBack": 0, "failed": found.failed }));
+                    workspace = workspace.with_read_only(ReadOnlyReason::Recovery);
                 }
                 drop(guard);
             }
-            Err(LockError::Held { .. }) => may_recover = true,
+            Err(LockError::Held { .. }) => busy = true,
             // No locks, or no lock file can be made: read-only, nothing written (AT-L0-11-d).
             Err(_) => workspace = workspace.with_read_only(ReadOnlyReason::NoLock),
         }
     }
-    if !may_recover && let Some(command) = pending_head(&workspace) {
-        recovery = json!({ "state": "pending", "command": command });
+    let mut notice = workspace.manifest().notice.clone();
+    if recovery.is_none()
+        && !busy
+        && (workspace.read_only().is_some() || !writable)
+        && let Some(targets) = unapplied(&workspace)
+    {
+        // A handle that may not write never replays (ADR 0008 #11): say what was not applied.
+        recovery = Some(json!({ "replayed": 0, "rolledBack": 0, "failed": targets }));
+        let text = "An interrupted change was not applied: this workspace is open read-only, so its files may be half changed.";
+        notice = Some(notice.map_or_else(|| text.to_string(), |n| format!("{n} {text}")));
     }
     let manifest = workspace.manifest();
     let reason = workspace.read_only().map(|r| r.as_str());
@@ -166,14 +165,18 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
         "name": workspace.name(),
         "path": lossy(workspace.project_dir()),
         "readOnly": reason.is_some(),
-        "notice": manifest.notice,
+        "notice": notice,
         "format": manifest.format,
         "conflicts": [],
-        "recovery": recovery,
         "staleLock": stale_lock,
     });
-    if let (Some(reason), Some(map)) = (reason, result.as_object_mut()) {
-        map.insert("readOnlyReason".to_string(), json!(reason));
+    if let Some(map) = result.as_object_mut() {
+        if let Some(reason) = reason {
+            map.insert("readOnlyReason".to_string(), json!(reason));
+        }
+        if let Some(recovery) = recovery {
+            map.insert("recovery".to_string(), recovery);
+        }
     }
     session.install(Some(Opened { workspace, writable }));
     Ok(result)
@@ -181,20 +184,35 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
 
 /// Removes crash leftovers. Staging folders live in the project folder: it is swept only when
 /// it is inside the write root.
-pub(crate) fn sweep(roots: Option<&Roots>, w: &Workspace) {
+pub(crate) fn sweep(roots: Option<&Roots>, w: &Workspace) -> Option<Swept> {
     let project_writable = roots.is_none_or(|r| confine(w.project_dir(), r.write()).is_ok());
-    let _ = if project_writable { w.sweep() } else { w.sweep_workspace() };
+    if project_writable { w.sweep() } else { w.sweep_workspace() }.ok()
 }
 
-/// For a handle that may not write: `Some(command)` when a journal head exists (the command is
-/// `null` when the head cannot be read or parsed), `None` when there is no head.
-fn pending_head(workspace: &Workspace) -> Option<Value> {
-    let head = RelPath::parse(JOURNAL_HEAD).ok()?;
-    match workspace.read(&head) {
-        Ok(None) => None,
-        Ok(Some(bytes)) => Some(Journal::parse(&bytes).map_or(Value::Null, |j| json!(j.command))),
-        Err(_) => Some(Value::Null),
+/// For a handle that may not write: the targets the journals name (a journal that cannot be
+/// read names itself), at most 1,000; `None` when there is no journal.
+fn unapplied(workspace: &Workspace) -> Option<Vec<String>> {
+    const MAX: usize = 1_000;
+    let journals = match workspace.journals() {
+        Ok(list) if list.is_empty() => return None,
+        Ok(list) => list,
+        Err(_) => return Some(vec![JOURNAL_DIR.to_string()]),
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut listed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for path in &journals {
+        let parsed = workspace.read(path).ok().flatten().and_then(|bytes| Journal::parse(&bytes).ok());
+        let names: Vec<String> = match parsed {
+            Some(j) => j.ops.iter().map(|op| op.path.as_str().to_string()).collect(),
+            None => vec![path.as_str().to_string()],
+        };
+        for name in names {
+            if out.len() < MAX && listed.insert(name.clone()) {
+                out.push(name);
+            }
+        }
     }
+    Some(out)
 }
 
 /// The command error for a store failure (ADR 0005 error table).

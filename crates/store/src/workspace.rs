@@ -9,6 +9,7 @@ use notecraft_model::Workspace as Model;
 
 use crate::count::{self, Counts};
 use crate::error::{CorruptReason, ManifestError, PathError, StoreError, clip};
+use crate::journal::{JOURNAL_DIR, JOURNALS_MAX, is_journal_name, is_reserved};
 use crate::lock::{self, Holder, LockError, WriteLock};
 use crate::manifest::{FormatCheck, MANIFEST_MAX_BYTES, Manifest};
 use crate::path::RelPath;
@@ -248,6 +249,91 @@ impl Workspace {
         }
     }
 
+    /// Writes `bytes` to a new temporary file beside `path` (the parent folders are created),
+    /// flushes it and returns its path. The target is not touched: `rename` puts the temporary
+    /// over it. A target that is a link is refused (a staged save would replace the link, not
+    /// the file it names), and so is a reserved path. A failure leaves no temporary.
+    pub fn stage(&self, path: &RelPath, bytes: &[u8]) -> Result<RelPath, StoreError> {
+        self.writable(path)?;
+        refuse_reserved(path)?;
+        let full = self.confined(path)?;
+        refuse_link(&full, path)?;
+        let (Some(parent), Some(name)) = (full.parent(), full.file_name().and_then(|n| n.to_str())) else {
+            return Err(StoreError::Io { path: path.as_str().to_string(), message: "not a file path".to_string() });
+        };
+        fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
+        let temp_name = craft_atomic::temp_name(name);
+        let temp_full = parent.join(&temp_name);
+        let temp_rel = match path.as_str().rsplit_once('/') {
+            Some((folder, _)) => format!("{folder}/{temp_name}"),
+            None => temp_name.clone(),
+        };
+        let temp = RelPath::parse(&temp_rel).map_err(|e| StoreError::Io { path: clip(path.as_str()), message: format!("no temporary name: {e}") })?;
+        let written = (|| -> io::Result<()> {
+            use std::io::Write;
+            let mut file = craft_atomic::AtomicFs::create_new(&craft_atomic::RealFs, &temp_full, craft_atomic::NewFilePermissions::default())?;
+            file.write_all(bytes)?;
+            craft_atomic::sync_file(&file)
+        })();
+        if let Err(e) = written {
+            let _ = fs::remove_file(&temp_full);
+            return Err(io_error(&temp_full, &e));
+        }
+        Ok(temp)
+    }
+
+    /// Renames the file `from` over `to` (replacing it), then flushes the folder. Both ends stay
+    /// inside the workspace; `from` must be a regular file and `to` neither a link nor reserved.
+    pub fn rename(&self, from: &RelPath, to: &RelPath) -> Result<(), StoreError> {
+        self.writable(to)?;
+        refuse_reserved(from)?;
+        refuse_reserved(to)?;
+        let (src, dst) = (self.confined(from)?, self.confined(to)?);
+        refuse_link(&dst, to)?;
+        match fs::symlink_metadata(&src) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => return Err(StoreError::Io { path: from.as_str().to_string(), message: "not a regular file".to_string() }),
+            Err(e) => return Err(io_error(&src, &e)),
+        }
+        #[cfg(unix)]
+        if fs::metadata(&dst).is_ok_and(|m| m.is_file()) {
+            // As `atomic_write` does: a rename would replace a file the user cannot write.
+            fs::OpenOptions::new().write(true).open(&dst).map_err(|e| io_error(&dst, &e))?;
+        }
+        craft_atomic::retry_rename(craft_atomic::RenameRetry::platform(), || fs::rename(&src, &dst)).map_err(|e| io_error(&dst, &e))?;
+        // Best effort: the rename is done, a failed flush cannot undo it.
+        for dir in [dst.parent(), src.parent().filter(|p| Some(*p) != dst.parent())].into_iter().flatten() {
+            let _ = craft_atomic::AtomicFs::sync_dir(&craft_atomic::RealFs, dir);
+        }
+        Ok(())
+    }
+
+    /// The journals in `.local/journal/`: regular files named `<26-character id>.json`, in name
+    /// order, at most 1,000 (the oldest). Other entries are ignored. Writes nothing.
+    pub fn journals(&self) -> Result<Vec<RelPath>, StoreError> {
+        const SCAN_MAX: usize = 100_000;
+        let local = self.dir.join(crate::journal::LOCAL_DIR);
+        let folder = self.dir.join(JOURNAL_DIR);
+        let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
+        if !real_dir(&local) || !real_dir(&folder) {
+            return Ok(Vec::new());
+        }
+        let entries = fs::read_dir(&folder).map_err(|e| io_error(&folder, &e))?;
+        let mut names: Vec<String> = Vec::new();
+        for entry in entries.take(SCAN_MAX).flatten() {
+            let name = entry.file_name();
+            if let Some(name) = name.to_str()
+                && is_journal_name(name)
+                && entry.file_type().is_ok_and(|t| t.is_file())
+            {
+                names.push(name.to_string());
+            }
+        }
+        names.sort_unstable();
+        names.truncate(JOURNALS_MAX);
+        Ok(names.iter().filter_map(|n| RelPath::parse(&format!("{JOURNAL_DIR}/{n}")).ok()).collect())
+    }
+
     /// Takes the write lock, waiting at most `wait` (`Duration::ZERO`: one try). `me` is written
     /// as the record. A read-only handle gives `LockError::ReadOnly`.
     pub fn lock(&self, me: &Holder, wait: Duration) -> Result<WriteLock, LockError> {
@@ -296,6 +382,26 @@ impl Workspace {
                 Err(e) => return Err(io_error(&full, &e)),
             }
         }
+    }
+}
+
+/// A staged write or rename never targets `.cache/` or `.local/` (ADR 0008 #2).
+fn refuse_reserved(path: &RelPath) -> Result<(), StoreError> {
+    if is_reserved(path.as_str()) {
+        return Err(StoreError::Io { path: clip(path.as_str()), message: "the folder is reserved".to_string() });
+    }
+    Ok(())
+}
+
+/// A link is never replaced by a staged save.
+fn refuse_link(full: &Path, path: &RelPath) -> Result<(), StoreError> {
+    match fs::symlink_metadata(full) {
+        Ok(m) if m.file_type().is_symlink() => {
+            Err(StoreError::Io { path: clip(path.as_str()), message: "a link cannot be replaced by a staged save".to_string() })
+        }
+        Ok(_) => Ok(()),
+        Err(e) if is_absent(&e) => Ok(()),
+        Err(e) => Err(io_error(full, &e)),
     }
 }
 

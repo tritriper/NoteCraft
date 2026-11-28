@@ -1,10 +1,12 @@
-//! The sweep of crash leftovers (ADR 0006 #10): craft-atomic temporaries, orphan journal files
+//! The sweep of crash leftovers (ADR 0008 #8): craft-atomic temporaries that no journal names
 //! and staging folders of a killed `create`. Best effort; links are never followed.
 
+use std::collections::HashSet;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
-use crate::journal::{JOURNAL_DIR, JOURNAL_HEAD};
+use crate::journal::{JOURNAL_DIR, JOURNAL_MAX_BYTES, JOURNALS_MAX, Journal, OpKind, is_journal_name};
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: u64 = 1_000_000;
@@ -14,14 +16,16 @@ const STAGING_PREFIX: &str = ".notecraft-new.";
 /// What a sweep did.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Swept {
-    /// Leftovers removed.
+    /// Leftovers removed, staging folders included.
     pub removed: u64,
+    /// Temporaries removed: the leftovers of uncommitted transactions (`rolledBack`).
+    pub temporaries: u64,
     /// `false` when a bound (depth or entry count) cut the walk short.
     pub complete: bool,
 }
 
 /// `.<name>.<pid>-<n>.craft_tmp`, the name craft-atomic gives a temporary file.
-fn is_temp_name(name: &str) -> bool {
+pub(crate) fn is_temp_name(name: &str) -> bool {
     let Some(inner) = name.strip_suffix(TEMP_SUFFIX) else { return false };
     let Some(inner) = inner.strip_prefix('.') else { return false };
     let Some((stem, counter)) = inner.rsplit_once('.') else { return false };
@@ -52,36 +56,54 @@ pub(crate) fn remove_staging(project: &Path) -> u64 {
     removed
 }
 
-/// Removes every regular file of the journal folder when there is no head. `.local` and the
-/// journal folder must be real folders.
-fn remove_orphans(dir: &Path) -> u64 {
+/// The workspace paths of the temporaries the journals in `dir` name; `None` when any journal
+/// cannot be read or parsed, or there are more than the listing bound: every temporary may then
+/// hold bytes recovery needs.
+fn named_temporaries(dir: &Path) -> Option<HashSet<String>> {
     let real_dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
-    let local = dir.join(".local");
     let journal = dir.join(JOURNAL_DIR);
-    if !real_dir(&local) || !real_dir(&journal) || fs::symlink_metadata(dir.join(JOURNAL_HEAD)).is_ok() {
-        return 0;
+    if !real_dir(&dir.join(".local")) || !real_dir(&journal) {
+        return Some(HashSet::new());
     }
-    let Ok(entries) = fs::read_dir(&journal) else { return 0 };
-    let mut removed = 0;
-    for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_file()) && fs::remove_file(entry.path()).is_ok() {
-            removed += 1;
+    let entries = fs::read_dir(&journal).ok()?;
+    let mut named = HashSet::new();
+    let mut count = 0usize;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !is_journal_name(name) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        count += 1;
+        if count > JOURNALS_MAX {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(entry.path()).ok()?.take(JOURNAL_MAX_BYTES + 1).read_to_end(&mut bytes).ok()?;
+        let parsed = Journal::parse(&bytes).ok()?;
+        for op in parsed.ops {
+            if let OpKind::Write { temp } = op.kind {
+                named.insert(temp.as_str().to_string());
+            }
         }
     }
-    removed
+    Some(named)
 }
 
 /// The sweep of a workspace folder `dir`; with `project` also the staging folders of that
 /// project folder (never the parent of `dir`, which differs when `notecraft` is a link).
 pub(crate) fn sweep(dir: &Path, project: Option<&Path>) -> Swept {
-    let mut removed = remove_orphans(dir);
+    let mut removed = 0;
+    let mut temporaries = 0;
     if let Some(project) = project {
         removed += remove_staging(project);
     }
+    let named = named_temporaries(dir);
     let mut complete = true;
     let mut seen: u64 = 0;
-    let mut stack = vec![(dir.to_path_buf(), 0usize)];
-    'walk: while let Some((folder, depth)) = stack.pop() {
+    let mut stack = vec![(dir.to_path_buf(), String::new(), 0usize)];
+    'walk: while let Some((folder, rel, depth)) = stack.pop() {
         let Ok(entries) = fs::read_dir(&folder) else { continue };
         for entry in entries.flatten() {
             seen += 1;
@@ -93,20 +115,26 @@ pub(crate) fn sweep(dir: &Path, project: Option<&Path>) -> Swept {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if kind.is_dir() {
-                if name == ".git" {
+                // `.cache/` is rebuildable and not ours to clean (ADR 0008 #1).
+                if name == ".git" || (depth == 0 && name.eq_ignore_ascii_case(".cache")) {
                     continue;
                 }
                 if depth + 1 > MAX_DEPTH {
                     complete = false;
                 } else {
-                    stack.push((entry.path(), depth + 1));
+                    stack.push((entry.path(), format!("{rel}{name}/"), depth + 1));
                 }
-            } else if kind.is_file() && is_temp_name(name) && fs::remove_file(entry.path()).is_ok() {
+            } else if kind.is_file()
+                && is_temp_name(name)
+                && named.as_ref().is_some_and(|n| !n.contains(&format!("{rel}{name}")))
+                && fs::remove_file(entry.path()).is_ok()
+            {
                 removed += 1;
+                temporaries += 1;
             }
         }
     }
-    Swept { removed, complete }
+    Swept { removed, temporaries, complete }
 }
 
 #[cfg(test)]

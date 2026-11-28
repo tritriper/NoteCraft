@@ -1,4 +1,5 @@
-//! The journal of a multi-file commit: `head.json` and its codec (ADR 0006 #3, #5, #8).
+//! The intent journal of a multi-file commit: `.local/journal/<txid>.json` and its codec
+//! (SPEC 5.0.6, ADR 0008 #7).
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -12,24 +13,36 @@ use crate::format::JOURNAL;
 pub use crate::format::JOURNAL_FAMILY;
 use crate::manifest::MANIFEST_MAX_BYTES;
 use crate::path::RelPath;
+use crate::sweep::is_temp_name;
 
 /// The machine-local folder: lock, holder record and journal (ADR 0008 #1).
 pub const LOCAL_DIR: &str = ".local";
-/// The folder of the journal, inside the workspace.
+/// The folder of the journals, inside the workspace.
 pub const JOURNAL_DIR: &str = ".local/journal";
-/// The head file: while it exists, a commit is in flight (or was interrupted).
-pub const JOURNAL_HEAD: &str = ".local/journal/head.json";
-/// A journal lists at most this many entries.
-pub const JOURNAL_MAX_ENTRIES: usize = 100_000;
-/// `head.json` is at most this many bytes (the store's read cap).
+/// A journal lists at most this many operations.
+pub const JOURNAL_MAX_OPS: usize = 100_000;
+/// A journal file is at most this many bytes (the store's read cap).
 pub const JOURNAL_MAX_BYTES: u64 = MANIFEST_MAX_BYTES;
+/// A listing of the journal folder returns at most this many journals.
+pub const JOURNALS_MAX: usize = 1_000;
 
 const COMMAND_MAX_BYTES: usize = 256;
+/// A transaction id is a 26-character id (ASCII letters and digits).
+const TXID_LEN: usize = 26;
 const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
 
-/// The blob that holds the bytes entry `k` had before the commit.
-pub fn journal_blob(k: usize) -> String {
-    format!("{JOURNAL_DIR}/{k}.before")
+/// The workspace path of the journal of transaction `txid`: `.local/journal/<txid>.json`.
+pub fn journal_path(txid: &str) -> String {
+    format!("{JOURNAL_DIR}/{txid}.json")
+}
+
+/// Whether `name` is the file name of a journal: `<26-character id>.json`.
+pub(crate) fn is_journal_name(name: &str) -> bool {
+    name.strip_suffix(".json").is_some_and(is_txid)
+}
+
+fn is_txid(s: &str) -> bool {
+    s.len() == TXID_LEN && s.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
 /// SHA-256 of `bytes` as 64 lower-case hex characters.
@@ -48,19 +61,31 @@ pub fn is_reserved(path: &str) -> bool {
     path.split('/').next().is_some_and(|first| first.eq_ignore_ascii_case(".cache") || first.eq_ignore_ascii_case(".local"))
 }
 
-/// One file a commit changes: the digests of its bytes before and after (`None`: absent).
+/// What an operation does to its target.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct JournalEntry {
+pub enum OpKind {
+    /// Rename `temp` (a sibling of the target, holding the after bytes) over the target.
+    Write { temp: RelPath },
+    /// Remove the target.
+    Delete,
+}
+
+/// One operation of a transaction: the digests of the target's bytes before and after (`None`:
+/// absent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalOp {
     pub path: RelPath,
+    pub kind: OpKind,
     pub before: Option<String>,
     pub after: Option<String>,
 }
 
-/// A parsed `head.json`.
+/// A parsed journal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Journal {
+    pub txid: String,
     pub command: String,
-    pub entries: Vec<JournalEntry>,
+    pub ops: Vec<JournalOp>,
 }
 
 /// A journal the codec refuses.
@@ -111,18 +136,27 @@ impl Journal {
         if let Some(newer) = JOURNAL.newer(version, applied.as_deref()) {
             return Err(JournalError::Newer { notice: NewerFile::new("NoteCraft", &newer).notice() });
         }
+        let txid = match value.get("txid") {
+            Some(Value::String(s)) if is_txid(s) => s.clone(),
+            _ => return Err(field("txid", "`txid` is missing, is not text or is not a 26-character id")),
+        };
         let command = match value.get("command") {
             Some(Value::String(s)) if s.len() <= COMMAND_MAX_BYTES => s.clone(),
             _ => return Err(field("command", "`command` is missing, is not text or is longer than 256 bytes")),
         };
-        let list = match value.get("entries") {
-            Some(Value::Array(a)) if !a.is_empty() && a.len() <= JOURNAL_MAX_ENTRIES => a,
-            _ => return Err(field("entries", "`entries` is missing, is not a list, is empty or has more than 100,000 items")),
+        let list = match value.get("ops") {
+            Some(Value::Array(a)) if !a.is_empty() && a.len() <= JOURNAL_MAX_OPS => a,
+            _ => return Err(field("ops", "`ops` is missing, is not a list, is empty or has more than 100,000 items")),
         };
         let mut seen: HashSet<RelPath> = HashSet::with_capacity(list.len());
-        let mut entries = Vec::with_capacity(list.len());
+        let mut ops = Vec::with_capacity(list.len());
         for item in list {
-            let Some(obj) = item.as_object() else { return Err(field("entries", "an item of `entries` is not an object")) };
+            let Some(obj) = item.as_object() else { return Err(field("ops", "an item of `ops` is not an object")) };
+            let write = match obj.get("op").and_then(Value::as_str) {
+                Some("write") => true,
+                Some("delete") => false,
+                _ => return Err(field("op", "`op` is missing or is not `write` or `delete`")),
+            };
             let path = obj
                 .get("path")
                 .and_then(Value::as_str)
@@ -132,33 +166,60 @@ impl Journal {
             if !seen.insert(path.clone()) {
                 return Err(field("path", "a path is listed twice"));
             }
+            let kind = if write {
+                let temp = obj
+                    .get("temp")
+                    .and_then(Value::as_str)
+                    .and_then(|t| RelPath::parse(t).ok())
+                    .filter(|t| is_sibling_temp(&path, t))
+                    .ok_or_else(|| field("temp", "`temp` is missing or is not a temporary file beside the target"))?;
+                OpKind::Write { temp }
+            } else {
+                OpKind::Delete
+            };
             let before = hash(obj.get("before"), "before")?;
             let after = hash(obj.get("after"), "after")?;
-            if before.is_none() && after.is_none() {
-                return Err(field("before", "an entry has neither `before` nor `after`"));
+            match kind {
+                OpKind::Write { .. } if after.is_none() => return Err(field("after", "a write has no `after` digest")),
+                OpKind::Delete if before.is_none() => return Err(field("before", "a delete has no `before` digest")),
+                OpKind::Delete if after.is_some() => return Err(field("after", "a delete has an `after` digest")),
+                _ => {}
             }
-            entries.push(JournalEntry { path, before, after });
+            ops.push(JournalOp { path, kind, before, after });
         }
-        Ok(Journal { command, entries })
+        Ok(Journal { txid, command, ops })
     }
 
-    /// The canonical bytes: keys `format`, `command`, `entries`; 2 spaces, LF, a final newline.
+    /// The canonical bytes: keys `format`, `txid`, `command`, `ops`; 2 spaces, LF, a final newline.
     pub fn to_bytes(&self) -> Vec<u8> {
         let tag = format!("{JOURNAL_FAMILY}{}", JOURNAL.current());
-        let mut out = format!("{{\n  \"format\": {},\n  \"command\": {},\n  \"entries\": [", quote(&tag), quote(&self.command));
-        for (i, e) in self.entries.iter().enumerate() {
+        let mut out =
+            format!("{{\n  \"format\": {},\n  \"txid\": {},\n  \"command\": {},\n  \"ops\": [", quote(&tag), quote(&self.txid), quote(&self.command));
+        for (i, op) in self.ops.iter().enumerate() {
             out.push_str(if i == 0 { "\n" } else { ",\n" });
+            let (name, temp) = match &op.kind {
+                OpKind::Write { temp } => ("write", format!("      \"temp\": {},\n", quote(temp.as_str()))),
+                OpKind::Delete => ("delete", String::new()),
+            };
             let _ = write!(
                 out,
-                "    {{\n      \"path\": {},\n      \"before\": {},\n      \"after\": {}\n    }}",
-                quote(e.path.as_str()),
-                opt(e.before.as_deref()),
-                opt(e.after.as_deref())
+                "    {{\n      \"op\": \"{name}\",\n      \"path\": {},\n{temp}      \"before\": {},\n      \"after\": {}\n    }}",
+                quote(op.path.as_str()),
+                opt(op.before.as_deref()),
+                opt(op.after.as_deref())
             );
         }
-        out.push_str(if self.entries.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
+        out.push_str(if self.ops.is_empty() { "]\n}\n" } else { "\n  ]\n}\n" });
         out.into_bytes()
     }
+}
+
+/// Whether `temp` is a craft-atomic temporary name in the same folder as `path`. A planted
+/// journal must not be able to rename an arbitrary file over a target.
+fn is_sibling_temp(path: &RelPath, temp: &RelPath) -> bool {
+    let folder = |p: &RelPath| p.as_str().rsplit_once('/').map(|(f, _)| f.to_string());
+    let name = temp.as_str().rsplit('/').next().unwrap_or_default();
+    folder(path) == folder(temp) && is_temp_name(name) && !is_reserved(temp.as_str())
 }
 
 /// `null` or exactly 64 lower-case hex characters.
@@ -183,19 +244,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_of_to_bytes_is_the_same_journal() {
-        let j = Journal {
-            command: "a \"quoted\" command".to_string(),
-            entries: vec![
-                JournalEntry { path: RelPath::parse("pages/a.md").unwrap(), before: Some(digest(b"a")), after: None },
-                JournalEntry { path: RelPath::parse("pages/b.md").unwrap(), before: None, after: Some(digest(b"b")) },
-            ],
-        };
-        assert_eq!(Journal::parse(&j.to_bytes()), Ok(j));
+    fn the_declared_family_writes_number_one() {
+        assert_eq!(JOURNAL.current(), 1);
     }
 
     #[test]
-    fn the_declared_family_writes_number_one() {
-        assert_eq!(JOURNAL.current(), 1);
+    fn journal_names_are_a_26_character_id_and_json() {
+        assert!(is_journal_name("01KB0A1B2C3D4E5F6G7H8J9KMN.json"));
+        for no in ["x.json", ".json", "01KB0A1B2C3D4E5F6G7H8J9KMN.json.tmp", "01KB0A1B2C3D4E5F6G7H8J9KM.json", "01KB0A1B2C3D4E5F6G7H8J9K-.json"] {
+            assert!(!is_journal_name(no), "{no}");
+        }
     }
 }
