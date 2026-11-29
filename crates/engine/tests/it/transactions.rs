@@ -1191,3 +1191,28 @@ fn recovery_inside_a_session_replays_before_the_handler_reads() {
     assert_eq!(content(&fx.ws), expect, "the handler read the recovered bytes of the other process's commit");
     assert!(journal_files(&fx.ws).is_empty());
 }
+
+// AT-L0-10-a: a staged save keeps the permission bits of the file it replaces (rework R2).
+#[cfg(unix)]
+#[test]
+fn a_multi_file_commit_keeps_each_targets_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let fx = move_fixture();
+    let (private, group) = (fx.ws.join("pages/l0.md"), fx.ws.join("pages/l1.md"));
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let (mut s, _) = reopen(&fx);
+    // A one-file create is the reference for "normal creation permissions".
+    write_ok(&mut s, &[("pages/single.md", "s")]);
+    let normal = mode(&fx.ws.join("pages/single.md"));
+
+    write_ok(&mut s, &[("pages/l0.md", "one"), ("pages/l1.md", "two"), ("pages/fresh.md", "new")]);
+
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "one", "the commit applied");
+    assert_eq!(mode(&private), 0o600, "a private page stays private");
+    assert_eq!(mode(&group), 0o640, "each target keeps its own mode");
+    assert_eq!(mode(&fx.ws.join("pages/fresh.md")), normal, "a new file gets the ordinary creation mode");
+}
