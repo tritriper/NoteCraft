@@ -188,14 +188,16 @@ fn hostile_workspace_paths_never_crash() {
     let file = s.path().join("a-file");
     std::fs::write(&file, "x").unwrap();
     let up = s.path().join("good/../..");
-    let mut cases: Vec<(String, OsString)> = vec![("file".into(), file.clone().into()), ("dotdot".into(), up.into())];
+    let cases: Vec<(String, OsString)> = vec![("file".into(), file.clone().into()), ("dotdot".into(), up.into())];
     #[cfg(unix)]
-    {
+    let cases = {
+        let mut cases = cases;
         let dangling = s.path().join("dangling");
         std::os::unix::fs::symlink(s.path().join("nowhere"), &dangling).unwrap();
         cases.push(("dangling".into(), dangling.into()));
         cases.push(("newline".into(), s.path().join("new\nline").into()));
-    }
+        cases
+    };
     for (label, ws) in &cases {
         let args = os(&[&"run", &"workspace.info", &"--workspace", ws]);
         let out = sweep(label, &s, &args, Disk::Unchanged);
