@@ -78,15 +78,18 @@ network: `cargo xtask layers` and `cargo xtask lints` check it.
 ### Crash safety ([ADR 0006](adr/0006-multi-file-commit-journal.md), US-L0-10)
 
 Each file is replaced atomically, so one file is always old or new. A command that changes two or
-more files also keeps an undo journal in the workspace's `.local/journal/`, which `.gitignore`
-already excludes (the journal moves to a forward-replaying intent journal in the next rework step,
-[ADR 0008](adr/0008-transactions-and-lock-follow-gate-1-5.md)). Before the first file is touched, the journal holds the previous bytes of every
-file the command will change. The command reports success only once the journal is removed,
-which is the commit point. If NoteCraft stops in between, the next `workspace.open` puts every
-file back as it was, so the workspace is entirely before or entirely after the command. Recovery
-never overwrites a file that changed outside NoteCraft since the crash. When it cannot finish
-safely, the workspace opens read-only and says why. Opening also removes the temporary files and
-staging folders that a crash leaves behind. Commands cannot write inside `.cache/` or `.local/`.
+more files is a transaction with an intent journal ([ADR 0008](adr/0008-transactions-and-lock-follow-gate-1-5.md),
+spec §5.0.6), under the write lock. The engine reads every target and compares it with what the session last
+read (`seen`): a file that changed since gives `conflict` and nothing is written. It then writes each new content to
+a temporary file beside its target and flushes it, writes `.local/journal/<txid>.json` (the commit point), applies
+the operations (rename a temporary over its target, or remove it) and removes the journal. A crash before the
+journal leaves temporaries that the next open deletes: the workspace is as it was. A crash after it is **replayed
+forward** on the next open or the next command: an operation whose target already holds the new bytes is skipped,
+one whose target still holds the old bytes is applied, and a target that holds neither is left untouched and listed
+in `recovery.failed`, which opens the workspace read-only with reason `recovery`. A failure after the commit point
+in a live command is undone by a second, compensating journal. `.cache/` holds nothing a transaction needs and may
+be deleted at any time. The sweep removes only temporaries that no journal names. A handle that may not write never
+replays: it reports the targets it did not apply. Commands cannot write inside `.cache/` or `.local/`.
 
 ## One writer at a time
 
