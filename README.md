@@ -29,6 +29,7 @@ channel, components and the wasm target.
 ```sh
 cargo xtask ci                     # everything CI runs: fmt, clippy, tests, assets, layers, lints, wasm
 cargo run -p notecraft-cli -- --version
+cargo run -p notecraft-cli -- commands --json
 ```
 
 Individual checks: `cargo xtask fmt|clippy|test|assets|layers|lints|wasm`.

@@ -108,6 +108,19 @@ writer makes `.local/` and the file in a fresh clone; nothing deletes them). Whe
 locks, or `.local/lock` cannot be made, the workspace opens read-only with reason `noLock` and a write gives
 `read_only`.
 
+## Command line
+
+`crates/cli` is a library (`notecraft_cli::run(Config, args, stdout, stderr) -> u8`) and a thin binary
+(`notecraft`: a silent panic hook, `run(Config::builtin(), ...)`, the exit code). Tests re-run the library with
+extra fixture commands; nothing test-only reaches the binary ([ADR 0009](adr/0009-cli-run-surface.md)).
+`run` works in a fixed order: parse the arguments, read the params, look the command up, validate the
+params, resolve the roots, build a session (`Process::Cli`, 5 s lock wait), open the workspace
+(except for `workspace.create` and `workspace.open`), run the command. An unknown or invalid command
+never opens the workspace. Roots default to `--workspace`, so a run is confined to its project folder
+unless `--automation-read-root` or `--automation-write-root` say otherwise. Exit 0: stdout is one ASCII
+JSON value, stderr only `notecraft: warning:` lines (read-only open, recovery, a cleared stale lock, a
+notice). Exit 1: stderr is one error object. Exit 2: readable usage text.
+
 ## Testing and gates
 
 `cargo xtask ci` runs `fmt`, `clippy -D warnings`, `test`, `assets`, `layers`, `lints` and `wasm`;

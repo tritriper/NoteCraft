@@ -38,7 +38,14 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   through the running app (US-L0-09), MCP `batch` under one lock (US-L0-06), the UI wait and `staleLock`
   banner (US-L0-07), and the spec-room points (closed by gate-1.5: `staleLock` is a boolean, `disabled` carries `holder`, the lock is in `.local/`, no locks gives
   read-only `noLock`; still open: `host` is `null` in L0, one-try open when the lock is busy, `noLock` for every lock failure at open; see ADR 0008).
-- **Missing:** CLI; MCP server; control channel;
+- **Done (US-L0-05):** `notecraft commands [--json] [--query]` and `notecraft run <id> --workspace DIR`
+  with exit codes 0/1/2, ASCII JSON, confinement to the workspace folder
+  ([ADR 0009](adr/0009-cli-run-surface.md)). **Still open there:** `run --script` (stdout for several
+  results and the exit code of a failed step are unspecified), `mcp` (US-L0-06), `--control` (US-L0-09), the
+  desktop app with no argument (US-L0-07). No shipped command writes a file yet, so AT-L0-05-a runs with
+  `workspace.create`/`workspace.info` and a fixture command; US-L1-01 re-runs it with `page.create` on
+  the built binary.
+- **Missing:** MCP server; control channel;
   benchmark harness; surface parity test; Markdown parser prototype; hostile-parameter sweep; the
   egui window and the web build of the app.
 - **Stories:** US-L0-02 to US-L0-14. The `.craft` project format is not settled
