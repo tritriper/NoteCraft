@@ -1,7 +1,7 @@
 //! The command listing and registration: AT-L0-02-e.
 
-use notecraft_engine::{Registry, Session};
-use serde_json::{Value, json};
+use notecraft_engine::{CmdResult, CommandSpec, Ctx, Handler, Registry, Session};
+use serde_json::{Map, Value, json};
 
 use crate::support::*;
 
@@ -75,4 +75,28 @@ fn register_refuses_bad_and_duplicate_ids() {
     }
     assert!(r.register(spec("area.camelCase1")).is_ok());
     assert_ne!(r.to_json(), before);
+}
+
+fn ui_ran(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
+    Ok(json!({ "ran": true }))
+}
+
+// ADR 0009 #9: an unregistered `ui.*` id is `disabled` headless; every other unknown id stays unknown.
+#[test]
+fn an_unregistered_ui_command_is_disabled_and_other_unknown_ids_are_unknown() {
+    let mut s = bare_session();
+    let e = s.run("ui.screenshot", &json!({})).unwrap_err();
+    assert_eq!(code(&e), "disabled");
+    assert_eq!(detail(&e, "reason"), Some("headless"));
+    for id in ["nosuch.x", "uix.screenshot", "UI.screenshot", "ui", "xui.y", ""] {
+        let e = s.run(id, &json!({})).unwrap_err();
+        assert_eq!(code(&e), "unknown_command", "{id:?}");
+    }
+    // A registered `ui.*` command is found first and runs.
+    let mut r = registry();
+    r.register(CommandSpec { run: Handler::Apply(ui_ran), ..spec("ui.test") }).unwrap();
+    let dir = TempDir::new();
+    let mut s = Session::new(r);
+    s.run("workspace.create", &path_param(dir.path())).unwrap();
+    assert_eq!(s.run("ui.test", &json!({})).unwrap(), json!({ "ran": true }));
 }

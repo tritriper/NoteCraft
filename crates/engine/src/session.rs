@@ -184,10 +184,14 @@ impl Session {
 
     /// Runs a command: lookup, validate, enabled, handler, commit, record.
     pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
-        let spec = *self
-            .registry
-            .get(id)
-            .ok_or_else(|| CmdError::new(ErrorCode::UnknownCommand, format!("unknown command {id:?}")).with_detail("id", id))?;
+        let Some(spec) = self.registry.get(id).copied() else {
+            // `ui.*` commands live in the app window (ADR 0009 #9): headless they are disabled, not unknown.
+            if id.split_once('.').is_some_and(|(area, _)| area == "ui") {
+                return Err(CmdError::new(ErrorCode::Disabled, format!("{} is not available without the app window", clipped(id)))
+                    .with_detail("reason", "headless"));
+            }
+            return Err(CmdError::new(ErrorCode::UnknownCommand, format!("unknown command {id:?}")).with_detail("id", id));
+        };
         spec.params.validate(params)?;
         if spec.mutates {
             self.write_gate()?;

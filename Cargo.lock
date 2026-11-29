@@ -283,6 +283,7 @@ version = "0.1.0"
 dependencies = [
  "notecraft-engine",
  "notecraft-mcp",
+ "serde_json",
 ]
 
 [[package]]
