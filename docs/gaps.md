@@ -20,11 +20,18 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   result (L1), a web file-system backend (US-L0-07 or later), cleaning of staging folders and
   `*.craft_tmp` files left by a crash (done in US-L0-10). Spec gate-1.2 is done (D-43); trash
   detection in the item count is a front-matter scan until the L1 index exists.
-- **Done (US-L0-10):** atomic multi-file commits with an undo journal in `.local/journal/`, recovery on
-  `workspace.open` and in a session, and the sweep of crash leftovers
-  ([ADR 0006](adr/0006-multi-file-commit-journal.md)). **Still open there:** pruning of empty folders after a rollback (L1), MCP `batch` through one journal, the banner
-  for `readOnlyReason: "recovery"` (US-L0-07), and the spec-room points (`recovery` in the `workspace.open`
-  result, settled by gate-1.5; the forward-replay journal is rework step R2, ADR 0008).
+- **Done (US-L0-10):** atomic multi-file commits with a forward-replaying intent journal in
+  `.local/journal/<txid>.json`, the hash check before applying (`conflict`), recovery on `workspace.open` and in a
+  session (`recovery: {replayed, rolledBack, failed}`, read-only `recovery`), a compensating transaction for a
+  failure after the commit point, and the journal-aware sweep ([ADR 0008](adr/0008-transactions-and-lock-follow-gate-1-5.md),
+  which supersedes [ADR 0006](adr/0006-multi-file-commit-journal.md) #1, #3 to #7, #10). **Still open there:** pruning of
+  empty folders after a rollback (L1), MCP `batch` through one journal, the banner for `readOnlyReason: "recovery"`
+  (US-L0-07), folder renames in the journal and streamed digests for files over 4 MiB (L1 attachments), the `seen`
+  map as index revisions (L1), a staged-write API in craft-libs (the store composes `temp_name`, `sync_file`,
+  `retry_rename`, `sync_dir`), a staged save keeps the permissions of the file it replaces (ADR 0008 #16) and refuses a link
+  as target, and the spec-room points: the unit of `replayed` and `rolledBack` (operations and temporaries), `failed`
+  for a read-only open that did not attempt a replay, replay continues after a failed operation, one-change commits
+  keep no journal, `conflict` with `details.reason: "changed"`.
 - **Done (US-L0-11):** one writer at a time: an OS lock per mutating command in `.local/lock`, a holder
   record, a bounded wait, `disabled`/`locked`, stale-lock detection on open, recovery and the sweep under
   the lock ([ADR 0007](adr/0007-workspace-write-lock.md)). **Still open there:** forwarding a command

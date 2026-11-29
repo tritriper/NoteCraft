@@ -26,11 +26,38 @@ pub trait Files {
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError>;
     /// Removes a file; removing an absent file is not an error.
     fn remove(&mut self, path: &str) -> Result<(), FileError>;
-    /// Whether multi-file commits through this port keep the recovery journal under
-    /// `.cache/journal/` (ADR 0006 #9). Default `false`: rolled back in memory, not crash-safe.
+    /// Writes `bytes` to a new temporary file beside `path` and returns the temporary's path;
+    /// `path` itself is not touched (ADR 0008 #5). The default writes a sibling with `write`.
+    fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {
+        let temp = temp_beside(path);
+        self.write(&temp, bytes)?;
+        Ok(temp)
+    }
+    /// Renames the file `from` over `to`. The default copies and removes, which is not atomic.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        let bytes = self.read(from)?.ok_or_else(|| FileError { path: clipped(from), message: "no such file".to_string() })?;
+        self.write(to, &bytes)?;
+        self.remove(from)
+    }
+    /// The workspace paths of the journals (`.local/journal/<txid>.json`), in name order, at
+    /// most 1,000. The default has none.
+    fn journals(&self) -> Result<Vec<String>, FileError> {
+        Ok(Vec::new())
+    }
+    /// Whether multi-file commits through this port keep an intent journal under
+    /// `.local/journal/` (ADR 0008 #5). Default `false`: rolled back in memory, not crash-safe.
     fn journaled(&self) -> bool {
         false
     }
+}
+
+/// `<folder>/.<name>.<pid>-<n>.craft_tmp`: a sibling temporary name for the default `stage`.
+fn temp_beside(path: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (folder, name) = path.rsplit_once('/').map_or(("", path), |(f, n)| (f, n));
+    let temp = format!(".{name}.{}-{n}.craft_tmp", std::process::id());
+    if folder.is_empty() { temp } else { format!("{folder}/{temp}") }
 }
 
 /// `Files` over an open store workspace (ADR 0005 #2). Every path goes through `RelPath::parse`
@@ -67,6 +94,20 @@ impl Files for DiskFiles {
 
     fn remove(&mut self, path: &str) -> Result<(), FileError> {
         self.0.remove(&rel(path)?).map_err(|e| file_error(path, &e))
+    }
+
+    fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {
+        let temp = self.0.stage(&rel(path)?, bytes).map_err(|e| file_error(path, &e))?;
+        Ok(temp.as_str().to_string())
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        self.0.rename(&rel(from)?, &rel(to)?).map_err(|e| file_error(to, &e))
+    }
+
+    fn journals(&self) -> Result<Vec<String>, FileError> {
+        let list = self.0.journals().map_err(|e| file_error(notecraft_store::JOURNAL_DIR, &e))?;
+        Ok(list.iter().map(|p| p.as_str().to_string()).collect())
     }
 
     fn journaled(&self) -> bool {

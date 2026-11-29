@@ -1,17 +1,19 @@
 //! The editing session: `run` is the one entry point for every command.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use notecraft_model::IdGen;
-use notecraft_store::{JOURNAL_HEAD, LockError, ReadOnlyReason, WriteLock, is_reserved};
+use notecraft_model::{GenError, IdGen};
+use notecraft_store::{LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
 use serde_json::{Map, Value, json};
 
 use crate::ctx::{Ctx, Staged, no_workspace};
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::{DiskFiles, Files};
 use crate::history::{Change, History, Step};
-use crate::journal::{BuildError, Planned, Recovery, arm, build, clear, recover, remove_blobs};
+use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::registry::{Handler, Registry};
 use crate::roots::{Roots, outside};
@@ -28,8 +30,16 @@ pub struct Session {
     roots: Option<Roots>,
     /// Whether the open workspace lies inside the write root (always true without roots).
     writable: bool,
-    /// A rollback or a journal clear left something: the next commit recovers first (ADR 0006 #7).
+    /// A compensation or a journal removal left something: the next command recovers first
+    /// (ADR 0008 #13).
     recovery_pending: bool,
+    /// A recovery left targets alone: the session refuses changes until it is reopened
+    /// (ADR 0008 #12).
+    recovery_blocked: bool,
+    /// What this session last read or wrote, by path: the digest of the bytes, `None` for an
+    /// absent file. The hash check of a commit compares it with the file under the lock
+    /// (ADR 0008 #4).
+    seen: RefCell<HashMap<String, Option<String>>>,
     /// How long a mutating command waits for another writer (ADR 0007 #8).
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
@@ -48,6 +58,8 @@ impl Session {
             roots: None,
             writable: true,
             recovery_pending: false,
+            recovery_blocked: false,
+            seen: RefCell::new(HashMap::new()),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
         }
@@ -93,7 +105,12 @@ impl Session {
 
     /// Whether the open workspace refuses changes.
     pub fn read_only(&self) -> bool {
-        self.workspace.as_ref().is_some_and(|w| w.read_only().is_some())
+        self.recovery_blocked || self.workspace.as_ref().is_some_and(|w| w.read_only().is_some())
+    }
+
+    /// Remembers what a read found at `path` (ADR 0008 #4).
+    pub(crate) fn note_seen(&self, path: &str, bytes: Option<&[u8]>) {
+        self.seen.borrow_mut().insert(path.to_string(), bytes.map(digest));
     }
 
     pub(crate) fn workspace(&self) -> Option<&notecraft_store::Workspace> {
@@ -124,10 +141,15 @@ impl Session {
         }
         self.history = History::default();
         self.recovery_pending = false;
+        self.recovery_blocked = false;
+        self.seen.borrow_mut().clear();
     }
 
     /// The gate for commands that change files: read-only first, then the write root.
     fn write_gate(&self) -> Result<(), CmdError> {
+        if self.recovery_blocked {
+            return Err(recovery_blocked(&[]));
+        }
         let Some(ws) = &self.workspace else { return Ok(()) };
         if let Some(reason) = ws.read_only() {
             let label = match reason {
@@ -228,22 +250,26 @@ impl Session {
         Ok(guard)
     }
 
-    /// Runs a pending recovery (ADR 0006 #7); under the lock (`locked`) also when a head exists
-    /// that this session did not leave (ADR 0007 #7). A refusal fails with `io`/`recovery_pending`.
+    /// Replays the journals (ADR 0008 #6) when a compensation or a journal removal left one
+    /// (`recovery_pending`), and under the lock (`locked`) whenever there is one (ADR 0007 #7).
+    /// A target it must leave alone makes the session read-only with reason `recovery`.
     fn recover_pending(&mut self, locked: bool) -> Result<(), CmdError> {
         if !self.recovery_pending && !locked {
             return Ok(());
         }
         let files: &mut dyn Files = self.files.as_deref_mut().ok_or_else(no_workspace)?;
-        match catch_unwind(AssertUnwindSafe(|| recover(&mut *files))).map_err(|_| CmdError::internal())? {
-            Recovery::Nothing | Recovery::RolledBack { .. } => {
-                self.recovery_pending = false;
-                Ok(())
-            }
-            Recovery::Refused(r) => Err(CmdError::new(ErrorCode::Io, format!("an interrupted command could not be undone: {}", r.message))
-                .with_detail("reason", "recovery_pending")
-                .with_detail("paths", json!(r.paths))),
+        let found = catch_unwind(AssertUnwindSafe(|| recover(&mut *files))).map_err(|_| CmdError::internal())?;
+        if found.journals > 0 {
+            // The files changed under the session: what it read before is stale.
+            self.seen.borrow_mut().clear();
         }
+        if found.failed.is_empty() {
+            self.recovery_pending = false;
+            return Ok(());
+        }
+        self.recovery_blocked = true;
+        self.go_read_only(ReadOnlyReason::Recovery);
+        Err(recovery_blocked(&found.failed))
     }
 
     /// Undo (`undo` true) or redo the newest step, if every file still holds what it left.
@@ -257,7 +283,9 @@ impl Session {
         let expected = |c: &Change| if undo { c.after.clone() } else { c.before.clone() };
         let target = |c: &Change| if undo { c.before.clone() } else { c.after.clone() };
         for c in &step.changes {
-            if safe_read(files, &c.path)? != expected(c) {
+            let now = safe_read(files, &c.path)?;
+            self.note_seen(&c.path, now.as_deref());
+            if now != expected(c) {
                 return Err(CmdError::new(
                     ErrorCode::Conflict,
                     format!("{} changed since the command ran; nothing was {}", c.path, if undo { "undone" } else { "redone" }),
@@ -281,14 +309,15 @@ impl Session {
         }
     }
 
-    /// Commits the staged changes (ADR 0003, 0006). The reserved-path check, the write gate and a
-    /// pending recovery come first; then the plan reads every target and drops identical bytes.
-    /// Two or more changes through a journaled port are armed in the journal before the first
-    /// target is touched. On a failure or a panic the files already touched are restored in
-    /// reverse order, then the journal is cleared. Returns the changes actually made.
+    /// Commits the staged changes (ADR 0003, 0008). The reserved-path check, the write gate and a
+    /// pending recovery come first; then the plan reads every target, checks it against what the
+    /// session last saw (`conflict`) and drops identical bytes. One change is one atomic write.
+    /// Two or more through a journaled port are a journaled transaction (stage, journal, apply,
+    /// remove the journal); a failure after the journal is written is compensated. Other ports
+    /// restore the files already touched in reverse order. Returns the changes actually made.
     fn commit(&mut self, command: &str, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
         if let Some((path, _)) = ops.iter().find(|(p, _)| is_reserved(p)) {
-            return Err(CmdError::new(ErrorCode::Io, "the cache folder is reserved and cannot be changed by a command")
+            return Err(CmdError::new(ErrorCode::Io, "the cache and local folders are reserved and cannot be changed by a command")
                 .with_detail("reason", "reserved")
                 .with_detail("path", clipped(path)));
         }
@@ -298,90 +327,123 @@ impl Session {
         self.write_gate()?;
         self.recover_pending(false)?;
         let files: &mut dyn Files = self.files.as_deref_mut().ok_or_else(no_workspace)?;
-        let mut done: Vec<Staged> = Vec::new();
-        let mut plan: Vec<Planned> = Vec::new();
-        let mut armed = false;
-        let outcome = catch_unwind(AssertUnwindSafe(|| run_commit(&mut *files, command, ops, &mut plan, &mut done, &mut armed)));
-        let error = match outcome {
-            Ok(Ok(changes)) => return Ok(changes),
-            Ok(Err(e)) => e,
-            Err(_) => CmdError::internal(),
-        };
-        let unrestored = rollback(&mut *files, done);
-        let mut cleared = true;
-        if armed {
-            // Keep the journal when the rollback left anything: recovery finishes it.
-            if unrestored.is_empty() {
-                cleared = catch_unwind(AssertUnwindSafe(|| clear(&mut *files, &plan))).unwrap_or(false);
-            }
-            if !unrestored.is_empty() || !cleared {
+        let seen = &self.seen;
+        let plan = catch_unwind(AssertUnwindSafe(|| make_plan(&*files, seen, ops))).map_err(|_| CmdError::internal())??;
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        if plan.len() >= 2 && files.journaled() {
+            let txid = self.ids.generate().map_err(id_error)?.to_string();
+            let mut tx = Tx::new(txid, command, plan);
+            let error = match catch_unwind(AssertUnwindSafe(|| tx.run(&mut *files))) {
+                Ok(Ok(cleared)) => {
+                    if !cleared {
+                        // Every target holds its after bytes; the next command removes the journal.
+                        self.recovery_pending = true;
+                    }
+                    return Ok(self.committed(tx.plan));
+                }
+                Ok(Err(e)) => e,
+                Err(_) => CmdError::internal(),
+            };
+            let ids = &mut self.ids;
+            let (error, pending) =
+                catch_unwind(AssertUnwindSafe(|| tx.fail(&mut *files, ids, error))).unwrap_or_else(|_| (CmdError::internal(), true));
+            if pending {
                 self.recovery_pending = true;
             }
+            return Err(error);
         }
-        if unrestored.is_empty() {
-            Err(error)
-        } else {
-            let mut e = error;
-            e.message = format!("{}; could not restore: {}", e.message, unrestored.join(", "));
-            Err(e.with_detail("unrestored", json!(unrestored)))
+        let mut done: Vec<Staged> = Vec::new();
+        match catch_unwind(AssertUnwindSafe(|| apply_direct(&mut *files, &plan, &mut done))) {
+            Ok(Ok(())) => Ok(self.committed(plan)),
+            outcome => {
+                let error = match outcome {
+                    Ok(Err(e)) => e,
+                    _ => CmdError::internal(),
+                };
+                let unrestored = rollback(&mut *files, done);
+                if unrestored.is_empty() {
+                    Err(error)
+                } else {
+                    let mut e = error;
+                    e.message = format!("{}; could not restore: {}", e.message, unrestored.join(", "));
+                    Err(e.with_detail("unrestored", json!(unrestored)))
+                }
+            }
         }
+    }
+
+    /// The changes of a plan that is on disk now; what the session knows of them is their after
+    /// bytes.
+    fn committed(&mut self, plan: Vec<Planned>) -> Vec<Change> {
+        let mut seen = self.seen.borrow_mut();
+        plan.into_iter()
+            .map(|p| {
+                seen.insert(p.path.clone(), p.after.as_deref().map(digest));
+                Change { path: p.path, before: p.before, after: p.after }
+            })
+            .collect()
     }
 }
 
-fn clipped(path: &str) -> String {
-    path.chars().take(200).collect()
+fn id_error(e: GenError) -> CmdError {
+    CmdError::new(ErrorCode::Io, format!("no transaction id: {e}")).with_detail("reason", "id")
 }
 
-/// The plan, the journal, the apply and the commit point. `done` collects what was touched (for
-/// the rollback) and `plan` what the journal lists; `armed` says that the head may exist.
-fn run_commit(
-    files: &mut dyn Files,
-    command: &str,
-    ops: Vec<Staged>,
-    plan: &mut Vec<Planned>,
-    done: &mut Vec<Staged>,
-    armed: &mut bool,
-) -> Result<Vec<Change>, CmdError> {
+/// The refusal of a session whose recovery left targets alone (ADR 0008 #12).
+fn recovery_blocked(paths: &[String]) -> CmdError {
+    let mut e = CmdError::new(
+        ErrorCode::ReadOnly,
+        "the workspace is read-only (recovery needed): an interrupted change could not be completed; put the files back or remove the journal in .local/journal, then reopen",
+    )
+    .with_detail("reason", ReadOnlyReason::Recovery.as_str());
+    if !paths.is_empty() {
+        e = e.with_detail("paths", json!(paths));
+    }
+    e
+}
+
+/// Reads every target, checks it against what the session last saw and keeps the changes whose
+/// bytes differ. Nothing is recorded as seen when a target is in conflict.
+fn make_plan(files: &dyn Files, seen: &RefCell<HashMap<String, Option<String>>>, ops: Vec<Staged>) -> Result<Vec<Planned>, CmdError> {
+    let mut read = Vec::with_capacity(ops.len());
     for (path, after) in ops {
         let before = files.read(&path)?;
+        let now = before.as_deref().map(digest);
+        if seen.borrow().get(&path).is_some_and(|was| *was != now) {
+            return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since it was read; nothing was written", clipped(&path)))
+                .with_detail("path", clipped(&path))
+                .with_detail("reason", "changed"));
+        }
+        read.push((path, before, after, now));
+    }
+    let mut seen = seen.borrow_mut();
+    let mut plan = Vec::with_capacity(read.len());
+    for (path, before, after, now) in read {
+        seen.insert(path.clone(), now);
         if before != after {
             plan.push(Planned { path, before, after });
         }
     }
-    let journaled = plan.len() >= 2 && files.journaled();
-    if journaled {
-        let head = build_journal(command, plan)?;
-        *armed = true;
-        if let Err(e) = arm(files, plan, &head) {
-            return Err(e.into());
-        }
-    }
-    let mut changes = Vec::with_capacity(plan.len());
-    for p in plan.iter() {
-        // Journal first, so a write that fails half-way is restored too.
+    Ok(plan)
+}
+
+/// Writes and removes in order; `done` collects what was touched, for the rollback.
+fn apply_direct(files: &mut dyn Files, plan: &[Planned], done: &mut Vec<Staged>) -> Result<(), CmdError> {
+    for p in plan {
+        // Noted first, so a write that fails half-way is restored too.
         done.push((p.path.clone(), p.before.clone()));
         match &p.after {
             Some(bytes) => files.write(&p.path, bytes)?,
             None => files.remove(&p.path)?,
         }
-        changes.push(Change { path: p.path.clone(), before: p.before.clone(), after: p.after.clone() });
     }
-    if journaled {
-        // The commit point: success only after the head is gone.
-        files.remove(JOURNAL_HEAD)?;
-        let _ = catch_unwind(AssertUnwindSafe(|| remove_blobs(files, plan)));
-    }
-    Ok(changes)
+    Ok(())
 }
 
-fn build_journal(command: &str, plan: &[Planned]) -> Result<Vec<u8>, CmdError> {
-    build(command, plan).map_err(|e| match e {
-        BuildError::TooLarge => CmdError::new(ErrorCode::Io, "the command changes too many files or too much to be made safe against a crash")
-            .with_detail("reason", "too_large"),
-        BuildError::InvalidPath(path) => {
-            CmdError::new(ErrorCode::Io, "a path is not a workspace path").with_detail("reason", "invalid_path").with_detail("path", clipped(&path))
-        }
-    })
+fn clipped(path: &str) -> String {
+    path.chars().take(200).collect()
 }
 
 /// `Files::read` behind the panic backstop.

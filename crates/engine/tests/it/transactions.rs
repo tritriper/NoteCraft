@@ -1,14 +1,18 @@
-//! Acceptance tests of US-L0-10: atomic multi-file commits and crash recovery.
+//! Acceptance tests of US-L0-10: atomic multi-file commits and crash recovery, with the intent
+//! journal of spec gate-1.5 (SPEC 5.0.6, ADR 0008): temporaries beside the targets, the journal
+//! in `.local/journal/` as the commit point, a replay forward on open, a compensating
+//! transaction for a failure after the commit point.
 //!
 //! A many-file `test.writeFiles` (removes plus writes, the staged shape of a page move) stands
 //! in for `page.move`, which arrives with US-L1-02. `CrashFiles` models a kill at every step.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use notecraft_engine::{CmdError, Roots};
-use notecraft_store::{JOURNAL_DIR, JOURNAL_HEAD, Journal, digest, is_reserved, journal_blob};
+use notecraft_engine::{CmdError, Roots, Session};
+use notecraft_store::{JOURNAL_DIR, JOURNAL_FAMILY, digest, is_reserved};
 use serde_json::{Value, json};
 
 use crate::crash::*;
@@ -18,18 +22,23 @@ fn staged_paths(params: &Value) -> Vec<String> {
     params["files"].as_array().unwrap().iter().map(|f| f["path"].as_str().unwrap().to_string()).collect()
 }
 
+/// `recovery` of an open result; `Null` when the key is left out.
 fn recovery(opened: &Value) -> &Value {
     &opened["recovery"]
 }
 
-fn head_bytes(fx: &Fixture) -> Vec<u8> {
-    std::fs::read(fx.ws.join(JOURNAL_HEAD)).unwrap()
+/// Spec gate-1.5 commands.md 2: `recovery` is present only when a journal was found.
+fn assert_no_recovery(opened: &Value, label: &str) {
+    assert!(opened.get("recovery").is_none(), "{label}: no journal was found, so the key is left out: {opened}");
 }
 
-fn plant_head(fx: &Fixture, bytes: &[u8]) {
-    let p = fx.ws.join(JOURNAL_HEAD);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, bytes).unwrap();
+fn failed(opened: &Value) -> Vec<String> {
+    recovery(opened)["failed"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no recovery.failed in {opened}"))
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
 }
 
 /// `workspace.open` in a thread, so that a hang fails the test instead of freezing it.
@@ -44,11 +53,12 @@ fn open_timeout(project: &Path) -> Result<Value, String> {
     rx.recv_timeout(Duration::from_secs(30)).expect("workspace.open did not return")
 }
 
+/// AT-L0-10-c: the workspace opens read-only `recovery` and says which paths it left alone.
 fn assert_refused(opened: &Value, label: &str) {
     assert_eq!(opened["readOnly"], json!(true), "{label}");
     assert_eq!(opened["readOnlyReason"], json!("recovery"), "{label}");
-    assert_eq!(recovery(opened)["state"], json!("refused"), "{label}");
-    assert!(recovery(opened)["message"].as_str().is_some_and(|m| !m.is_empty() && m.len() < 500), "{label}: a refusal says why (rule 15)");
+    assert!(recovery(opened)["replayed"].is_u64() && recovery(opened)["rolledBack"].is_u64(), "{label}: {opened}");
+    assert!(!failed(opened).is_empty(), "{label}: a refusal lists what it left alone (rule 15)");
 }
 
 fn assert_clean_after_open(fx: &Fixture, label: &str) {
@@ -60,28 +70,34 @@ fn err_of(r: notecraft_engine::CmdResult) -> CmdError {
     r.unwrap_err()
 }
 
+/// `content` without the craft-atomic temporaries a failed attempt may have left beside targets.
+fn without_temporaries(mut state: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    state.retain(|k, _| !k.contains("craft_tmp"));
+    state
+}
+
 // AT-L0-10-a
 #[test]
 fn at_l0_10_a_crash_at_every_step_of_a_move_reopens_before_or_after() {
     let r = reference();
     for k in 0..=r.n {
         let fx = crashed(&r, k);
+        let journal_there = k >= r.h && k < r.r;
+        assert_eq!(!journal_paths(&fx.ws).is_empty(), journal_there, "k={k}: the crash left a journal exactly between its write and its removal");
         let (mut s, opened) = reopen(&fx);
         assert_eq!(opened["readOnly"], json!(false), "k={k}");
         let state = content(&fx.ws);
         if k < r.c {
             assert_eq!(state, r.before, "k={k}: a crash before the commit point must give the state before");
         } else {
-            assert_eq!(state, r.after, "k={k}: a crash after the commit point must give the state after");
+            assert_eq!(state, r.after, "k={k}: a crash at or after the commit point must give the state after (roll forward)");
         }
-        let rec = recovery(&opened);
-        if k < r.h || k >= r.c {
-            assert!(rec.is_null(), "k={k}: nothing to recover, got {rec}");
+        if journal_there {
+            let rec = recovery(&opened);
+            assert_eq!(failed(&opened), Vec::<String>::new(), "k={k}");
+            assert_eq!(rec["replayed"], json!(r.apply - (k - r.h)), "k={k}: recovery applies the operations not yet applied, and only those");
         } else {
-            assert_eq!(rec["state"], json!("rolled_back"), "k={k}");
-            assert_eq!(rec["command"], json!("test.writeFiles"), "k={k}");
-            // Each target op is one change; the head was armed before the first of them.
-            assert_eq!(rec["restored"], json!(k - r.h), "k={k}");
+            assert_no_recovery(&opened, &format!("k={k}"));
         }
         assert_clean_after_open(&fx, &format!("k={k}"));
         // The reopened session is usable, not stuck in recovery.
@@ -105,7 +121,7 @@ fn crash_during_a_multi_file_undo_reopens_before_or_after() {
     };
     let (done, ops) = run(usize::MAX);
     assert_eq!(content(&done.ws), r.before, "an undone move gives back the original state");
-    let c = position(&ops, Op::Remove, JOURNAL_HEAD).expect("a 12-file undo is journaled");
+    let c = journal_position(&ops, Op::Write, 0).expect("a 12-file undo is journaled");
     let n = mutating(&ops).len();
     for k in 0..=n {
         let (fx, _) = run(k);
@@ -139,10 +155,10 @@ fn a_single_file_commit_keeps_no_journal_and_a_crash_leftover_is_swept() {
     assert!(!temp.exists(), "the open sweeps crash leftovers");
     assert_eq!(std::fs::read(fx.ws.join("pages/a.md")).unwrap(), a_before);
     assert!(leftovers(&fx.ws).is_empty());
-    assert!(recovery(&opened).is_null());
+    assert_no_recovery(&opened, "no journal was found");
 }
 
-// ADR 0006 #2
+// ADR 0008 #5
 #[test]
 fn journal_only_for_two_or_more_changes() {
     let fx = move_fixture();
@@ -152,69 +168,133 @@ fn journal_only_for_two_or_more_changes() {
     let ops = ctl.ops();
     assert!(ops.iter().any(|(o, p)| *o == Op::Write && p == "pages/x.md"));
     assert!(ops.iter().all(|(_, p)| !is_reserved(p)), "one real change is not journaled: {ops:?}");
+    assert!(ops.iter().all(|(o, _)| *o != Op::Stage), "one real change is one atomic write, nothing is staged: {ops:?}");
 
     // Two real changes are.
     write_ok(&mut s, &[("pages/l0.md", "changed"), ("pages/y.md", "new")]);
-    assert!(ctl.ops().iter().any(|(o, p)| *o == Op::Write && p == JOURNAL_HEAD));
+    assert!(ctl.ops().iter().any(|(o, p)| *o == Op::Write && p.starts_with(&format!("{JOURNAL_DIR}/"))), "a write under .local/journal/");
 }
 
-// ADR 0006 #4: the order of the steps.
+// ADR 0008 #5, SPEC 5.0.6: the order of the steps.
 #[test]
 fn the_journal_protocol_orders_its_steps() {
     let r = reference();
     let log = &r.log;
-    let targets = staged_paths(&move_params(5));
-    let head_w = log.iter().position(|(o, p)| *o == Op::Write && p == JOURNAL_HEAD).unwrap();
-    let head_rm = log.iter().position(|(o, p)| *o == Op::Remove && p == JOURNAL_HEAD).unwrap();
-    let first_journal = log.iter().position(|(o, p)| *o == Op::Write && is_reserved(p)).unwrap();
+    let params = move_params(5);
+    let targets = staged_paths(&params);
+    let written: Vec<String> = params["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f.get("remove").and_then(Value::as_bool) != Some(true))
+        .map(|f| f["path"].as_str().unwrap().to_string())
+        .collect();
+    let removed: Vec<String> = targets.iter().filter(|t| !written.contains(t)).cloned().collect();
 
+    let index = |op: Op, pred: &dyn Fn(&str) -> bool| -> Vec<usize> { (0..log.len()).filter(|&i| log[i].0 == op && pred(&log[i].1)).collect() };
+    let journal_w = index(Op::Write, &|p| is_journal(p));
+    let journal_rm = index(Op::Remove, &|p| is_journal(p));
+    assert_eq!((journal_w.len(), journal_rm.len()), (1, 1), "one journal: written once, removed once");
+    let (jw, jr) = (journal_w[0], journal_rm[0]);
+    assert_eq!(log[jw].1, log[jr].1, "the journal that is removed is the one that was written");
+    assert!(jw < jr);
+
+    // Every target is read (planned, hash-checked) before anything is written.
+    let first_mutation = log.iter().position(|(o, _)| *o != Op::Read).unwrap();
     for t in &targets {
-        assert!(log[..first_journal].contains(&(Op::Read, t.clone())), "{t} must be read (planned) before anything is journaled");
+        assert!(log[..first_mutation].contains(&(Op::Read, t.clone())), "{t} must be read before anything is staged");
     }
-    let blob_writes: Vec<usize> = (0..log.len()).filter(|&i| log[i].0 == Op::Write && is_reserved(&log[i].1) && log[i].1 != JOURNAL_HEAD).collect();
-    let existing = targets.iter().filter(|t| r.before.contains_key(*t)).count();
-    assert_eq!(blob_writes.len(), existing, "one blob for each file that existed");
-    assert!(blob_writes.iter().all(|&i| i < head_w), "every blob is written before the head");
 
-    let target_ops: Vec<usize> = (0..log.len()).filter(|&i| log[i].0 != Op::Read && !is_reserved(&log[i].1)).collect();
-    assert_eq!(target_ops.len(), targets.len());
-    assert!(target_ops.iter().all(|&i| i > head_w), "no target is touched before the head is armed");
-    assert!(target_ops.iter().all(|&i| i < head_rm), "the head stays until the last target is done");
-    let blob_removes: Vec<usize> = (0..log.len()).filter(|&i| log[i].0 == Op::Remove && is_reserved(&log[i].1) && log[i].1 != JOURNAL_HEAD).collect();
-    assert!(blob_removes.iter().all(|&i| i > head_rm), "blobs go after the commit point");
+    // One temporary per written target, all before the journal; none for a removed one.
+    let staged = index(Op::Stage, &|_| true);
+    let mut staged_paths_: Vec<String> = staged.iter().map(|&i| log[i].1.clone()).collect();
+    staged_paths_.sort();
+    let mut want = written.clone();
+    want.sort();
+    assert_eq!(staged_paths_, want, "each written target gets one temporary, a removed one none");
+    assert!(staged.iter().all(|&i| i < jw), "every temporary is staged before the commit point");
+
+    // The apply: a rename per written target, a remove per removed one, between the two journal ops.
+    let renames = index(Op::Rename, &|_| true);
+    let removes = index(Op::Remove, &|p| !is_journal(p));
+    let mut renamed: Vec<String> = renames.iter().map(|&i| log[i].1.clone()).collect();
+    renamed.sort();
+    assert_eq!(renamed, want);
+    let mut gone: Vec<String> = removes.iter().map(|&i| log[i].1.clone()).collect();
+    gone.sort();
+    let mut want_removed = removed.clone();
+    want_removed.sort();
+    assert_eq!(gone, want_removed);
+    assert!(
+        renames.iter().chain(&removes).all(|&i| jw < i && i < jr),
+        "no target is touched before the journal is written, and the journal stays until the last is done"
+    );
+
+    // Nothing else is written, and nothing but the journal under `.local/`.
+    let all_mutations = mutating(log);
+    assert_eq!(all_mutations.len(), staged.len() + 1 + renames.len() + removes.len() + 1, "no other mutating op: {all_mutations:?}");
+    assert!(all_mutations.iter().filter(|(_, p)| is_reserved(p)).all(|(_, p)| is_journal(p)), "{all_mutations:?}");
 }
 
-// ADR 0006 #4: success only after the head is gone.
+// ADR 0008 #5: success is the state after; the journal removal is best effort.
 #[test]
-fn success_is_returned_only_after_the_head_removal() {
+fn success_is_returned_only_once_the_journal_is_written_and_applied() {
     let r = reference();
+
+    // A failure at the journal write: nothing is committed.
     let fx = clone_fixture(&r.base);
-    let (mut s, _) = flaky_session(&fx, &[r.c], true);
+    let h0 = full_state(&fx.ws);
+    let (mut s, _) = flaky_session(&fx, &[r.h], true);
     let e = err_of(s.run("test.writeFiles", &move_params(5)));
     assert!(!e.message.is_empty());
-    assert_eq!(content(&fx.ws), r.before, "a command that could not commit leaves the state before");
+    assert_eq!(full_state(&fx.ws), h0, "a command that could not commit leaves the state before, no temporary and no journal");
+    assert!(!s.can_undo());
+
+    // A failure at the journal removal: every target holds its after bytes, so the command succeeded.
+    let fx = clone_fixture(&r.base);
+    let (mut s, _) = flaky_session(&fx, &[r.r], true);
+    s.run("test.writeFiles", &move_params(5)).unwrap();
+    assert_eq!(content(&fx.ws), r.after);
+    assert!(s.can_undo(), "a successful command is in the history");
+    assert_eq!(journal_paths(&fx.ws).len(), 1, "the journal could not be removed and is still there");
+    write_ok(&mut s, &[("pages/z.md", "z")]);
+    assert!(journal_files(&fx.ws).is_empty(), "the next commit removes it");
 }
 
-// ADR 0006 #5: the head says what recovery needs.
+// ADR 0008 #7: the journal says what recovery needs.
 #[test]
-fn the_head_lists_every_change_with_its_digests_and_the_blobs_hold_the_before_bytes() {
+fn the_journal_lists_every_operation_and_each_temporary_holds_the_after_bytes() {
     let r = reference();
     let fx = crashed(&r, r.h);
-    let journal = Journal::parse(&head_bytes(&fx)).unwrap();
-    assert_eq!(journal.command, "test.writeFiles");
+    let (path, journal) = the_journal(&fx.ws);
+    assert_eq!(path, format!("{JOURNAL_DIR}/{}.json", journal["txid"].as_str().unwrap()), "the file is named after the transaction");
+    assert!(journal["format"].as_str().unwrap().starts_with(JOURNAL_FAMILY));
+    assert_eq!(journal["command"], json!("test.writeFiles"));
     let params = move_params(5);
     let items = params["files"].as_array().unwrap();
-    assert_eq!(journal.entries.len(), items.len());
+    let ops = journal["ops"].as_array().unwrap();
+    assert_eq!(ops.len(), items.len(), "one operation per target");
     for item in items {
-        let path = item["path"].as_str().unwrap();
-        let (k, entry) = journal.entries.iter().enumerate().find(|(_, e)| e.path.as_str() == path).unwrap_or_else(|| panic!("no entry for {path}"));
-        let was = r.before.get(path);
-        assert_eq!(entry.before, was.map(|b| digest(b)), "{path}: before");
-        let removed = item.get("remove").and_then(Value::as_bool) == Some(true);
-        let expect_after = if removed { None } else { Some(digest(item["content"].as_str().unwrap().as_bytes())) };
-        assert_eq!(entry.after, expect_after, "{path}: after");
-        if let Some(bytes) = was {
-            assert_eq!(&std::fs::read(fx.ws.join(journal_blob(k))).unwrap(), bytes, "{path}: blob");
+        let target = item["path"].as_str().unwrap();
+        let op = ops.iter().find(|o| o["path"] == json!(target)).unwrap_or_else(|| panic!("no operation for {target}"));
+        let was = r.before.get(target);
+        assert_eq!(op["before"], json!(was.map(|b| digest(b))), "{target}: before");
+        if item.get("remove").and_then(Value::as_bool) == Some(true) {
+            assert_eq!(op["op"], json!("delete"), "{target}");
+            assert_eq!(op["after"], Value::Null, "{target}");
+            assert!(op.get("temp").is_none(), "{target}: a delete has no temporary");
+        } else {
+            let bytes = item["content"].as_str().unwrap().as_bytes();
+            assert_eq!(op["op"], json!("write"), "{target}");
+            assert_eq!(op["after"], json!(digest(bytes)), "{target}: after");
+            let temp = op["temp"].as_str().unwrap_or_else(|| panic!("{target}: no temp"));
+            assert_eq!(
+                temp.rsplit_once('/').map(|(f, _)| f),
+                target.rsplit_once('/').map(|(f, _)| f),
+                "{target}: the temporary is beside its target"
+            );
+            assert!(temp.contains("craft_tmp"), "{temp}");
+            assert_eq!(std::fs::read(fx.ws.join(temp)).unwrap(), bytes, "{target}: the temporary holds the after bytes");
         }
     }
 }
@@ -252,7 +332,8 @@ fn at_l0_10_b_a_failing_command_leaves_the_tree_hash_unchanged() {
     let e = check("read-only", ro.run("test.writeFiles", &writes(&[("pages/a.md", "1"), ("pages/b.md", "2")])));
     assert_eq!(code(&e), "read_only");
 
-    // A real OS failure on the third target: its parent is a regular file.
+    // A real OS failure on the third target: its parent is a regular file. The failure comes
+    // before the commit point or during the apply; either way the compensation puts it all back.
     let e = check("os failure", s.run("test.writeFiles", &writes(&[("pages/a.md", "1"), ("pages/b.md", "2"), ("attachments/x/c.md", "3")])));
     assert_eq!(code(&e), "io");
     // The rollback finished, so the session carries on.
@@ -271,97 +352,141 @@ fn at_l0_10_b_a_failure_at_every_step_leaves_the_tree_hash_unchanged() {
         let after = content(&probe.ws);
         let ops = log.lock().unwrap().clone();
         let n = mutating(&ops).len();
-        let c = position(&ops, Op::Remove, JOURNAL_HEAD);
-        assert_eq!(c.is_some(), journaled);
+        let removal = journal_position(&ops, Op::Remove, 0);
+        assert_eq!(removal.is_some(), journaled);
 
         for k in 1..=n {
             let fx = clone_fixture(&base);
             let h0 = full_state(&fx.ws);
             let (mut s, _) = flaky_session(&fx, &[k], journaled);
-            match s.run("test.writeFiles", &move_params(5)) {
-                Err(_) => assert_eq!(full_state(&fx.ws), h0, "journaled={journaled} k={k}"),
-                Ok(_) => assert_eq!(content(&fx.ws), after, "journaled={journaled} k={k}: success means the state after"),
+            let result = s.run("test.writeFiles", &move_params(5));
+            if Some(k) == removal {
+                // Every target holds its after bytes: the command succeeded, the journal is left
+                // for the next lock holder.
+                assert!(result.is_ok(), "journaled: a failed journal removal is not a failed command");
+                assert_eq!(content(&fx.ws), after, "k={k}");
+                continue;
             }
-            if Some(k) == c {
-                let fx = clone_fixture(&base);
-                let (mut s, _) = flaky_session(&fx, &[k], journaled);
-                assert!(s.run("test.writeFiles", &move_params(5)).is_err(), "a failed head removal is a failed command");
+            match result {
+                Err(_) => assert_eq!(full_state(&fx.ws), h0, "journaled={journaled} k={k}: the state before, no temporary, no journal"),
+                Ok(_) => {
+                    assert!(!journaled, "journaled k={k}: only the journal removal may fail without failing the command");
+                    assert_eq!(content(&fx.ws), after, "journaled={journaled} k={k}: success means the state after");
+                }
             }
         }
     }
 }
 
-// AT-L0-10-b (rollback refused), part (a)
+// AT-L0-10-b (compensation refused), part (a)
 #[test]
 fn a_refused_rollback_is_finished_by_the_next_open() {
     let r = reference();
-    // The second target op fails and the disk takes nothing more: the rollback cannot run.
-    let (fx, res) = crash_run(&r, r.h + 1);
+    // The disk stops after the first target was applied: the compensation cannot run either.
+    let (fx, res) = crash_run(&r, r.a);
     let e = err_of(res);
     assert!(e.details.contains_key("unrestored"), "{:?}", e.details);
-    assert_ne!(content(&fx.ws), r.before, "the crash left the first target changed");
+    assert_ne!(content(&fx.ws), r.before, "the first target was applied");
+    assert_ne!(content(&fx.ws), r.after, "and the rest was not");
     let (_s, opened) = reopen(&fx);
-    assert_eq!(content(&fx.ws), r.before);
-    assert_eq!(recovery(&opened)["state"], json!("rolled_back"));
+    assert_eq!(content(&fx.ws), r.after, "recovery rolls forward, as the journal says");
+    assert_eq!(failed(&opened), Vec::<String>::new());
+    assert_eq!(recovery(&opened)["replayed"], json!(r.apply - 1));
     assert_clean_after_open(&fx, "open");
 }
 
-// AT-L0-10-b (rollback refused), part (b)
+/// The mutating attempts that make a move stick after its commit point: the second apply op
+/// fails, and so does the journal of the compensation (found by running the move once with only
+/// the first failure). The original journal then stays on disk.
+fn stuck_failures(r: &Reference) -> Vec<usize> {
+    let probe = clone_fixture(&r.base);
+    let (mut s, log) = flaky_session(&probe, &[r.a + 1], true);
+    let e = err_of(s.run("test.writeFiles", &move_params(5)));
+    assert!(!e.details.contains_key("unrestored"), "with one failing op the compensation succeeds: {:?}", e.details);
+    assert_eq!(content(&probe.ws), r.before);
+    let ops = log.lock().unwrap().clone();
+    let q = journal_position(&ops, Op::Write, 1).expect("the compensation writes a journal of its own (ADR 0008 #13)");
+    assert!(q > r.a + 1);
+    vec![r.a + 1, q]
+}
+
+// AT-L0-10-b (compensation refused), part (b)
 #[test]
 fn a_refused_rollback_is_finished_by_the_next_commit() {
     let r = reference();
     let fx = clone_fixture(&r.base);
-    // The second target op fails, and so does the first rollback write; later ops work.
-    let (mut s, _) = flaky_session(&fx, &[r.h + 2, r.h + 3], true);
+    let (mut s, _) = flaky_session(&fx, &stuck_failures(&r), true);
     let e = err_of(s.run("test.writeFiles", &move_params(5)));
     assert!(e.details.contains_key("unrestored"), "{:?}", e.details);
     assert_ne!(content(&fx.ws), r.before);
+    assert!(!s.can_undo(), "a failed command leaves no undo step");
 
     write_ok(&mut s, &[("pages/z.md", "z")]);
-    let mut expect = r.before.clone();
+    let mut expect = r.after.clone();
     expect.insert("pages/z.md".to_string(), b"z".to_vec());
-    assert_eq!(content(&fx.ws), expect, "the commit recovers first, then makes its one change");
+    assert_eq!(without_temporaries(content(&fx.ws)), expect, "the commit recovers first (forward), then makes its one change");
     assert!(journal_files(&fx.ws).is_empty());
 }
 
-// ADR 0006 #7
+// AT-L0-10-c, in a session
 #[test]
 fn a_pending_recovery_that_is_refused_blocks_the_next_commit() {
     let r = reference();
     let fx = clone_fixture(&r.base);
-    let (mut s, _) = flaky_session(&fx, &[r.h + 2, r.h + 3], true);
+    let (mut s, _) = flaky_session(&fx, &stuck_failures(&r), true);
     err_of(s.run("test.writeFiles", &move_params(5)));
     // Someone edits a file the journal covers: recovery must not overwrite it.
     std::fs::write(fx.ws.join("pages/l0.md"), "edited by hand").unwrap();
-    let h = full_state(&fx.ws);
     let e = err_of(s.run("test.writeFiles", &writes(&[("pages/z.md", "z")])));
-    assert_eq!(code(&e), "io");
-    assert_eq!(detail(&e, "reason"), Some("recovery_pending"));
-    assert_eq!(full_state(&fx.ws), h, "nothing else is written");
-    // Undo is a commit too.
-    assert!(s.run("edit.undo", &json!({})).is_err());
-    assert_eq!(full_state(&fx.ws), h);
+    assert_eq!(code(&e), "read_only");
+    assert_eq!(detail(&e, "reason"), Some("recovery"));
+    assert!(!fx.ws.join("pages/z.md").exists(), "the command did not run");
+    assert_eq!(std::fs::read(fx.ws.join("pages/l0.md")).unwrap(), b"edited by hand", "the hand edit is kept");
+    assert_eq!(journal_paths(&fx.ws).len(), 1, "the journal is kept");
+
+    // The session stays read-only: nothing else is written, undo included.
+    let h = full_state(&fx.ws);
+    for id in ["test.writeFiles", "edit.undo"] {
+        let params = if id == "edit.undo" { json!({}) } else { writes(&[("pages/y.md", "y")]) };
+        let e = err_of(s.run(id, &params));
+        assert_eq!(code(&e), "read_only", "{id}");
+        assert_eq!(detail(&e, "reason"), Some("recovery"), "{id}");
+        assert_eq!(full_state(&fx.ws), h, "{id}: nothing else is written");
+    }
 }
 
-// ADR 0006 #6
+/// The state of a crash after the commit point with no operation applied.
+fn committed(r: &Reference) -> Fixture {
+    crashed(r, r.h)
+}
+
+// AT-L0-10-c
 #[test]
-fn recovery_refuses_when_a_file_changed_since_the_crash() {
+fn at_l0_10_c_a_file_changed_by_someone_else_is_left_and_listed() {
     let r = reference();
-    let fx = crashed(&r, r.h);
-    let edited = fx.ws.join("pages/l0.md");
+    let fx = committed(&r);
+    let target = "pages/l0.md";
+    let (journal_path, journal) = the_journal(&fx.ws);
+    let temp = temp_of(&journal, target).expect("l0 is rewritten by a write operation");
+    let edited = fx.ws.join(target);
     let mut bytes = std::fs::read(&edited).unwrap();
     bytes.extend_from_slice(b"\nedited outside NoteCraft\n");
     std::fs::write(&edited, &bytes).unwrap();
-    let h = full_state(&fx.ws);
 
     let (mut s, opened) = reopen(&fx);
-    assert_refused(&opened, "conflict");
-    assert_eq!(recovery(&opened)["reason"], json!("conflict"));
-    assert!(recovery(&opened)["paths"].as_array().unwrap().contains(&json!("pages/l0.md")));
-    assert_eq!(full_state(&fx.ws), h, "a refused recovery writes nothing and keeps the journal");
-    assert_eq!(std::fs::read(&edited).unwrap(), bytes, "the hand edit is kept");
+    assert_refused(&opened, "changed");
+    assert_eq!(failed(&opened), vec![target.to_string()], "the file that is neither before nor after is listed, and only it");
+    assert_eq!(recovery(&opened)["replayed"], json!(r.apply - 1), "every other operation was replayed");
+    assert_eq!(recovery(&opened)["rolledBack"], json!(0));
     assert!(s.read_only());
+    assert_eq!(std::fs::read(&edited).unwrap(), bytes, "the hand edit is kept");
+    let mut expect = r.after.clone();
+    expect.insert(target.to_string(), bytes.clone());
+    expect.insert(temp.clone(), link_body(0, true).into_bytes());
+    assert_eq!(content(&fx.ws), expect, "everything else is after; the edited target's temporary is kept with its bytes");
+    assert_eq!(journal_paths(&fx.ws), vec![journal_path.clone()], "the journal is kept: it holds the only copy of the after bytes");
 
+    let h = full_state(&fx.ws);
     for id in ["test.writeFiles", "edit.undo"] {
         let params = if id == "edit.undo" { json!({}) } else { writes(&[("pages/z.md", "z")]) };
         let e = err_of(s.run(id, &params));
@@ -370,111 +495,149 @@ fn recovery_refuses_when_a_file_changed_since_the_crash() {
     }
     assert_eq!(full_state(&fx.ws), h);
 
-    // The way out: the user removes the journal; the edit stays.
+    // The way out is the user's: remove the journal; the edit stays and the sweep takes the temporary.
     std::fs::remove_dir_all(fx.ws.join(JOURNAL_DIR)).unwrap();
     let (_s, reopened) = reopen(&fx);
     assert_eq!(reopened["readOnly"], json!(false));
+    assert_no_recovery(&reopened, "the journal is gone");
     assert_eq!(std::fs::read(&edited).unwrap(), bytes);
+    assert!(!fx.ws.join(&temp).exists(), "a temporary without a journal is rolled back");
 }
 
-/// A workspace crashed after every target was changed and before the head was removed.
-fn all_applied(r: &Reference) -> Fixture {
-    crashed(r, r.c - 1)
+/// The first journal of `fx` with `f` applied, planted back under the same name.
+fn edit_journal(fx: &Fixture, f: impl FnOnce(&mut Value)) -> String {
+    let (path, mut journal) = the_journal(&fx.ws);
+    f(&mut journal);
+    plant_journal(&fx.ws, &path, &journal);
+    path
 }
 
-fn head_value(fx: &Fixture) -> Value {
-    serde_json::from_slice(&head_bytes(fx)).unwrap()
-}
-
-// ADR 0006 #6
+// ADR 0008 #6
 #[test]
 fn recovery_refuses_a_corrupt_or_newer_journal_and_writes_nothing() {
     let r = reference();
-    let cx = all_applied(&r);
-    let head = head_value(&cx);
-    let journal = Journal::parse(&head_bytes(&cx)).unwrap();
-    let with_before = journal.entries.iter().position(|e| e.before.is_some()).unwrap();
+    let cx = committed(&r);
+    let (path, journal) = the_journal(&cx.ws);
+    let first_write = journal["ops"].as_array().unwrap().iter().position(|o| o["op"] == json!("write")).unwrap();
 
-    type Plant = Box<dyn Fn(&Fixture)>;
-    let edit_head = |f: fn(&mut Value)| -> Plant {
-        let head = head.clone();
-        Box::new(move |fx: &Fixture| {
-            let mut v = head.clone();
-            f(&mut v);
-            plant_head(fx, &serde_json::to_vec_pretty(&v).unwrap());
+    type Plant = Box<dyn Fn(&Fixture, &str)>;
+    let edit = |f: fn(&mut Value, usize)| -> Plant {
+        Box::new(move |fx: &Fixture, path: &str| {
+            let mut v: Value = serde_json::from_slice(&std::fs::read(fx.ws.join(path)).unwrap()).unwrap();
+            let k = v["ops"].as_array().unwrap().iter().position(|o| o["op"] == json!("write")).unwrap();
+            f(&mut v, k);
+            plant_journal(&fx.ws, path, &v);
         })
     };
-    let blob = journal_blob(with_before);
-    let cases: Vec<(&str, &str, Plant)> = vec![
-        ("invalid json", "corrupt", Box::new(|fx: &Fixture| plant_head(fx, b"{not json"))),
-        ("newer format", "newer", edit_head(|v| v["format"] = json!("notecraft-journal2"))),
-        ("path outside", "corrupt", edit_head(|v| v["entries"][0]["path"] = json!("../x"))),
-        ("missing blob", "corrupt", Box::new(move |fx: &Fixture| std::fs::remove_file(fx.ws.join(&blob)).unwrap())),
-        (
-            "blob digest mismatch",
-            "corrupt",
-            Box::new(move |fx: &Fixture| std::fs::write(fx.ws.join(journal_blob(with_before)), b"not the before bytes").unwrap()),
-        ),
+    let cases: Vec<(&str, Plant)> = vec![
+        ("invalid json", Box::new(|fx: &Fixture, p: &str| plant_file(&fx.ws, p, b"{not json"))),
+        ("newer format", edit(|v, _| v["format"] = json!(format!("{JOURNAL_FAMILY}2")))),
+        ("path outside", edit(|v, k| v["ops"][k]["path"] = json!("../x"))),
+        ("reserved path", edit(|v, k| v["ops"][k]["path"] = json!(".local/lock"))),
+        ("temp in another folder", edit(|v, k| v["ops"][k]["temp"] = json!(".x.1-1.craft_tmp"))),
+        ("temp is a user's file", edit(|v, k| v["ops"][k]["temp"] = json!("pages/l1.md"))),
     ];
-    for (label, reason, plant) in cases {
+    for (label, plant) in cases {
         let fx = clone_fixture(&cx);
-        plant(&fx);
+        plant(&fx, &path);
         let h = full_state(&fx.ws);
         let (s, opened) = reopen(&fx);
         assert_refused(&opened, label);
-        assert_eq!(recovery(&opened)["reason"], json!(reason), "{label}");
+        assert_eq!(failed(&opened), vec![path.clone()], "{label}: an unusable journal lists its own path");
+        assert_eq!(recovery(&opened)["replayed"], json!(0), "{label}");
         assert_eq!(full_state(&fx.ws), h, "{label}: nothing is written");
         assert!(s.read_only(), "{label}");
     }
+
+    // A temporary that is gone or holds other bytes: that target is left alone and listed; the
+    // other operations are independent and still replayed.
+    let target = journal["ops"][first_write]["path"].as_str().unwrap().to_string();
+    let temp = journal["ops"][first_write]["temp"].as_str().unwrap().to_string();
+    type Spoil = Box<dyn Fn(&Fixture)>;
+    let spoils: Vec<(&str, Spoil)> = vec![
+        (
+            "missing temporary",
+            Box::new({
+                let temp = temp.clone();
+                move |fx: &Fixture| std::fs::remove_file(fx.ws.join(&temp)).unwrap()
+            }),
+        ),
+        (
+            "temporary of the wrong digest",
+            Box::new({
+                let temp = temp.clone();
+                move |fx: &Fixture| std::fs::write(fx.ws.join(&temp), b"not the after bytes").unwrap()
+            }),
+        ),
+    ];
+    for (label, spoil) in spoils {
+        let fx = clone_fixture(&cx);
+        spoil(&fx);
+        let (_s, opened) = reopen(&fx);
+        assert_refused(&opened, label);
+        assert_eq!(failed(&opened), vec![target.clone()], "{label}");
+        assert!(!fx.ws.join(&target).exists(), "{label}: the target is untouched");
+        assert_eq!(recovery(&opened)["replayed"], json!(r.apply - 1), "{label}");
+        assert_eq!(journal_paths(&fx.ws), vec![path.clone()], "{label}: the journal is kept");
+    }
 }
 
-// ADR 0006 #6: all or nothing, however late the bad blob is needed.
+// ADR 0008 #6: a temporary is checked against its digest before it is renamed over a target.
 #[test]
-fn a_blob_that_fails_its_digest_stops_recovery_before_any_write() {
+fn a_temporary_that_fails_its_digest_is_never_renamed() {
     let r = reference();
-    let cx = all_applied(&r);
-    let journal = Journal::parse(&head_bytes(&cx)).unwrap();
-    // Recovery restores in reverse order, so the first entry is the last one it would write.
-    let first = journal.entries.iter().position(|e| e.before.is_some()).unwrap();
-    assert_eq!(first, 0, "the move starts by removing an existing page");
-    std::fs::write(cx.ws.join(journal_blob(first)), b"tampered").unwrap();
-    let h = full_state(&cx.ws);
+    let cx = committed(&r);
+    let target = "pages/l0.md";
+    let (path, journal) = the_journal(&cx.ws);
+    let temp = temp_of(&journal, target).unwrap();
+    std::fs::write(cx.ws.join(&temp), b"tampered").unwrap();
     let (_s, opened) = reopen(&cx);
     assert_refused(&opened, "digest");
-    assert_eq!(recovery(&opened)["reason"], json!("corrupt"));
-    assert_eq!(full_state(&cx.ws), h, "entries later in the journal must not have been restored");
-    assert_eq!(content(&cx.ws), r.after, "the crash state is left as it was");
+    assert_eq!(failed(&opened), vec![target.to_string()]);
+    assert_eq!(content(&cx.ws).get(target), r.before.get(target), "the target still holds its before bytes");
+    assert_eq!(std::fs::read(cx.ws.join(&temp)).unwrap(), b"tampered", "the temporary is kept as it is");
+    assert_eq!(journal_paths(&cx.ws), vec![path]);
+    assert_eq!(content(&cx.ws).get("pages/l1.md"), r.after.get("pages/l1.md"), "the others were replayed, last one included");
 }
 
-// ADR 0006 #6
+// ADR 0008 #11
 #[test]
-fn recovery_is_pending_when_the_open_may_not_write() {
+fn a_journal_is_not_replayed_when_the_open_may_not_write() {
     let r = reference();
+    let targets = staged_paths(&move_params(5));
+    let assert_not_replayed = |opened: &Value, fx: &Fixture, h: &(String, BTreeMap<String, Vec<u8>>), label: &str| {
+        let rec = recovery(opened);
+        assert_eq!(rec["replayed"], json!(0), "{label}");
+        assert_eq!(rec["rolledBack"], json!(0), "{label}");
+        let listed = failed(opened);
+        for t in &targets {
+            assert!(listed.contains(t), "{label}: {t} was not applied and is listed: {listed:?}");
+        }
+        assert!(opened["notice"].as_str().is_some_and(|n| !n.is_empty()), "{label}: the notice says an interrupted change was not applied: {opened}");
+        assert_eq!(&full_state(&fx.ws), h, "{label}: a read-only open never recovers");
+    };
 
     // Requested read-only.
-    let fx = crashed(&r, r.h + 1);
+    let fx = committed(&r);
     let h = full_state(&fx.ws);
     let mut s = bare_session();
     let opened = s.run("workspace.open", &json!({"path": fx.project.to_str().unwrap(), "readOnly": true})).unwrap();
     assert_eq!(opened["readOnly"], json!(true));
     assert_eq!(opened["readOnlyReason"], json!("requested"));
-    assert_eq!(recovery(&opened)["state"], json!("pending"));
-    assert_eq!(recovery(&opened)["command"], json!("test.writeFiles"));
-    assert_eq!(full_state(&fx.ws), h, "a read-only open never recovers");
+    assert_not_replayed(&opened, &fx, &h, "requested");
 
     // Outside the write root.
-    let fx = crashed(&r, r.h + 1);
+    let fx = committed(&r);
     let h = full_state(&fx.ws);
     let w = fx.dir.path().join("w");
     std::fs::create_dir_all(&w).unwrap();
     let mut s = bare_session();
     s.set_roots(Some(Roots::new(fx.dir.path(), &w).unwrap()));
     let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
-    assert_eq!(recovery(&opened)["state"], json!("pending"));
-    assert_eq!(full_state(&fx.ws), h);
+    assert_not_replayed(&opened, &fx, &h, "outside the write root");
 
     // A newer format.
-    let fx = crashed(&r, r.h + 1);
+    let fx = committed(&r);
     let manifest = fx.ws.join("workspace.json");
     let text = std::fs::read_to_string(&manifest).unwrap();
     assert!(text.contains("notecraft-workspace1"));
@@ -482,11 +645,10 @@ fn recovery_is_pending_when_the_open_may_not_write() {
     let h = full_state(&fx.ws);
     let (_s, opened) = reopen(&fx);
     assert_eq!(opened["readOnlyReason"], json!("newerFormat"));
-    assert_eq!(recovery(&opened)["state"], json!("pending"));
-    assert_eq!(full_state(&fx.ws), h);
+    assert_not_replayed(&opened, &fx, &h, "newer format");
 }
 
-fn hostile_heads(head: &Value) -> Vec<(String, Vec<u8>)> {
+fn hostile_journals(journal: &Value) -> Vec<(String, Vec<u8>)> {
     let mut v: Vec<(String, Vec<u8>)> = Vec::new();
     let mut raw = |label: &str, bytes: Vec<u8>| v.push((label.to_string(), bytes));
     raw("empty", vec![]);
@@ -498,125 +660,180 @@ fn hostile_heads(head: &Value) -> Vec<(String, Vec<u8>)> {
     raw("over 4 MiB", vec![b' '; 4 * 1024 * 1024 + 1]);
     let mut edits: Vec<(String, Value)> = Vec::new();
     let mut edit = |label: &str, f: &dyn Fn(&mut Value)| {
-        let mut h = head.clone();
-        f(&mut h);
-        edits.push((label.to_string(), h));
+        let mut j = journal.clone();
+        f(&mut j);
+        edits.push((label.to_string(), j));
     };
-    edit("format missing", &|h| {
-        h.as_object_mut().unwrap().remove("format");
+    // ops[0] deletes an existing page, ops[1] writes a new one (see `move_params`).
+    edit("format missing", &|j| {
+        j.as_object_mut().unwrap().remove("format");
     });
-    for tag in ["notecraft-journal0", "notecraft-journal1x", "notecraft-workspace1"] {
-        edit(tag, &|h| h["format"] = json!(tag));
+    for tag in ["notecraft-journal0", "notecraft-journal1x", "notecraft-workspace1", "notecraft-journal2"] {
+        edit(tag, &|j| j["format"] = json!(tag));
     }
-    edit("1 MiB tag", &|h| h["format"] = json!(format!("notecraft-journal{}", "1".repeat(1 << 20))));
-    edit("command number", &|h| h["command"] = json!(7));
-    edit("command 1 MiB", &|h| h["command"] = json!("c".repeat(1 << 20)));
-    edit("entries object", &|h| h["entries"] = json!({}));
-    edit("entries empty", &|h| h["entries"] = json!([]));
-    edit("entries 100001", &|h| h["entries"] = Value::Array(vec![json!(0); 100_001]));
-    edit("entry not an object", &|h| h["entries"][0] = json!(5));
-    for p in ["/x", ".cache/journal/head.json", ".CACHE/x", ".local/lock", ".LOCAL/journal/x.json", "con.md", ""] {
-        edit(&format!("path {p:?}"), &|h| h["entries"][0]["path"] = json!(p));
+    edit("1 MiB tag", &|j| j["format"] = json!(format!("{JOURNAL_FAMILY}{}", "1".repeat(1 << 20))));
+    edit("txid number", &|j| j["txid"] = json!(7));
+    edit("command number", &|j| j["command"] = json!(7));
+    edit("command 1 MiB", &|j| j["command"] = json!("c".repeat(1 << 20)));
+    edit("ops object", &|j| j["ops"] = json!({}));
+    edit("ops empty", &|j| j["ops"] = json!([]));
+    edit("ops 100001", &|j| j["ops"] = Value::Array(vec![json!(0); 100_001]));
+    edit("op not an object", &|j| j["ops"][0] = json!(5));
+    for p in ["/x", ".cache/x", ".CACHE/x", ".local/lock", ".LOCAL/journal/x.json", "con.md", "", "../x"] {
+        edit(&format!("path {p:?}"), &|j| j["ops"][0]["path"] = json!(p));
     }
-    edit("path number", &|h| h["entries"][0]["path"] = json!(5));
-    edit("duplicate paths", &|h| {
-        let p = h["entries"][0]["path"].clone();
-        h["entries"][1]["path"] = p;
+    edit("path number", &|j| j["ops"][0]["path"] = json!(5));
+    edit("duplicate paths", &|j| {
+        let p = j["ops"][0]["path"].clone();
+        j["ops"][1]["path"] = p;
     });
+    for t in ["pages/l1.md", "other/.x.1-1.craft_tmp", "../.x.1-1.craft_tmp", "pages/new/.p0.md.craft_tmp", "", "/etc/.x.1-1.craft_tmp"] {
+        edit(&format!("temp {t:?}"), &|j| j["ops"][1]["temp"] = json!(t));
+    }
+    edit("temp number", &|j| j["ops"][1]["temp"] = json!(5));
+    edit("temp missing", &|j| {
+        j["ops"][1].as_object_mut().unwrap().remove("temp");
+    });
+    for k in ["move", "rename", "WRITE", ""] {
+        edit(&format!("op {k:?}"), &|j| j["ops"][1]["op"] = json!(k));
+    }
+    edit("op number", &|j| j["ops"][1]["op"] = json!(5));
     let digest64 = "a".repeat(64);
     for (label, bad) in
         [("63 chars", "a".repeat(63)), ("65 chars", "a".repeat(65)), ("upper case", digest64.to_uppercase()), ("non hex", "g".repeat(64))]
     {
-        edit(&format!("before {label}"), &|h| h["entries"][0]["before"] = json!(bad));
-        edit(&format!("after {label}"), &|h| h["entries"][1]["after"] = json!(bad));
+        edit(&format!("before {label}"), &|j| j["ops"][0]["before"] = json!(bad));
+        edit(&format!("after {label}"), &|j| j["ops"][1]["after"] = json!(bad));
     }
-    edit("hash number", &|h| h["entries"][0]["before"] = json!(5));
-    edit("both null", &|h| {
-        h["entries"][0]["before"] = Value::Null;
-        h["entries"][0]["after"] = Value::Null;
-    });
-    for (label, h) in edits {
-        v.push((label, serde_json::to_vec(&h).unwrap()));
+    edit("hash number", &|j| j["ops"][0]["before"] = json!(5));
+    edit("delete without before", &|j| j["ops"][0]["before"] = Value::Null);
+    edit("write without after", &|j| j["ops"][1]["after"] = Value::Null);
+    for (label, j) in edits {
+        v.push((label, serde_json::to_vec(&j).unwrap()));
     }
     v
 }
 
-// Hostile input (recovery): every planted head is refused and writes nothing.
+/// A journal that is valid and already fully applied: one delete of a file that is absent.
+fn applied_journal(txid: &str) -> Value {
+    json!({
+        "format": format!("{JOURNAL_FAMILY}1"),
+        "txid": txid,
+        "command": "test.writeFiles",
+        "ops": [{"op": "delete", "path": "pages/gone.md", "before": "a".repeat(64), "after": null}],
+    })
+}
+
+// Hostile input (recovery): every planted journal is refused and writes nothing.
 #[test]
-fn recovery_survives_hostile_heads() {
+fn recovery_survives_hostile_journals() {
     let r = reference();
-    let cx = all_applied(&r);
-    let head = head_value(&cx);
-    for (label, bytes) in hostile_heads(&head) {
+    let cx = committed(&r);
+    let (path, journal) = the_journal(&cx.ws);
+    for (label, bytes) in hostile_journals(&journal) {
         let fx = clone_fixture(&cx);
-        plant_head(&fx, &bytes);
+        plant_file(&fx.ws, &path, &bytes);
         let h = full_state(&fx.ws);
         let opened = open_timeout(&fx.project).unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
         assert_refused(&opened, &label);
-        let reason = recovery(&opened)["reason"].as_str().unwrap().to_string();
-        assert!(reason == "corrupt" || reason == "newer", "{label}: {reason}");
+        assert_eq!(failed(&opened), vec![path.clone()], "{label}");
         assert_eq!(full_state(&fx.ws), h, "{label}");
     }
+
+    // Names that are not journals are left alone: the open is an ordinary clean open.
+    let fx = clone_fixture(&r.base);
+    for name in ["x.json", ".json", "x.txt", "head.json"] {
+        plant_file(&fx.ws, &format!("{JOURNAL_DIR}/{name}"), b"{}");
+    }
+    let id = "01H00000000000000000000001";
+    std::fs::create_dir_all(fx.ws.join(format!("{JOURNAL_DIR}/{id}.json"))).unwrap();
+    let h = full_state(&fx.ws);
+    let opened = open_timeout(&fx.project).unwrap();
+    assert_eq!(opened["readOnly"], json!(false), "files that are not journals do not stop the open");
+    assert_no_recovery(&opened, "no journal among them");
+    assert_eq!(full_state(&fx.ws), h, "and they are left alone");
+
+    // More journals than the bound: no hang, nothing written to the pages, no journal skipped silently.
+    let fx = clone_fixture(&r.base);
+    for i in 0..1001 {
+        let id = format!("01H{i:023}");
+        plant_journal(&fx.ws, &format!("{JOURNAL_DIR}/{id}.json"), &applied_journal(&id));
+    }
+    let opened = open_timeout(&fx.project).unwrap();
+    assert_eq!(content(&fx.ws), r.before, "nothing in the pages changed");
+    assert!(
+        opened["readOnly"] == json!(true) || journal_paths(&fx.ws).len() <= 1,
+        "either the open refuses, or it replays up to the bound and leaves at most the one beyond it: {} left",
+        journal_paths(&fx.ws).len()
+    );
 }
 
-// Hostile input (recovery): blobs and heads that are not regular files, a target under a file.
+/// Opens `fx` and checks that `target` alone is listed and the others were replayed.
+fn assert_only_target_failed(fx: &Fixture, target: &str, replayed: usize, label: &str) {
+    let opened = open_timeout(&fx.project).unwrap_or_else(|e| panic!("{label}: {e}"));
+    assert_refused(&opened, label);
+    assert_eq!(failed(&opened), vec![target.to_string()], "{label}");
+    assert_eq!(recovery(&opened)["replayed"], json!(replayed), "{label}");
+    assert_eq!(journal_paths(&fx.ws).len(), 1, "{label}: the journal is kept");
+}
+
+// Hostile input (recovery): temporaries and targets that are not regular files.
 #[test]
-fn recovery_survives_hostile_blobs_and_targets() {
+fn recovery_survives_hostile_temporaries_and_targets() {
     let r = reference();
-    let cx = all_applied(&r);
-    let journal = Journal::parse(&head_bytes(&cx)).unwrap();
-    let blob = |fx: &Fixture| fx.ws.join(journal_blob(0));
-    assert!(journal.entries[0].before.is_some());
+    let cx = committed(&r);
+    let (path, journal) = the_journal(&cx.ws);
+    let target = "pages/new/p0.md";
+    let temp = temp_of(&journal, target).unwrap();
 
     // Larger than the read cap (4 MiB).
     let fx = clone_fixture(&cx);
-    std::fs::write(blob(&fx), vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
-    let h = full_state(&fx.ws);
-    assert_refused(&open_timeout(&fx.project).unwrap(), "huge blob");
-    assert_eq!(full_state(&fx.ws), h);
+    std::fs::write(fx.ws.join(&temp), vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    assert_only_target_failed(&fx, target, r.apply - 1, "huge temporary");
+    assert!(!fx.ws.join(target).exists());
 
-    // A folder where the blob should be.
+    // A folder where the temporary should be.
     let fx = clone_fixture(&cx);
-    std::fs::remove_file(blob(&fx)).unwrap();
-    std::fs::create_dir(blob(&fx)).unwrap();
-    let h = full_state(&fx.ws);
-    assert_refused(&open_timeout(&fx.project).unwrap(), "blob folder");
-    assert_eq!(full_state(&fx.ws), h);
+    std::fs::remove_file(fx.ws.join(&temp)).unwrap();
+    std::fs::create_dir(fx.ws.join(&temp)).unwrap();
+    assert_only_target_failed(&fx, target, r.apply - 1, "temporary folder");
+    assert!(fx.ws.join(&temp).is_dir());
 
-    // A FIFO where the blob should be: reading it would block forever.
+    // A FIFO where the temporary should be: reading it would block forever.
     #[cfg(unix)]
     {
         let fx = clone_fixture(&cx);
-        std::fs::remove_file(blob(&fx)).unwrap();
-        if std::process::Command::new("mkfifo").arg(blob(&fx)).status().is_ok_and(|s| s.success()) {
-            let h = full_state(&fx.ws);
-            assert_refused(&open_timeout(&fx.project).unwrap(), "blob fifo");
-            assert_eq!(full_state(&fx.ws), h);
+        std::fs::remove_file(fx.ws.join(&temp)).unwrap();
+        if std::process::Command::new("mkfifo").arg(fx.ws.join(&temp)).status().is_ok_and(|s| s.success()) {
+            assert_only_target_failed(&fx, target, r.apply - 1, "temporary fifo");
         }
     }
 
-    // head.json itself a folder: a value or an error, never a hang or a write.
-    let fx = clone_fixture(&r.base);
-    std::fs::create_dir_all(fx.ws.join(JOURNAL_HEAD)).unwrap();
-    let h = full_state(&fx.ws);
-    if let Ok(opened) = open_timeout(&fx.project) {
-        assert_eq!(opened["readOnly"], json!(true), "an unreadable journal must not open writable");
+    // A journal that is a folder: not a journal, so a value or an error, never a hang or a write.
+    let fx = clone_fixture(&cx);
+    std::fs::remove_file(fx.ws.join(&path)).unwrap();
+    std::fs::create_dir(fx.ws.join(&path)).unwrap();
+    let opened = open_timeout(&fx.project).unwrap();
+    assert!(fx.ws.join(&path).is_dir());
+    if opened["readOnly"] == json!(true) {
+        assert_eq!(opened["readOnlyReason"], json!("recovery"));
     }
-    assert_eq!(full_state(&fx.ws), h);
 
-    // A target whose parent is a regular file: the restore cannot be done.
+    // A target whose parent is a regular file: the replay cannot be done, and it says so.
     let fx = clone_fixture(&cx);
     std::fs::create_dir_all(fx.ws.join("attachments")).unwrap();
     std::fs::write(fx.ws.join("attachments/x"), "a file").unwrap();
-    let mut head = head_value(&fx);
-    head["entries"][0]["path"] = json!("attachments/x/y.md");
-    plant_head(&fx, &serde_json::to_vec(&head).unwrap());
+    edit_journal(&fx, |j| {
+        j["ops"][1]["path"] = json!("attachments/x/p0.md");
+        j["ops"][1]["temp"] = json!("attachments/x/.p0.md.1-1.craft_tmp");
+    });
     let opened = open_timeout(&fx.project).unwrap();
     assert_refused(&opened, "target under a file");
+    assert!(failed(&opened).contains(&"attachments/x/p0.md".to_string()), "{opened}");
     assert_eq!(std::fs::read(fx.ws.join("attachments/x")).unwrap(), b"a file");
 }
 
-// ADR 0006 #8 and the hostile staged paths
+// ADR 0008 #2 and the hostile staged paths
 #[test]
 fn cache_and_local_are_reserved_in_any_case_and_only_at_the_first_segment() {
     let fx = move_fixture();
@@ -659,7 +876,7 @@ fn a_clean_open_leaves_the_tree_hash_unchanged() {
     let fx = move_fixture();
     let h = full_state(&fx.ws);
     let (_s, opened) = reopen(&fx);
-    assert!(recovery(&opened).is_null());
+    assert_no_recovery(&opened, "a clean open");
     assert_eq!(full_state(&fx.ws), h);
 }
 
@@ -690,17 +907,18 @@ fn open_with_roots_on_the_workspace_folder_leaves_the_project_folder_alone() {
 fn a_command_after_a_refused_rollback_reads_the_recovered_bytes() {
     let r = reference();
     let fx = clone_fixture(&r.base);
-    let path = "pages/old/p0.md";
-    // The 2nd target op fails and so does the first rollback write.
-    let (mut s, _) = flaky_append_session(&fx, &[r.h + 2, r.h + 3]);
+    let path = "pages/l0.md";
+    // The disk stops after the first apply op: neither the move nor its compensation completes.
+    let (mut s, ctl) = crash_append_session(&fx, r.a);
     let e = err_of(s.run("test.writeFiles", &move_params(5)));
     assert!(e.details.contains_key("unrestored"), "{:?}", e.details);
-    assert_ne!(content(&fx.ws).get(path), r.before.get(path), "the crash left {path} changed");
+    assert_ne!(content(&fx.ws).get(path), r.after.get(path), "{path} is not yet rewritten");
+    ctl.heal();
 
     s.run("test.append", &json!({ "path": path })).unwrap();
-    let mut expect = r.before.clone();
+    let mut expect = r.after.clone();
     expect.get_mut(path).unwrap().extend_from_slice(SUFFIX.as_bytes());
-    assert_eq!(content(&fx.ws), expect, "the append is built on the recovered file, not the half-applied one");
+    assert_eq!(content(&fx.ws), expect, "the append is built on the recovered (after) file, not the half-applied one");
     assert!(journal_files(&fx.ws).is_empty());
 }
 
@@ -708,30 +926,29 @@ fn a_command_after_a_refused_rollback_reads_the_recovered_bytes() {
 #[test]
 fn undo_and_redo_run_a_pending_recovery_first() {
     let r = reference();
-    let target = "pages/old/p0.md";
-    let original = r.before[target].clone();
+    // A page the move does not touch.
+    let target = "pages/solo.md";
+    let original = b"solo\n".to_vec();
     let mut edited = original.clone();
     edited.extend_from_slice(SUFFIX.as_bytes());
     for redo in [false, true] {
         let fx = clone_fixture(&r.base);
-        // Mutating attempts before the failing move: 1 edit, plus 1 undo when testing redo.
-        let prior = if redo { 2 } else { 1 };
-        let (mut s, log) = flaky_append_session(&fx, &[prior + r.h + 2, prior + r.h + 3]);
+        fx.dir.put("proj/notecraft/pages/solo.md", "solo\n");
+        let (mut s, ctl) = crash_append_session(&fx, usize::MAX);
         s.run("test.append", &json!({ "path": target })).unwrap();
         assert_eq!(content(&fx.ws)[target], edited);
         if redo {
             s.run("edit.undo", &json!({})).unwrap();
             assert_eq!(content(&fx.ws)[target], original);
         }
-        assert_eq!(mutating(&log.lock().unwrap()).len(), prior);
-        let state = content(&fx.ws);
+        ctl.crash_after_more(r.a);
         let e = err_of(s.run("test.writeFiles", &move_params(5)));
         assert!(e.details.contains_key("unrestored"), "redo={redo}: {:?}", e.details);
-        assert_ne!(content(&fx.ws), state);
+        ctl.heal();
 
         let (cmd, want) = if redo { ("edit.redo", &edited) } else { ("edit.undo", &original) };
         s.run(cmd, &json!({})).unwrap();
-        let mut expect = state.clone();
+        let mut expect = r.after.clone();
         expect.insert(target.to_string(), want.clone());
         assert_eq!(content(&fx.ws), expect, "redo={redo}: {cmd} acts on the recovered tree");
         assert!(journal_files(&fx.ws).is_empty(), "redo={redo}");
@@ -742,21 +959,23 @@ fn undo_and_redo_run_a_pending_recovery_first() {
 #[test]
 fn recovery_refuses_a_created_target_it_cannot_read() {
     let r = reference();
-    let cx = all_applied(&r);
-    let journal = Journal::parse(&head_bytes(&cx)).unwrap();
-    let created = journal.entries.iter().find(|e| e.before.is_none()).unwrap().path.clone();
-    let target = cx.ws.join(created.as_str());
-    assert!(target.is_file());
-    std::fs::remove_file(&target).unwrap();
+    let cx = committed(&r);
+    let created = "pages/new/p0.md";
+    let (path, journal) = the_journal(&cx.ws);
+    assert!(
+        journal["ops"].as_array().unwrap().iter().any(|o| o["path"] == json!(created) && o["before"].is_null()),
+        "the target is created by the move"
+    );
+    let target = cx.ws.join(created);
+    assert!(!target.exists());
     std::fs::create_dir(&target).unwrap();
-    let h = full_state(&cx.ws);
 
     let (_s, opened) = reopen(&cx);
     assert_refused(&opened, "unreadable target");
-    assert_eq!(recovery(&opened)["reason"], json!("io"));
-    assert_eq!(full_state(&cx.ws), h, "no other entry is rolled back and the journal stays");
-    assert!(target.is_dir());
-    assert!(cx.ws.join(JOURNAL_HEAD).is_file());
+    assert_eq!(failed(&opened), vec![created.to_string()]);
+    assert_eq!(recovery(&opened)["replayed"], json!(r.apply - 1), "the other targets are replayed");
+    assert!(target.is_dir(), "a folder is never replaced");
+    assert_eq!(journal_paths(&cx.ws), vec![path], "the journal stays");
 }
 
 // Optional 1 (mutant: a failed journal clear does not leave a recovery pending).
@@ -764,14 +983,236 @@ fn recovery_refuses_a_created_target_it_cannot_read() {
 fn a_failed_journal_clear_is_recovered_before_the_next_commit() {
     let r = reference();
     let fx = clone_fixture(&r.base);
-    // 2nd target op fails; the rollback of the 1st succeeds; the head removal fails.
-    let (mut s, log) = flaky_session(&fx, &[r.h + 2, r.h + 4], true);
-    err_of(s.run("test.writeFiles", &move_params(5)));
+    let (mut s, log) = flaky_session(&fx, &[r.r], true);
+    s.run("test.writeFiles", &move_params(5)).expect("the targets all hold their after bytes: success");
     let ops = mutating(&log.lock().unwrap());
-    assert_eq!(ops[r.h + 3].1, JOURNAL_HEAD, "the failed 4th op after the head is its removal: {ops:?}");
-    assert_eq!(content(&fx.ws), r.before);
-    assert!(fx.ws.join(JOURNAL_HEAD).is_file(), "the journal is still there");
+    assert!(is_journal(&ops[r.r - 1].1) && ops[r.r - 1].0 == Op::Remove, "the failed op is the journal's removal: {ops:?}");
+    assert_eq!(content(&fx.ws), r.after);
+    assert_eq!(journal_paths(&fx.ws).len(), 1, "the journal is still there");
 
     write_ok(&mut s, &[("pages/z.md", "z")]);
     assert!(journal_files(&fx.ws).is_empty(), "the next commit cleared the old journal first");
+    assert_eq!(content(&fx.ws).get("pages/z.md"), Some(&b"z".to_vec()));
+}
+
+// ---- rework R2: new tests ----
+
+// SPEC 5.0.6 step 2, ADR 0008 #4
+#[test]
+fn a_target_changed_since_the_engine_read_it_is_a_conflict() {
+    let fx = move_fixture();
+    let on_disk = |name: &str| fx.ws.join(format!("pages/{name}.md"));
+    for name in ["a", "s", "d", "q", "w", "u"] {
+        std::fs::write(on_disk(name), "one").unwrap();
+    }
+    let mut s = append_bare_session();
+    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+
+    let expect_conflict = |s: &mut Session, label: &str, files: &[(&str, &str)], path: &str| {
+        let h0 = full_state(&fx.ws);
+        let e = err_of(s.run("test.writeFiles", &writes(files)));
+        assert_eq!(code(&e), "conflict", "{label}: {e:?}");
+        assert_eq!(detail(&e, "path"), Some(path), "{label}");
+        assert_eq!(detail(&e, "reason"), Some("changed"), "{label}");
+        assert_eq!(full_state(&fx.ws), h0, "{label}: nothing was written, no temporary, no journal");
+        assert!(!s.can_undo(), "{label}: no undo step");
+    };
+
+    // Read, changed on disk by someone else, then written together with a second file.
+    assert_eq!(read_via_command(&mut s, "pages/a.md"), json!("one"));
+    std::fs::write(on_disk("a"), "two").unwrap();
+    expect_conflict(&mut s, "changed", &[("pages/a.md", "three"), ("pages/b.md", "b")], "pages/a.md");
+    assert!(!on_disk("b").exists());
+    assert_eq!(std::fs::read(on_disk("a")).unwrap(), b"two");
+
+    // The same for a one-file command (no journal): the check belongs to the plan.
+    read_via_command(&mut s, "pages/s.md");
+    std::fs::write(on_disk("s"), "two").unwrap();
+    expect_conflict(&mut s, "one file", &[("pages/s.md", "three")], "pages/s.md");
+
+    // Seen absent, then created on disk.
+    assert_eq!(read_via_command(&mut s, "pages/new-file.md"), Value::Null);
+    std::fs::write(fx.ws.join("pages/new-file.md"), "created elsewhere").unwrap();
+    expect_conflict(&mut s, "absent then created", &[("pages/new-file.md", "mine"), ("pages/b.md", "b")], "pages/new-file.md");
+
+    // Seen present, then deleted on disk.
+    read_via_command(&mut s, "pages/d.md");
+    std::fs::remove_file(on_disk("d")).unwrap();
+    expect_conflict(&mut s, "present then deleted", &[("pages/d.md", "mine"), ("pages/b.md", "b")], "pages/d.md");
+
+    // A re-read refreshes what the engine knows: the same write now succeeds.
+    assert_eq!(read_via_command(&mut s, "pages/a.md"), json!("two"));
+    write_ok(&mut s, &[("pages/a.md", "three"), ("pages/b.md", "b")]);
+    assert_eq!(std::fs::read(on_disk("a")).unwrap(), b"three");
+    assert_eq!(std::fs::read(on_disk("b")).unwrap(), b"b");
+
+    // A file the session never read is a blind write and is accepted.
+    std::fs::write(on_disk("u"), "changed before any read").unwrap();
+    write_ok(&mut s, &[("pages/u.md", "mine"), ("pages/b2.md", "b")]);
+    assert_eq!(std::fs::read(on_disk("u")).unwrap(), b"mine");
+
+    // A command that reads and writes in one go is its own baseline.
+    read_via_command(&mut s, "pages/q.md");
+    std::fs::write(on_disk("q"), "edited").unwrap();
+    s.run("test.append", &json!({ "path": "pages/q.md" })).unwrap();
+    assert_eq!(std::fs::read(on_disk("q")).unwrap(), format!("edited{SUFFIX}").into_bytes());
+
+    // Opening a workspace forgets what was read before.
+    read_via_command(&mut s, "pages/w.md");
+    std::fs::write(on_disk("w"), "edited").unwrap();
+    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    write_ok(&mut s, &[("pages/w.md", "mine"), ("pages/b3.md", "b")]);
+    assert_eq!(std::fs::read(on_disk("w")).unwrap(), b"mine");
+}
+
+// file-format 9.1: `.cache/` holds nothing the transaction needs.
+#[test]
+fn a_commit_writes_nothing_under_cache() {
+    let fx = move_fixture();
+    assert!(!fx.ws.join(".cache").exists());
+    let (mut s, _) = reopen(&fx);
+    s.run("test.writeFiles", &move_params(5)).unwrap();
+    assert!(!fx.ws.join(".cache").exists(), "`.cache/` is not ours to create");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(!fx.ws.join(".cache").exists());
+
+    std::fs::create_dir_all(fx.ws.join(".cache/sub")).unwrap();
+    std::fs::write(fx.ws.join(".cache/sub/index.bin"), [1u8, 2, 3]).unwrap();
+    let planted = tree(&fx.ws.join(".cache"));
+    s.run("test.writeFiles", &move_params(5)).unwrap();
+    s.run("edit.undo", &json!({})).unwrap();
+    let _ = s.run("test.writeFiles", &writes(&[("pages/a.md", "1")]));
+    assert_eq!(tree(&fx.ws.join(".cache")), planted, "a 12-file move and its undo leave `.cache/` as it was");
+}
+
+// SPEC 5.0.6, file-format 9.1: the cache can be deleted at any time and loses nothing.
+#[test]
+fn deleting_cache_after_a_crash_loses_nothing() {
+    let r = reference();
+    let fx = crashed(&r, r.h + 3);
+    std::fs::create_dir_all(fx.ws.join(".cache")).unwrap();
+    std::fs::write(fx.ws.join(".cache/index.bin"), b"rebuildable").unwrap();
+    std::fs::remove_dir_all(fx.ws.join(".cache")).unwrap();
+    let (_s, opened) = reopen(&fx);
+    assert_eq!(content(&fx.ws), r.after);
+    assert_eq!(failed(&opened), Vec::<String>::new());
+    assert_clean_after_open(&fx, "open");
+}
+
+// ADR 0008 #13: a crash anywhere in the compensation still recovers to one side.
+#[test]
+fn a_crash_during_the_compensation_recovers_to_one_side() {
+    let r = reference();
+    let run = |m: usize| -> (Fixture, Ctl) {
+        let fx = clone_fixture(&r.base);
+        let (mut s, ctl) = crash_session(&fx, r.a + m);
+        // The second apply op fails on its own, as a disk error would; then the disk dies after
+        // `m` more successful ops of the compensation.
+        ctl.fail_at.store(r.a + 1, std::sync::atomic::Ordering::SeqCst);
+        let _ = s.run("test.writeFiles", &move_params(5));
+        (fx, ctl)
+    };
+    let (_, probe) = run(usize::MAX - r.a);
+    let steps = probe.done.load(std::sync::atomic::Ordering::SeqCst) - r.a;
+    assert!(steps >= 3, "the compensation takes several steps: stage, journal, apply, remove ({steps})");
+    let (mut saw_before, mut saw_after) = (false, false);
+    for m in 0..=steps {
+        let (fx, _) = run(m);
+        let (_s, opened) = reopen(&fx);
+        let state = content(&fx.ws);
+        assert!(state == r.before || state == r.after, "m={m}: the state is neither before nor after");
+        saw_before |= state == r.before;
+        saw_after |= state == r.after;
+        assert_eq!(opened["readOnly"], json!(false), "m={m}");
+        assert_clean_after_open(&fx, &format!("m={m}"));
+    }
+    assert!(saw_after, "a crash before the compensation commits recovers forward");
+    assert!(saw_before, "a compensation that completes (or is replayed) gives the state before");
+}
+
+// SPEC 5.0.6: a temporary without a journal is an uncommitted transaction and is rolled back.
+#[test]
+fn a_temporary_without_a_journal_is_rolled_back() {
+    let r = reference();
+    let fx = crashed(&r, r.h - 1);
+    let temps = leftovers(&fx.ws);
+    assert!(!temps.is_empty(), "the crash left staged temporaries");
+    assert!(journal_paths(&fx.ws).is_empty());
+    let (_s, opened) = reopen(&fx);
+    assert_eq!(content(&fx.ws), r.before, "every temporary is gone and every target is as it was");
+    assert!(leftovers(&fx.ws).is_empty());
+    assert_no_recovery(&opened, "no journal was found");
+
+    // With an unrelated committed journal present, the open does report, and counts the temporaries.
+    let (a, b) = (("pages/a.md", "A"), ("pages/b.md", "B"));
+    let small = clone_fixture(&r.base);
+    let (mut s, ctl) = crash_session(&small, usize::MAX);
+    write_ok(&mut s, &[a, b]);
+    let removal = journal_position(&ctl.ops(), Op::Remove, 0).unwrap();
+    let applied = clone_fixture(&r.base);
+    let (mut s, _) = crash_session(&applied, removal - 1);
+    let _ = s.run("test.writeFiles", &writes(&[a, b]));
+    assert_eq!(journal_paths(&applied.ws).len(), 1, "a committed, fully applied journal");
+
+    let fx = crashed(&r, r.h - 1);
+    let temps = leftovers(&fx.ws);
+    let (jpath, journal) = the_journal(&applied.ws);
+    plant_journal(&fx.ws, &jpath, &journal);
+    for (p, text) in [a, b] {
+        plant_file(&fx.ws, p, text.as_bytes());
+    }
+    let (_s, opened) = reopen(&fx);
+    let mut expect = r.before.clone();
+    expect.insert(a.0.to_string(), a.1.as_bytes().to_vec());
+    expect.insert(b.0.to_string(), b.1.as_bytes().to_vec());
+    assert_eq!(content(&fx.ws), expect);
+    assert_eq!(failed(&opened), Vec::<String>::new());
+    assert_eq!(recovery(&opened)["replayed"], json!(0), "every operation of the unrelated journal was already applied");
+    assert_eq!(recovery(&opened)["rolledBack"], json!(temps.len()), "the temporaries of the uncommitted move are counted");
+    assert_clean_after_open(&fx, "open");
+}
+
+// ADR 0007 #7, ADR 0008 #6: recovery runs under the lock, before the handler reads.
+#[test]
+fn recovery_inside_a_session_replays_before_the_handler_reads() {
+    let r = reference();
+    let fx = clone_fixture(&r.base);
+    let mut s = append_bare_session();
+    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    // Another process crashed after its commit point while this session was open.
+    let planted = crashed(&r, r.h + 2);
+    copy_state(&planted, &fx);
+    assert_ne!(content(&fx.ws), r.after);
+
+    let path = "pages/l0.md";
+    s.run("test.append", &json!({ "path": path })).unwrap();
+    let mut expect = r.after.clone();
+    expect.get_mut(path).unwrap().extend_from_slice(SUFFIX.as_bytes());
+    assert_eq!(content(&fx.ws), expect, "the handler read the recovered bytes of the other process's commit");
+    assert!(journal_files(&fx.ws).is_empty());
+}
+
+// AT-L0-10-a: a staged save keeps the permission bits of the file it replaces (rework R2).
+#[cfg(unix)]
+#[test]
+fn a_multi_file_commit_keeps_each_targets_permission_bits() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let fx = move_fixture();
+    let (private, group) = (fx.ws.join("pages/l0.md"), fx.ws.join("pages/l1.md"));
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&group, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    let (mut s, _) = reopen(&fx);
+    // A one-file create is the reference for "normal creation permissions".
+    write_ok(&mut s, &[("pages/single.md", "s")]);
+    let normal = mode(&fx.ws.join("pages/single.md"));
+
+    write_ok(&mut s, &[("pages/l0.md", "one"), ("pages/l1.md", "two"), ("pages/fresh.md", "new")]);
+
+    assert_eq!(std::fs::read_to_string(&private).unwrap(), "one", "the commit applied");
+    assert_eq!(mode(&private), 0o600, "a private page stays private");
+    assert_eq!(mode(&group), 0o640, "each target keeps its own mode");
+    assert_eq!(mode(&fx.ws.join("pages/fresh.md")), normal, "a new file gets the ordinary creation mode");
 }
