@@ -28,7 +28,7 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   empty folders after a rollback (L1), MCP `batch` through one journal, the banner for `readOnlyReason: "recovery"`
   (US-L0-07), folder renames in the journal and streamed digests for files over 4 MiB (L1 attachments), the `seen`
   map as index revisions (L1), a staged-write API in craft-libs (the store composes `temp_name`, `sync_file`,
-  `retry_rename`, `sync_dir`), a staged save does not copy the permissions of the file it replaces and refuses a link
+  `retry_rename`, `sync_dir`), a staged save keeps the permissions of the file it replaces (ADR 0008 #16) and refuses a link
   as target, and the spec-room points: the unit of `replayed` and `rolledBack` (operations and temporaries), `failed`
   for a read-only open that did not attempt a replay, replay continues after a failed operation, one-change commits
   keep no journal, `conflict` with `details.reason: "changed"`.
