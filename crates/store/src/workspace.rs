@@ -271,8 +271,17 @@ impl Workspace {
         let temp = RelPath::parse(&temp_rel).map_err(|e| StoreError::Io { path: clip(path.as_str()), message: format!("no temporary name: {e}") })?;
         let written = (|| -> io::Result<()> {
             use std::io::Write;
-            let mut file = craft_atomic::AtomicFs::create_new(&craft_atomic::RealFs, &temp_full, craft_atomic::NewFilePermissions::default())?;
+            // An existing regular target: stage privately, then give the temporary the target's
+            // permissions (and group where possible) so the rename keeps them, as `atomic_write`
+            // does. A new file gets the normal creation permissions.
+            let existing = fs::metadata(&full).ok().filter(|m| m.is_file());
+            let creation = if existing.is_some() { craft_atomic::NewFilePermissions::Private } else { craft_atomic::NewFilePermissions::default() };
+            let mut file = craft_atomic::AtomicFs::create_new_keeping(&craft_atomic::RealFs, &temp_full, creation, existing.as_ref())?;
             file.write_all(bytes)?;
+            #[cfg(unix)]
+            if let Some(meta) = &existing {
+                keep_unix_permissions(&file, meta)?;
+            }
             craft_atomic::sync_file(&file)
         })();
         if let Err(e) = written {
@@ -463,4 +472,21 @@ fn read_manifest(path: &Path) -> Result<Manifest, StoreError> {
     let mut bytes = Vec::new();
     file.take(MANIFEST_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|_| corrupt(CorruptReason::Unreadable, "the manifest cannot be read"))?;
     Manifest::parse(&bytes).map_err(|error| StoreError::Corrupt { path: shown(path), error })
+}
+
+/// Gives the staged `file` the mode of the replaced file `meta`; the group too when the file can
+/// join it, otherwise the group bits are dropped so they never open the file to another group.
+#[cfg(unix)]
+fn keep_unix_permissions(file: &fs::File, meta: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mut perms = meta.permissions();
+    let staged = file.metadata()?;
+    if staged.mode() & 0o7777 == meta.mode() & 0o7777 {
+        return Ok(());
+    }
+    if perms.mode() & 0o070 != 0 && staged.gid() != meta.gid() && craft_atomic::AtomicFs::set_group(&craft_atomic::RealFs, file, meta.gid()).is_err()
+    {
+        perms.set_mode(perms.mode() & !0o070);
+    }
+    craft_atomic::AtomicFs::set_permissions(&craft_atomic::RealFs, file, perms)
 }
