@@ -13,3 +13,5 @@ workspace = true
 [dependencies]
 notecraft-engine = { workspace = true }
 notecraft-model = { workspace = true }
+craft-mcp-server = { workspace = true }
+serde_json = { workspace = true }

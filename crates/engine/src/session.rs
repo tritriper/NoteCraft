@@ -44,6 +44,8 @@ pub struct Session {
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
     process: Process,
+    /// While a batch runs: the steps its commands made, held back from the history (`batch`).
+    collecting: Option<Vec<Step>>,
 }
 
 impl Session {
@@ -62,6 +64,7 @@ impl Session {
             seen: RefCell::new(HashMap::new()),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
+            collecting: None,
         }
     }
 
@@ -216,7 +219,7 @@ impl Session {
                     Err(_) => return Err(CmdError::internal()),
                 };
                 let changes = self.commit(id, staged)?;
-                self.history.push(Step { command: id.to_string(), changes });
+                self.record(Step { command: id.to_string(), changes });
                 Ok(value)
             }
             Handler::Undo => self.travel(true),
@@ -227,6 +230,71 @@ impl Session {
                 catch_unwind(AssertUnwindSafe(|| workspace::run(self, which, map))).unwrap_or_else(|_| Err(CmdError::internal()))
             }
         }
+    }
+
+    /// Records a step: in the history, or with the running batch.
+    fn record(&mut self, step: Step) {
+        match &mut self.collecting {
+            Some(steps) if !step.changes.is_empty() => steps.push(step),
+            Some(_) => {}
+            None => self.history.push(step),
+        }
+    }
+
+    /// Runs `commands` in order as one undo step: all of them or none. Every command is checked
+    /// first (it exists, takes its parameters, is a command that edits files: not undo, redo or a
+    /// workspace lifecycle command), so a refusal runs nothing. When one fails at run time the
+    /// steps before it are taken back. The error names the command (`index`, `command`) and, when
+    /// something had run, whether it was taken back (`rolledBack`). Each command takes the write
+    /// lock for itself, so another writer may change files between two of them; the take-back then
+    /// reports `conflict` rather than overwrite.
+    pub fn batch(&mut self, commands: &[(String, Value)]) -> Result<Vec<Value>, CmdError> {
+        let at = |i: usize, id: &str, e: CmdError| e.with_detail("index", i as u64).with_detail("command", clipped(id));
+        for (i, (id, params)) in commands.iter().enumerate() {
+            let Some(spec) = self.registry.get(id).copied() else {
+                let e = self.run(id, params).err().unwrap_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"));
+                return Err(at(i, id, e));
+            };
+            if !matches!(spec.run, Handler::Apply(_)) {
+                let e = CmdError::invalid(None, format!("{} cannot run inside a batch", clipped(id)));
+                return Err(at(i, id, e));
+            }
+            spec.params.validate(params).map_err(|e| at(i, id, e))?;
+        }
+        self.collecting = Some(Vec::new());
+        let mut results = Vec::new();
+        let mut failed = None;
+        for (i, (id, params)) in commands.iter().enumerate() {
+            match self.run(id, params) {
+                Ok(v) => results.push(v),
+                Err(e) => {
+                    failed = Some((i, e));
+                    break;
+                }
+            }
+        }
+        let steps = self.collecting.take().unwrap_or_default();
+        let changes = merge(&steps);
+        if let Some((i, e)) = failed {
+            let mut e = at(i, &commands[i].0, e);
+            if !changes.is_empty() {
+                let undone = self.take_back(&changes);
+                e = e.with_detail("rolledBack", undone.is_ok());
+                if let Err(why) = undone {
+                    e = e.with_detail("rollbackError", why.message);
+                }
+            }
+            return Err(e);
+        }
+        self.history.push(Step { command: "batch".to_string(), changes });
+        Ok(results)
+    }
+
+    /// Writes every file of `changes` back to what it held before the batch.
+    fn take_back(&mut self, changes: &[Change]) -> Result<(), CmdError> {
+        let _guard = self.locked()?;
+        let ops: Vec<Staged> = changes.iter().rev().map(|c| (c.path.clone(), c.before.clone())).collect();
+        self.commit("batch", ops).map(|_| ())
     }
 
     /// Takes the write lock for command `id` (none when no workspace is open), then recovers
@@ -444,6 +512,19 @@ fn apply_direct(files: &mut dyn Files, plan: &[Planned], done: &mut Vec<Staged>)
         }
     }
     Ok(())
+}
+
+/// One change per file: the bytes before the first step and after the last.
+fn merge(steps: &[Step]) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    for c in steps.iter().flat_map(|s| s.changes.iter()) {
+        match out.iter_mut().find(|o| o.path == c.path) {
+            Some(o) => o.after = c.after.clone(),
+            None => out.push(c.clone()),
+        }
+    }
+    out.retain(|c| c.before != c.after);
+    out
 }
 
 fn clipped(path: &str) -> String {

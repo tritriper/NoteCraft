@@ -20,6 +20,7 @@ pub enum Topic {
     Main,
     Commands,
     Run,
+    Mcp,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,11 +40,19 @@ pub struct RunArgs {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct McpArgs {
+    pub read_root: PathBuf,
+    pub write_root: PathBuf,
+    pub workspace: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Parsed {
     Version,
     Help(Topic),
     Commands { json: bool, query: Option<String> },
     Run(RunArgs),
+    Mcp(McpArgs),
 }
 
 pub const MAIN_HELP: &str = "\
@@ -52,6 +61,8 @@ Usage: notecraft <command> [options]
 Commands:
   commands [--json] [--query TEXT]   List the commands and their parameters
   run <id> --workspace DIR [...]     Run one command and print its result as JSON
+  mcp --automation-read-root DIR --automation-write-root DIR [--workspace DIR]
+                                     Serve the commands to an agent over stdio (MCP)
 
 Options:
   -V, --version  Print the version and exit
@@ -76,6 +87,16 @@ Usage: notecraft run <id> --workspace DIR [--params JSON | --params-file FILE]
 Runs one command and prints its result as one JSON value. --workspace is the project folder
 (or its notecraft/ folder); without the root options the run reads and writes only there.
 Params are at most 16 MiB; without them the command gets {}.
+";
+
+pub const MCP_HELP: &str = "\
+Usage: notecraft mcp --automation-read-root DIR --automation-write-root DIR [--workspace DIR]
+
+Serves the commands as Model Context Protocol tools (list_commands, execute, batch) on
+stdin and stdout, until stdin closes. Both roots are required: the server reads only below
+the read root and writes only below the write root. --workspace, below the read root, is
+opened at start; without it an agent opens or creates one with workspace.open or
+workspace.create.
 ";
 
 fn describe(arg: &OsStr) -> String {
@@ -193,12 +214,32 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, Usage> {
             }
         }
         Some("--help" | "-h") => Ok(Parsed::Help(Topic::Main)),
-        Some("mcp") => Err(Usage::new("`mcp` is not available yet")),
+        Some("mcp") => parse_mcp(rest),
         Some("--control") => Err(Usage::new("--control is not available yet")),
         Some("commands") => parse_commands(rest),
         Some("run") => parse_run(rest),
         _ => Err(Usage::new(format!("unknown subcommand {}", describe(first)))),
     }
+}
+
+fn parse_mcp(args: &[OsString]) -> Result<Parsed, Usage> {
+    let specs = [
+        OptSpec { name: "--automation-read-root", takes_value: true },
+        OptSpec { name: "--automation-write-root", takes_value: true },
+        OptSpec { name: "--workspace", takes_value: true },
+    ];
+    let c = match collect(args, &specs) {
+        Ok(c) => c,
+        Err(Stop::Help) => return Ok(Parsed::Help(Topic::Mcp)),
+        Err(Stop::Usage(u)) => return Err(u),
+    };
+    if let Some(extra) = c.positionals.first() {
+        return Err(Usage::new(format!("unexpected argument {}", describe(extra))));
+    }
+    let (Some(read_root), Some(write_root)) = (c.value("--automation-read-root"), c.value("--automation-write-root")) else {
+        return Err(Usage::new("mcp needs both --automation-read-root DIR and --automation-write-root DIR"));
+    };
+    Ok(Parsed::Mcp(McpArgs { read_root: PathBuf::from(read_root), write_root: PathBuf::from(write_root), workspace: c.text("--workspace")? }))
 }
 
 fn parse_commands(args: &[OsString]) -> Result<Parsed, Usage> {

@@ -73,7 +73,7 @@ impl CmdError {
         json!({ "code": self.code.as_str(), "message": self.message, "details": self.details })
     }
 
-    pub(crate) fn invalid(field: Option<&str>, message: impl Into<String>) -> CmdError {
+    pub fn invalid(field: Option<&str>, message: impl Into<String>) -> CmdError {
         let e = CmdError::new(ErrorCode::InvalidParams, message);
         match field {
             Some(f) => e.with_detail("field", f),
@@ -85,7 +85,7 @@ impl CmdError {
         CmdError::new(ErrorCode::Disabled, format!("{id} is not available: {}", reason.replace('_', " "))).with_detail("reason", reason)
     }
 
-    pub(crate) fn internal() -> CmdError {
+    pub fn internal() -> CmdError {
         CmdError::new(ErrorCode::Io, "internal error: the command stopped unexpectedly").with_detail("reason", "internal")
     }
 }
