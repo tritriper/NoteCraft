@@ -638,6 +638,9 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "notecraft-engine",
+ "notecraft-md",
+ "notecraft-model",
+ "notecraft-store",
  "serde_json",
 ]
 

@@ -1,11 +1,13 @@
 //! `cargo xtask`: NoteCraft's workspace checks.
 //!
 //! `cargo xtask ci` runs every gate the CI runs, in order, and keeps going after a failure so
-//! the summary shows them all: `fmt`, `clippy`, `test`, `assets`, `layers`, `lints`, `wasm`, `parity`.
+//! the summary shows them all: `fmt`, `clippy`, `test`, `assets`, `layers`, `lints`, `wasm`, `parity`, `bench`.
 //! Each gate is also its own subcommand (`cargo xtask layers`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod assets;
+mod bench;
+mod corpus;
 mod layers;
 mod lints;
 mod parity;
@@ -36,6 +38,9 @@ Commands:
   lints    Every crate root denies unwrap/expect/panic/…; the workspace forbids unsafe code
   wasm     cargo check --target wasm32-unknown-unknown on the non-UI library crates
   parity   Regenerate docs/parity-checklist.md from the engine catalog; `parity --check` only compares
+  gen-corpus --size S|M|L [--pages N --rows N] [--seed N] --out DIR
+           Write a deterministic synthetic workspace (S: 100 pages; M: 10,000 pages and a 10,000-row database; L: 100,000 rows)
+  bench    Run the benchmarks on corpus S; `--check` fails 15 % over xtask/bench-baseline.json, `--update` rewrites it
   help     Print this help
 ";
 
@@ -51,10 +56,16 @@ const CHECKS: &[(&str, Check)] = &[
     ("lints", lints::run),
     ("wasm", wasm),
     ("parity", parity_check),
+    ("bench", bench_check),
 ];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((first, rest)) = args.split_first()
+        && (first == "gen-corpus" || first == "bench")
+    {
+        return tool_command(first, rest);
+    }
     let command = match args.as_slice() {
         [] => return usage_error("no command given"),
         [one] => one.as_str(),
@@ -167,4 +178,54 @@ fn wasm(root: &Path) -> Result<(), String> {
 
 fn parity_check(root: &Path) -> Result<(), String> {
     parity::run(root, true)
+}
+
+fn bench_check(root: &Path) -> Result<(), String> {
+    bench::run(root, &bench::Options { check: true, update: false, baseline: None })
+}
+
+/// `gen-corpus` and `bench`, which take options.
+fn tool_command(name: &str, args: &[String]) -> ExitCode {
+    let mut size = None;
+    let (mut pages, mut rows, mut seed, mut out, mut baseline) = (None, None, 1u64, None, None);
+    let (mut check, mut update) = (false, false);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = || it.next().cloned().ok_or_else(|| format!("`{arg}` needs a value"));
+        let parsed: Result<(), String> = match (name, arg.as_str()) {
+            ("gen-corpus", "--size") => value().map(|v| size = Some(v)),
+            ("gen-corpus", "--pages") => value().and_then(|v| v.parse().map(|n| pages = Some(n)).map_err(|_| format!("bad --pages `{v}`"))),
+            ("gen-corpus", "--rows") => value().and_then(|v| v.parse().map(|n| rows = Some(n)).map_err(|_| format!("bad --rows `{v}`"))),
+            ("gen-corpus", "--seed") => value().and_then(|v| v.parse().map(|n| seed = n).map_err(|_| format!("bad --seed `{v}`"))),
+            ("gen-corpus", "--out") => value().map(|v| out = Some(PathBuf::from(v))),
+            ("bench", "--baseline") => value().map(|v| baseline = Some(PathBuf::from(v))),
+            ("bench", "--check") => {
+                check = true;
+                Ok(())
+            }
+            ("bench", "--update") => {
+                update = true;
+                Ok(())
+            }
+            _ => Err(format!("unexpected argument `{arg}`")),
+        };
+        if let Err(e) = parsed {
+            return usage_error(&e);
+        }
+    }
+    let result = if name == "bench" {
+        workspace_root().and_then(|root| bench::run(&root, &bench::Options { check, update, baseline }))
+    } else {
+        let Some(out) = out else { return usage_error("gen-corpus needs --out DIR") };
+        let Some(base) = corpus::Spec::named(size.as_deref().unwrap_or("S")) else { return usage_error("--size is S, M or L") };
+        let spec = corpus::Spec { pages: pages.unwrap_or(base.pages), rows: rows.unwrap_or(base.rows) };
+        corpus::generate(spec, seed, &out)
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask {name}: FAILED\n{e}");
+            ExitCode::FAILURE
+        }
+    }
 }

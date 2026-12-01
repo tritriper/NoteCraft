@@ -33,7 +33,7 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 | US-L0-09 | Control channel | planned |
 | US-L0-10 | Atomic multi-file transactions and crash recovery | done |
 | US-L0-11 | Workspace lock and single engine | done |
-| US-L0-12 | Benchmark harness and synthetic corpus | planned |
+| US-L0-12 | Benchmark harness and synthetic corpus | done |
 | US-L0-13 | Surface parity test | done |
 | US-L0-14 | Markdown parser prototype and round-trip corpus | done |
 
