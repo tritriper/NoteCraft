@@ -42,7 +42,8 @@ pub fn run(root: &Path, check: bool) -> Result<(), String> {
     let text = render();
     if check {
         let current = std::fs::read_to_string(&path).map_err(|e| format!("cannot read {FILE}: {e}"))?;
-        if current == text {
+        // A Windows checkout may turn LF into CRLF (core.autocrlf); line endings are not content.
+        if current.replace("\r\n", "\n") == text {
             return Ok(());
         }
         return Err(format!("{FILE} is out of date; run `cargo xtask parity` and commit the result"));
