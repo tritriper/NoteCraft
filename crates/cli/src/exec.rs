@@ -153,11 +153,13 @@ fn clip_strings(value: &mut Value) {
     }
 }
 
-/// Two spellings of one folder: equal text, or equal canonical paths.
+/// Two spellings of one workspace: equal text, equal canonical paths, or one is the other's
+/// `notecraft/` folder (a project folder and its workspace folder name one workspace,
+/// commands.md `workspace.open`).
 fn same_folder(a: &str, b: &str) -> bool {
     a == b
         || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-            (Ok(x), Ok(y)) => x == y,
+            (Ok(x), Ok(y)) => x == y || x == y.join("notecraft") || y == x.join("notecraft"),
             _ => false,
         }
 }

@@ -265,6 +265,19 @@ fn a_symlinked_workspace_folder_confines_the_run_to_its_target() {
     assert_eq!(tree(&p), before);
 }
 
+// A project folder and its `notecraft/` folder name one workspace (commands.md `workspace.open`).
+#[test]
+fn the_workspace_folder_and_its_project_folder_are_not_a_mismatch() {
+    let s = Scratch::new();
+    let p = s.dir("proj");
+    let out = bin(&run_args("workspace.create", &json!({}), &p));
+    assert_eq!(out.code, 0, "{}", out.stderr_text());
+    let out = bin(&run_args("workspace.open", &json!({ "path": path_str(&p.join("notecraft")) }), &p));
+    assert_eq!(out.code, 0, "params.path P/notecraft with --workspace P: {}", out.stderr_text());
+    let out = bin(&run_args("workspace.open", &json!({ "path": path_str(&p) }), &p.join("notecraft")));
+    assert_eq!(out.code, 0, "params.path P with --workspace P/notecraft: {}", out.stderr_text());
+}
+
 #[test]
 fn one_root_option_leaves_the_other_at_the_workspace_folder() {
     let s = Scratch::new();

@@ -87,10 +87,11 @@ What the spec leaves open, and what the code base imposes:
   permanent departure.
 - **`--workspace` is required for every `run`**, `workspace.create` and `workspace.open` included
   (absent: exit 2). For those two, `params.path` defaults to `--workspace` (filled in before the
-  params are validated). When both are given they must name the same folder, compared by text, else
-  by canonical path; otherwise exit 2, nothing touched. The check runs after schema validation, so a
-  malformed `path` stays `invalid_params` (exit 1). The project folder and its `notecraft/` folder
-  are **not** treated as one: `--workspace` is used as given (#5). This replaces the former
+  params are validated). When both are given they must name the same workspace: equal text, equal
+  canonical paths, or one is the other's `notecraft/` folder (a project folder and its workspace
+  folder name one workspace, commands.md `workspace.open`); otherwise exit 2, nothing touched. The
+  check runs after schema validation, so a malformed `path` stays `invalid_params` (exit 1). This
+  replaces the former
   `outside_roots` for a `params.path` outside `--workspace` (#5, AT-e keeps `outside_roots` for
   `--automation-write-root`).
 - **`run --script FILE` moved to L1** (AT-L1-01-g, commands.md section 9.1.1); #11 still answers it
