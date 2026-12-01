@@ -1,5 +1,5 @@
-//! The `notecraft` command line (app layer): `commands` lists the engine's commands and `run`
-//! runs one of them against a workspace. ADR 0009.
+//! The `notecraft` command line (app layer): `commands` lists the engine's commands, `run` runs
+//! one of them against a workspace and `mcp` serves them to an agent over stdio. ADR 0009, 0010.
 //!
 //! Exit 0: stdout is exactly one JSON value. Exit 1: stderr is exactly one error object. Exit 2:
 //! stderr is readable usage text. An unknown or invalid command never opens the workspace.

@@ -176,6 +176,8 @@ fn child_server() {
     let argv: Vec<String> = serde_json::from_str(args.to_str().unwrap()).unwrap();
     let argv: Vec<OsString> = argv.into_iter().map(OsString::from).collect();
     let wait: u64 = std::env::var(WAIT_ENV).unwrap().parse().unwrap();
+    // The harness has just printed `test ... ` without a newline: the protocol starts on a fresh line.
+    println!();
     let code = notecraft_cli::run(fixtures_config(Duration::from_millis(wait)), &argv, &mut std::io::stdout(), &mut std::io::stderr());
     std::process::exit(i32::from(code));
 }

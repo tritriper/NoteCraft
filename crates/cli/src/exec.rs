@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use notecraft_engine::{CmdError, ErrorCode, Handler, Lifecycle, Process, Roots, Session};
 use serde_json::{Value, json};
 
-use crate::args::{self, COMMANDS_HELP, MAIN_HELP, ParamsSource, Parsed, RUN_HELP, RunArgs, Topic, Usage};
+use crate::args::{self, COMMANDS_HELP, MAIN_HELP, MCP_HELP, McpArgs, ParamsSource, Parsed, RUN_HELP, RunArgs, Topic, Usage};
 use crate::output::{ascii_json, safe_text, write_error, write_stdout};
 use crate::{Config, EXIT_FAILED, EXIT_OK, EXIT_USAGE, params};
 
@@ -27,10 +27,12 @@ pub fn invoke(config: Config, args: &[OsString], stdout: &mut dyn Write, stderr:
                 Topic::Main => MAIN_HELP,
                 Topic::Commands => COMMANDS_HELP,
                 Topic::Run => RUN_HELP,
+                Topic::Mcp => MCP_HELP,
             };
             print_text(stdout, stderr, text)
         }
         Ok(Parsed::Commands { json, query }) => list(&config, json, query.as_deref(), stdout, stderr),
+        Ok(Parsed::Mcp(mcp)) => serve_mcp(config, &mcp, stdout, stderr),
         Ok(Parsed::Run(run)) => match execute(config, &run) {
             Outcome::Usage(usage) => usage_exit(stderr, &usage),
             Outcome::Failed(error) => {
@@ -48,6 +50,45 @@ pub fn invoke(config: Config, args: &[OsString], stdout: &mut dyn Write, stderr:
                 code
             }
         },
+    }
+}
+
+/// `mcp`: both roots must be existing folders; then the server runs on the real stdin and the
+/// given stdout until stdin closes.
+fn serve_mcp(config: Config, mcp: &McpArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    for root in [&mcp.read_root, &mcp.write_root] {
+        if !is_dir(root) {
+            return usage_exit(stderr, &Usage(format!("{} is not an existing folder", safe_text(&root.to_string_lossy()))));
+        }
+    }
+    let serve = notecraft_mcp::ServeConfig {
+        registry: config.registry,
+        lock_wait: config.lock_wait,
+        read_root: mcp.read_root.clone(),
+        write_root: mcp.write_root.clone(),
+        workspace: mcp.workspace.clone(),
+    };
+    match notecraft_mcp::serve(serve, std::io::stdin().lock(), stdout) {
+        Ok(()) => EXIT_OK,
+        Err(notecraft_mcp::ServeError::Setup(e)) => {
+            let mut error = e.to_json();
+            clip_strings(&mut error);
+            write_error(stderr, &error);
+            EXIT_FAILED
+        }
+        Err(notecraft_mcp::ServeError::Io(e)) => {
+            // A closed output means the client went away: a normal end.
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return EXIT_OK;
+            }
+            let error = json!({
+                "code": "io",
+                "message": format!("the MCP connection failed: {}", safe_text(&e.to_string())),
+                "details": { "reason": "stdio" },
+            });
+            write_error(stderr, &error);
+            EXIT_FAILED
+        }
     }
 }
 

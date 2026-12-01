@@ -93,6 +93,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-mcp-server"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=110d4a794a899a562293a6e16c5645d908753da5#110d4a794a899a562293a6e16c5645d908753da5"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "craft-zip"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=110d4a794a899a562293a6e16c5645d908753da5#110d4a794a899a562293a6e16c5645d908753da5"
@@ -302,8 +310,10 @@ dependencies = [
 name = "notecraft-mcp"
 version = "0.1.0"
 dependencies = [
+ "craft-mcp-server",
  "notecraft-engine",
  "notecraft-model",
+ "serde_json",
 ]
 
 [[package]]
