@@ -109,9 +109,11 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
     // `outside_roots`.
     let may_read = |p: &Path| session.roots().is_none_or(|r| confine(p, r.read()).is_ok());
     let Some(project) = Project::locate(&given, may_read) else {
-        return Err(
-            CmdError::new(ErrorCode::OutsideRoots, format!("{}: outside the allowed folders", lossy(&given))).with_detail("path", lossy(&given))
-        );
+        return Err(CmdError::new(
+            ErrorCode::OutsideRoots,
+            format!("{}: outside the allowed folders", lossy(&given).chars().take(200).collect::<String>()),
+        )
+        .with_detail("path", lossy(&given)));
     };
     check_roots(session, &project, false)?;
     let mode = if params.get("readOnly").and_then(Value::as_bool) == Some(true) { OpenMode::ReadOnly } else { OpenMode::ReadWrite };

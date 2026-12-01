@@ -193,7 +193,7 @@ impl Session {
                 return Err(CmdError::new(ErrorCode::Disabled, format!("{} is not available without the app window", clipped(id)))
                     .with_detail("reason", "headless"));
             }
-            return Err(CmdError::new(ErrorCode::UnknownCommand, format!("unknown command {id:?}")).with_detail("id", id));
+            return Err(CmdError::new(ErrorCode::UnknownCommand, format!("unknown command {:?}", clipped(id))).with_detail("id", clipped(id)));
         };
         spec.params.validate(params)?;
         if spec.mutates {
