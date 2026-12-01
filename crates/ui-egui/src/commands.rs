@@ -1,0 +1,55 @@
+//! The `ui.*` commands (ADR 0009 #9, ADR 0013): registered in the window's registry so the
+//! window, shortcuts and the control channel dispatch by id. Run through a headless `Session` they
+//! are disabled (`reason: headless`); the window runs them itself (`NotecraftApp::run_command`).
+
+use notecraft_engine::{CmdError, CmdResult, CommandSpec, Ctx, ErrorCode, Field, Handler, Kind, ParamsSchema, Registry, Session};
+use serde_json::{Map, Value};
+
+/// Opens a workspace from the window's empty state.
+pub const UI_OPEN_WORKSPACE: &str = "ui.openWorkspace";
+/// Creates a workspace from the window's empty state.
+pub const UI_CREATE_WORKSPACE: &str = "ui.createWorkspace";
+/// Captures the window's UI off-screen as a PNG below the write root.
+pub const UI_SCREENSHOT: &str = "ui.screenshot";
+
+static SCREENSHOT_FIELDS: [Field; 4] = [
+    Field { name: "path", kind: Kind::String { max_len: 4096 }, required: true, description: "PNG file, relative to the write root" },
+    Field { name: "width", kind: Kind::Integer { min: 1, max: 8192 }, required: false, description: "pixels, default 1280" },
+    Field { name: "height", kind: Kind::Integer { min: 1, max: 8192 }, required: false, description: "pixels, default 720" },
+    Field { name: "pixelsPerPoint", kind: Kind::Number { min: 0.25, max: 8.0 }, required: false, description: "scale, default 1" },
+];
+
+fn headless(_: &Session) -> Option<&'static str> {
+    Some("headless")
+}
+
+fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
+    Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
+}
+
+fn specs() -> [CommandSpec; 3] {
+    let spec = |id, label, params| CommandSpec {
+        id,
+        label,
+        location: "Window",
+        shortcut: None,
+        params,
+        mutates: false,
+        enabled: headless,
+        run: Handler::Apply(only_in_the_window),
+    };
+    [
+        spec(UI_OPEN_WORKSPACE, "Open a workspace", ParamsSchema::NONE),
+        spec(UI_CREATE_WORKSPACE, "Create a workspace", ParamsSchema::NONE),
+        spec(UI_SCREENSHOT, "Capture the window as a PNG", ParamsSchema(&SCREENSHOT_FIELDS)),
+    ]
+}
+
+/// Adds the `ui.*` commands to `registry`; an id already taken is an error (nothing is half-added
+/// silently: the first refusal is returned).
+pub fn register_commands(registry: &mut Registry) -> Result<(), CmdError> {
+    for spec in specs() {
+        registry.register(spec)?;
+    }
+    Ok(())
+}

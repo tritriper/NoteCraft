@@ -19,6 +19,11 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   against standards/licences.md), the catalogs embedded from a `CRAFT_I18N_DIR` checkout, and a `Cargo.lock`
   and `cargo xtask wasm` review; none of that fits a rework of the CLI. Not a permanent departure: do it with the
   UI's translation setup (US-L0-07); JSON results and error objects stay untranslated.
+- **Open (US-L0-07): window text not yet through craft-i18n.** The window's strings pass through one `tr()` function
+  (English is the key and the text), so wiring `craft-i18n` later changes one place; the same ICU4X data and
+  `CRAFT_I18N_DIR` cost as for the CLI applies. The window's "Open…" and "Create…" are honest placeholders: they
+  report "not available yet" because no folder picker (`rfd`) is wired; use `notecraft run workspace.open`/`create`.
+  Sizes and fonts still come from egui's defaults; only colours come from `craft-theme` tokens.
 - **Done (US-L0-02):** session, undo/redo and the command registry ([ADR 0003](adr/0003-command-registry-and-undo.md)).
 - **Done (US-L0-03):** create, open, close and describe a workspace on disk, with the manifest codec,
   confined file access, and the network rules in `cargo xtask layers` and `lints`
@@ -48,7 +53,7 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   with exit codes 0/1/2, ASCII JSON, confinement to the workspace folder
   ([ADR 0009](adr/0009-cli-run-surface.md)). **Still open there:** `run --script` (stdout for several
   results and the exit code of a failed step are unspecified), `mcp` (US-L0-06), `--control` (US-L0-09), the
-  desktop app with no argument (US-L0-07). No shipped command writes a file yet, so AT-L0-05-a runs with
+  desktop app with no argument (US-L0-07 built it as `notecraft app`; no argument stays a usage error, ADR 0013). No shipped command writes a file yet, so AT-L0-05-a runs with
   `workspace.create`/`workspace.info` and a fixture command; US-L1-01 re-runs it with `page.create` on
   the built binary.
 - **Missing:** MCP server; control channel;
