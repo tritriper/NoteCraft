@@ -16,7 +16,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-fn gen(args: &[&str], out: &Path) -> Output {
+fn run_gen(args: &[&str], out: &Path) -> Output {
     xtask().arg("gen-corpus").args(args).arg("--out").arg(out).output().unwrap()
 }
 
@@ -44,7 +44,7 @@ fn at_l0_12_a_the_same_seed_gives_a_byte_identical_corpus() {
     // Size M's shape (pages and a database of rows), scaled down so the test stays fast.
     let (a, b) = (scratch("a1"), scratch("a2"));
     for out in [&a, &b] {
-        let r = gen(&["--size", "M", "--pages", "300", "--rows", "200", "--seed", "7"], out);
+        let r = run_gen(&["--size", "M", "--pages", "300", "--rows", "200", "--seed", "7"], out);
         assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     }
     let (ta, tb) = (tree(&a), tree(&b));
@@ -57,20 +57,20 @@ fn at_l0_12_a_the_same_seed_gives_a_byte_identical_corpus() {
 #[test]
 fn at_l0_12_a_another_seed_gives_another_corpus_and_the_workspace_opens_with_its_counts() {
     let (a, b) = (scratch("s1"), scratch("s2"));
-    assert!(gen(&["--size", "S", "--seed", "1"], &a).status.success());
-    assert!(gen(&["--size", "S", "--seed", "2"], &b).status.success());
+    assert!(run_gen(&["--size", "S", "--seed", "1"], &a).status.success());
+    assert!(run_gen(&["--size", "S", "--seed", "2"], &b).status.success());
     assert_ne!(tree(&a), tree(&b));
     let ws = notecraft_store::Workspace::open(&notecraft_store::Project::new(&a), notecraft_store::OpenMode::ReadWrite).unwrap();
     assert_eq!(ws.count_items().map(|c| c.pages), Some(100));
     // A corpus is never written over an existing workspace.
-    assert!(!gen(&["--size", "S", "--seed", "1"], &a).status.success());
+    assert!(!run_gen(&["--size", "S", "--seed", "1"], &a).status.success());
     let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
 }
 
 #[test]
 fn gen_corpus_refuses_an_unknown_size_and_a_missing_out() {
     let out = scratch("bad");
-    assert!(!gen(&["--size", "XL"], &out).status.success());
+    assert!(!run_gen(&["--size", "XL"], &out).status.success());
     assert!(!xtask().args(["gen-corpus", "--size", "S"]).output().unwrap().status.success());
     let _ = std::fs::remove_dir_all(&out);
 }

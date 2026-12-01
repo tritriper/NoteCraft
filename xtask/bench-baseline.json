@@ -1,0 +1,13 @@
+{
+  "corpus": "S",
+  "metrics": {
+    "md.blocks": 859,
+    "md.bytes_in": 116793,
+    "md.bytes_out": 117493,
+    "md.pages": 100,
+    "store.commit_bytes": 56443,
+    "store.commit_ops": 50,
+    "store.counted_items": 100
+  },
+  "seed": 1
+}
