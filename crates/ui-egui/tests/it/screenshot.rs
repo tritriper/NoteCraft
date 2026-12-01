@@ -10,8 +10,8 @@ fn app() -> NotecraftApp {
 }
 
 fn distinct_colours(px: &[u8]) -> usize {
-    let mut seen: Vec<&[u8]> = Vec::new();
-    for p in px.chunks_exact(4) {
+    let mut seen: Vec<&[u8; 4]> = Vec::new();
+    for p in px.as_chunks::<4>().0 {
         if !seen.contains(&p) {
             seen.push(p);
             if seen.len() > 8 {
