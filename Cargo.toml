@@ -36,6 +36,9 @@ craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "110d4a7
 craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-format = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 
+# external (md: Markdown block spans)
+pulldown-cmark = { version = "0.13", default-features = false }
+
 # external (model: ids)
 getrandom = { version = "0.4", default-features = false }
 js-sys = "0.3"
