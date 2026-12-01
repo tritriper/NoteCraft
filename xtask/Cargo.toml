@@ -12,3 +12,5 @@ workspace = true
 
 [dependencies]
 serde_json = { workspace = true }
+notecraft-engine = { workspace = true }
+
