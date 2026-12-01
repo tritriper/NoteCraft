@@ -147,3 +147,15 @@ fn the_sweep_stays_in_the_project_when_notecraft_is_a_symlink() {
     assert!(!exists(&proj, ".notecraft-new.MINE.craft_tmp"), "the located project's leftover is swept");
     assert!(exists(&elsewhere, ".notecraft-new.NOTMINE.craft_tmp"), "a folder outside the project must not be touched");
 }
+
+// The default name is the canonical folder name: a link to a project is named after its target.
+#[cfg(unix)]
+#[test]
+fn the_default_name_follows_a_symlink_to_the_project() {
+    let dir = TempDir::new();
+    let real = dir.path().join("Real name");
+    std::fs::create_dir(&real).unwrap();
+    let link = dir.path().join("alias");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert_eq!(Project::new(&link).default_name(), "Real name");
+}

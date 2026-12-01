@@ -3,6 +3,7 @@
 mod batch;
 mod crash;
 mod failures;
+mod hostile;
 mod lock;
 mod params;
 mod registry;
