@@ -84,9 +84,10 @@ pub const RUN_HELP: &str = "\
 Usage: notecraft run <id> --workspace DIR [--params JSON | --params-file FILE]
                      [--automation-read-root DIR] [--automation-write-root DIR]
 
-Runs one command and prints its result as one JSON value. --workspace is the project folder
+Runs one command and prints its result as one JSON value. --workspace is required; it is the project folder
 (or its notecraft/ folder); without the root options the run reads and writes only there.
-Params are at most 16 MiB; without them the command gets {}.
+Params are at most 16 MiB; without them the command gets {}. For workspace.create and
+workspace.open, params.path defaults to --workspace and must name the same folder if given.
 ";
 
 pub const MCP_HELP: &str = "\

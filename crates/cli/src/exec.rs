@@ -153,6 +153,17 @@ fn clip_strings(value: &mut Value) {
     }
 }
 
+/// Two spellings of one workspace: equal text, equal canonical paths, or one is the other's
+/// `notecraft/` folder (a project folder and its workspace folder name one workspace,
+/// commands.md `workspace.open`).
+fn same_folder(a: &str, b: &str) -> bool {
+    a == b
+        || match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y || x == y.join("notecraft") || y == x.join("notecraft"),
+            _ => false,
+        }
+}
+
 fn is_dir(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
@@ -176,9 +187,29 @@ fn execute(config: Config, run: &RunArgs) -> Outcome {
             Ok(_) => Outcome::Failed(CmdError::new(ErrorCode::Io, "internal error: the command lookup disagrees").to_json()),
         };
     };
+    // (c2) create and open: params.path defaults to --workspace.
+    let mut params = params;
+    let lifecycle = matches!(spec.run, Handler::Lifecycle(Lifecycle::Create | Lifecycle::Open));
+    if lifecycle
+        && let Some(map) = params.as_object_mut()
+        && !map.contains_key("path")
+    {
+        map.insert("path".to_string(), Value::String(run.workspace.clone()));
+    }
     // (d) valid params.
     if let Err(e) = spec.params.validate(&params) {
         return failed(&e);
+    }
+    // (d2) when both are given, params.path and --workspace must name one folder.
+    if lifecycle
+        && let Some(given) = params.get("path").and_then(Value::as_str)
+        && !same_folder(given, &run.workspace)
+    {
+        return Outcome::Usage(Usage(format!(
+            "params.path ({}) and --workspace ({}) name different folders",
+            safe_text(given),
+            safe_text(&run.workspace)
+        )));
     }
     // (e) the roots.
     for root in [&run.read_root, &run.write_root].into_iter().flatten() {

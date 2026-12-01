@@ -13,6 +13,12 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
 ## M0 — Foundations (L0)
 
 ### 1. No engine, workspace or agent surfaces (F, A, FF)
+- **Open (US-L0-05, spec gate-1.6, D-47): CLI text not yet through craft-i18n.** Help, usage errors and the
+  readable stderr line are English literals. Wiring craft-libs `craft-i18n` (rev `110d4a7`) needs the ICU4X data
+  tree (about 20 new transitive crates, plus `windows-registry` and `objc2-foundation` per target, each to be checked
+  against standards/licences.md), the catalogs embedded from a `CRAFT_I18N_DIR` checkout, and a `Cargo.lock`
+  and `cargo xtask wasm` review; none of that fits a rework of the CLI. Not a permanent departure: do it with the
+  UI's translation setup (US-L0-07); JSON results and error objects stay untranslated.
 - **Done (US-L0-02):** session, undo/redo and the command registry ([ADR 0003](adr/0003-command-registry-and-undo.md)).
 - **Done (US-L0-03):** create, open, close and describe a workspace on disk, with the manifest codec,
   confined file access, and the network rules in `cargo xtask layers` and `lints`
