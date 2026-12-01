@@ -451,3 +451,28 @@ fn a_second_writer_waits_for_the_mcp_holder_then_succeeds() {
     assert!(!is_error(&reply["result"]), "{reply}");
     assert_eq!(log_lines(&project), ["A", "B"], "no update was lost, A first");
 }
+
+// AT-L0-13-a
+/// The CLI's `commands --json` and MCP `list_commands` list the same ids with identical entries
+/// (params schema included), for the shipped registry and for one with extra fixture commands.
+#[test]
+fn at_l0_13_a_cli_commands_and_mcp_list_commands_agree_on_ids_and_schemas() {
+    fn by_id(list: &Value) -> std::collections::BTreeMap<String, Value> {
+        list.as_array().unwrap().iter().map(|c| (c["id"].as_str().unwrap().to_string(), c.clone())).collect()
+    }
+    let s = Scratch::new();
+    let root = s.path().to_path_buf();
+    let project = workspace(&s, "proj");
+
+    let cli = by_id(&bin(&os(&[&"commands", &"--json"])).json());
+    let mut shipped = Client::binary(&root, None);
+    let mcp = by_id(&structured(&shipped.tool("list_commands", json!({})))["commands"]);
+    assert!(!cli.is_empty());
+    assert_eq!(cli, mcp, "shipped registry: same ids, same params schemas and flags");
+
+    let cli = by_id(&lib_with(fixtures_config(LONG), &os(&[&"commands", &"--json"])).json());
+    let mut fixture = Client::fixture(&root, &project, LONG);
+    let mcp = by_id(&structured(&fixture.tool("list_commands", json!({})))["commands"]);
+    assert!(cli.len() > 1, "the fixture commands are listed");
+    assert_eq!(cli, mcp, "fixture registry: same ids, same params schemas and flags");
+}
