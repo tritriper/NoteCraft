@@ -59,7 +59,7 @@ pub fn render(app: &mut NotecraftApp, width: u32, height: u32, pixels_per_point:
     for clipped in &meshes {
         if let Primitive::Mesh(mesh) = &clipped.primitive {
             let tex = textures.get(&mesh.texture_id);
-            for tri in mesh.indices.chunks_exact(3) {
+            for tri in mesh.indices.as_chunks::<3>().0 {
                 let v = |i: usize| tri.get(i).and_then(|&k| mesh.vertices.get(k as usize));
                 if let (Some(a), Some(b), Some(c)) = (v(0), v(1), v(2)) {
                     triangle(&mut frame, width, height, ppp, clipped.clip_rect, [a, b, c], tex);
