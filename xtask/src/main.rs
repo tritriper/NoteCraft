@@ -1,13 +1,14 @@
 //! `cargo xtask`: NoteCraft's workspace checks.
 //!
 //! `cargo xtask ci` runs every gate the CI runs, in order, and keeps going after a failure so
-//! the summary shows them all: `fmt`, `clippy`, `test`, `assets`, `layers`, `lints`, `wasm`.
+//! the summary shows them all: `fmt`, `clippy`, `test`, `assets`, `layers`, `lints`, `wasm`, `parity`.
 //! Each gate is also its own subcommand (`cargo xtask layers`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod assets;
 mod layers;
 mod lints;
+mod parity;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -34,20 +35,30 @@ Commands:
   layers   Crates depend only on lower layers; nothing below ui-egui uses a UI toolkit
   lints    Every crate root denies unwrap/expect/panic/…; the workspace forbids unsafe code
   wasm     cargo check --target wasm32-unknown-unknown on the non-UI library crates
+  parity   Regenerate docs/parity-checklist.md from the engine catalog; `parity --check` only compares
   help     Print this help
 ";
 
 type Check = fn(&Path) -> Result<(), String>;
 
 /// The checks, in the order `ci` runs them.
-const CHECKS: &[(&str, Check)] =
-    &[("fmt", fmt), ("clippy", clippy), ("test", test), ("assets", assets::run), ("layers", layers::run), ("lints", lints::run), ("wasm", wasm)];
+const CHECKS: &[(&str, Check)] = &[
+    ("fmt", fmt),
+    ("clippy", clippy),
+    ("test", test),
+    ("assets", assets::run),
+    ("layers", layers::run),
+    ("lints", lints::run),
+    ("wasm", wasm),
+    ("parity", parity_check),
+];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let command = match args.as_slice() {
         [] => return usage_error("no command given"),
         [one] => one.as_str(),
+        [p, flag] if p == "parity" && flag == "--check" => "parity",
         [_, extra, ..] => return usage_error(&format!("unexpected argument `{extra}`")),
     };
     if matches!(command, "help" | "-h" | "--help") {
@@ -61,6 +72,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if command == "parity" {
+        return match parity::run(&root, args.len() == 2) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("xtask parity: FAILED\n{e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if command == "ci" {
         return ci(&root);
     }
@@ -143,4 +163,8 @@ fn wasm(root: &Path) -> Result<(), String> {
     run_cargo(root, &args).map_err(|e| {
         format!("{e}\nhint: rust-toolchain.toml requests the {WASM_TARGET} target; if it is missing, run `rustup target add {WASM_TARGET}`")
     })
+}
+
+fn parity_check(root: &Path) -> Result<(), String> {
+    parity::run(root, true)
 }
