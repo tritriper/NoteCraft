@@ -17,18 +17,65 @@ fn ids(listing: &Value) -> BTreeSet<String> {
 fn at_l0_05_a_run_creates_a_workspace_and_prints_only_its_result() {
     let s = Scratch::new();
     let p = s.dir("proj");
-    let made = bin(&run_args("workspace.create", &json!({ "path": path_str(&p) }), &p));
+    // No params: params.path defaults to --workspace (spec gate-1.6).
+    let made = bin(&os(&[&"run", &"workspace.create", &"--workspace", &p]));
     assert_eq!(made.code, 0, "{}", made.stderr_text());
     assert!(made.stderr.is_empty(), "a clean run says nothing on stderr: {}", made.stderr_text());
     let made = made.json();
     assert_eq!(made["workspace"].as_str().unwrap().len(), 26);
+    assert_eq!(canon(std::path::Path::new(made["path"].as_str().unwrap())), canon(&p));
     assert!(p.join("notecraft/workspace.json").is_file());
 
-    let info = bin(&run_args("workspace.info", &json!({}), &p));
+    let info = bin(&os(&[&"run", &"workspace.info", &"--workspace", &p]));
     assert_eq!(info.code, 0, "{}", info.stderr_text());
     let info = info.json();
     assert_eq!(info["workspace"], made["workspace"]);
     assert_eq!(canon(std::path::Path::new(info["path"].as_str().unwrap())), canon(&p));
+}
+
+// gate-1.6: --workspace is required by every run, create and open included.
+#[test]
+fn workspace_is_required_for_every_run_including_create_and_open() {
+    let s = Scratch::new();
+    let p = s.dir("proj");
+    let before = tree(s.path());
+    for id in ["workspace.create", "workspace.open", "workspace.info"] {
+        let out = bin(&os(&[&"run", &id, &"--params", &params_text(&json!({ "path": path_str(&p) }))]));
+        assert_eq!(out.code, 2, "{id}");
+        assert!(out.stdout.is_empty(), "{id}");
+        assert!(!out.stderr_text().is_empty(), "{id}");
+        assert_eq!(tree(s.path()), before, "{id}");
+    }
+}
+
+// gate-1.6: for create and open, params.path defaults to --workspace.
+#[test]
+fn workspace_open_defaults_its_path_to_workspace() {
+    let s = Scratch::new();
+    let p = workspace(&s, "proj");
+    let out = bin(&os(&[&"run", &"workspace.open", &"--workspace", &p]));
+    assert_eq!(out.code, 0, "{}", out.stderr_text());
+    assert_eq!(canon(std::path::Path::new(out.json()["path"].as_str().unwrap())), canon(&p));
+}
+
+// gate-1.6: params.path and --workspace naming different folders is a usage error.
+#[test]
+fn a_params_path_that_differs_from_workspace_is_a_usage_error_and_touches_nothing() {
+    let s = Scratch::new();
+    let (p, q) = (s.dir("proj"), s.dir("other"));
+    let before = tree(s.path());
+    for id in ["workspace.create", "workspace.open"] {
+        let out = bin(&run_args(id, &json!({ "path": path_str(&q) }), &p));
+        assert_eq!(out.code, 2, "{id}");
+        assert!(out.stdout.is_empty(), "{id}");
+        assert!(serde_json::from_slice::<Value>(&out.stderr).is_err(), "{id}: readable text");
+        assert_eq!(tree(s.path()), before, "{id}");
+    }
+    // The same folder spelled differently is the same folder.
+    let dotted = p.join("sub/..");
+    s.dir("proj/sub");
+    let out = bin(&run_args("workspace.create", &json!({ "path": path_str(&p) }), &dotted));
+    assert_eq!(out.code, 0, "{}", out.stderr_text());
 }
 
 // AT-L0-05-a (the route a writing command takes; in process because no shipped command writes yet)
@@ -190,16 +237,16 @@ fn at_l0_05_e_without_root_options_run_is_confined_to_the_workspace_folder() {
     let s = Scratch::new();
     let (p, q) = (s.dir("proj"), s.dir("other"));
     let before = tree(s.path());
+    // gate-1.6: another folder than --workspace is refused up front (exit 2), nothing written.
     for id in ["workspace.create", "workspace.open"] {
         let out = bin(&run_args(id, &json!({ "path": path_str(&q) }), &p));
-        assert_eq!(out.error_code(), "outside_roots", "{id}");
+        assert_eq!(out.code, 2, "{id}");
         assert_eq!(tree(s.path()), before, "{id}");
     }
-    // Inside the folder is allowed.
-    let sub = s.dir("proj/sub");
-    let out = bin(&run_args("workspace.create", &json!({ "path": path_str(&sub) }), &p));
+    // Reads and writes of the workspace itself work.
+    let out = bin(&os(&[&"run", &"workspace.create", &"--workspace", &p]));
     assert_eq!(out.code, 0, "{}", out.stderr_text());
-    assert!(sub.join("notecraft/workspace.json").is_file());
+    assert!(p.join("notecraft/workspace.json").is_file());
 }
 
 // The default root is the canonical `--workspace` folder.
@@ -214,7 +261,7 @@ fn a_symlinked_workspace_folder_confines_the_run_to_its_target() {
     assert_eq!(out.code, 0, "{}", out.stderr_text());
     let before = tree(&p);
     let out = bin(&run_args("workspace.create", &json!({ "path": path_str(&p) }), &link));
-    assert_eq!(out.error_code(), "outside_roots");
+    assert_eq!(out.code, 2, "gate-1.6: a different folder than --workspace is a usage error");
     assert_eq!(tree(&p), before);
 }
 
@@ -245,7 +292,7 @@ fn one_root_option_leaves_the_other_at_the_workspace_folder() {
         &"--automation-read-root",
         &s.path(),
     ]);
-    assert_eq!(bin(&args).error_code(), "outside_roots");
+    assert_eq!(bin(&args).code, 2, "gate-1.6: a different folder than --workspace is a usage error");
     assert!(!other.join("notecraft").exists());
 }
 
