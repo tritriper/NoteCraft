@@ -74,9 +74,9 @@ pub const NET_CRATES: &[&str] = &[
 /// The highest layer that rule C covers.
 const NET_FREE_UP_TO: u8 = 4;
 
-/// Workspace crates (short names) allowed to use [`UI_CRATES`]. Desktop and web app shells that
-/// embed the UI join this list when they land (US-L0-07).
-pub const UI_ALLOWED: &[&str] = &["ui-egui"];
+/// Workspace crates (short names) allowed to use [`UI_CRATES`]: the UI crate itself and the app
+/// binary crate, which embeds the window (`notecraft app`, ADR 0013).
+pub const UI_ALLOWED: &[&str] = &["ui-egui", "cli"];
 
 const PREFIX: &str = "notecraft-";
 

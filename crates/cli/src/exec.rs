@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use notecraft_engine::{CmdError, ErrorCode, Handler, Lifecycle, Process, Roots, Session};
 use serde_json::{Value, json};
 
-use crate::args::{self, COMMANDS_HELP, MAIN_HELP, MCP_HELP, McpArgs, ParamsSource, Parsed, RUN_HELP, RunArgs, Topic, Usage};
+use crate::args::{self, APP_HELP, COMMANDS_HELP, MAIN_HELP, MCP_HELP, McpArgs, ParamsSource, Parsed, RUN_HELP, RunArgs, Topic, Usage};
 use crate::output::{ascii_json, safe_text, write_error, write_stdout};
 use crate::{Config, EXIT_FAILED, EXIT_OK, EXIT_USAGE, params};
 
@@ -28,10 +28,18 @@ pub fn invoke(config: Config, args: &[OsString], stdout: &mut dyn Write, stderr:
                 Topic::Commands => COMMANDS_HELP,
                 Topic::Run => RUN_HELP,
                 Topic::Mcp => MCP_HELP,
+                Topic::App => APP_HELP,
             };
             print_text(stdout, stderr, text)
         }
         Ok(Parsed::Commands { json, query }) => list(&config, json, query.as_deref(), stdout, stderr),
+        Ok(Parsed::App) => match notecraft_ui_egui::run_desktop() {
+            Ok(()) => EXIT_OK,
+            Err(e) => {
+                write_error(stderr, &json!({ "code": "io", "message": e.message(), "details": { "reason": "window_start" } }));
+                EXIT_FAILED
+            }
+        },
         Ok(Parsed::Mcp(mcp)) => serve_mcp(config, &mcp, stdout, stderr),
         Ok(Parsed::Run(run)) => match execute(config, &run) {
             Outcome::Usage(usage) => usage_exit(stderr, &usage),

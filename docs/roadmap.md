@@ -28,7 +28,7 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 | US-L0-04 | Stable identifiers | done |
 | US-L0-05 | Minimal CLI | done |
 | US-L0-06 | Minimal MCP server | done |
-| US-L0-07 | Empty egui window, off-screen capture and wasm build | planned |
+| US-L0-07 | Empty egui window, off-screen capture and wasm build | done |
 | US-L0-08 | Hostile-parameter sweep | done |
 | US-L0-09 | Control channel | planned |
 | US-L0-10 | Atomic multi-file transactions and crash recovery | done |

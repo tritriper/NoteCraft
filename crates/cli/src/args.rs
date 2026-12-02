@@ -21,6 +21,7 @@ pub enum Topic {
     Commands,
     Run,
     Mcp,
+    App,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub enum Parsed {
     Commands { json: bool, query: Option<String> },
     Run(RunArgs),
     Mcp(McpArgs),
+    App,
 }
 
 pub const MAIN_HELP: &str = "\
@@ -61,6 +63,7 @@ Usage: notecraft <command> [options]
 Commands:
   commands [--json] [--query TEXT]   List the commands and their parameters
   run <id> --workspace DIR [...]     Run one command and print its result as JSON
+  app                                Open the desktop window
   mcp --automation-read-root DIR --automation-write-root DIR [--workspace DIR]
                                      Serve the commands to an agent over stdio (MCP)
 
@@ -70,6 +73,13 @@ Options:
 
 Exit codes: 0 success (one JSON value on stdout), 1 the command failed (one error
 object on stderr), 2 the command line was not accepted.
+";
+
+pub const APP_HELP: &str = "\
+Usage: notecraft app
+
+Opens the desktop window. It needs a display and a graphics driver; without them it exits with
+status 1 and says why. The other commands need neither.
 ";
 
 pub const COMMANDS_HELP: &str = "\
@@ -203,7 +213,7 @@ fn collect(args: &[OsString], specs: &[OptSpec]) -> Result<Collected, Stop> {
 /// What the grammar says about `args`: a parsed invocation, or the reason it is not accepted.
 pub fn parse(args: &[OsString]) -> Result<Parsed, Usage> {
     let Some(first) = args.first() else {
-        return Err(Usage::new("the desktop app is not available yet; run a subcommand (see --help)"));
+        return Err(Usage::new("no subcommand given; run `notecraft app` to open the window (see --help)"));
     };
     let rest = args.get(1..).unwrap_or_default();
     match first.to_str() {
@@ -216,10 +226,19 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, Usage> {
         }
         Some("--help" | "-h") => Ok(Parsed::Help(Topic::Main)),
         Some("mcp") => parse_mcp(rest),
+        Some("app") => parse_app(rest),
         Some("--control") => Err(Usage::new("--control is not available yet")),
         Some("commands") => parse_commands(rest),
         Some("run") => parse_run(rest),
         _ => Err(Usage::new(format!("unknown subcommand {}", describe(first)))),
+    }
+}
+
+fn parse_app(args: &[OsString]) -> Result<Parsed, Usage> {
+    match args {
+        [] => Ok(Parsed::App),
+        [one] if matches!(one.to_str(), Some("--help" | "-h")) => Ok(Parsed::Help(Topic::App)),
+        [first, ..] => Err(Usage::new(format!("app takes no argument, got {}", describe(first)))),
     }
 }
 
@@ -307,6 +326,14 @@ mod tests {
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn app_opens_the_window_only_when_named_and_takes_no_argument() {
+        assert_eq!(parse(&os(&["app"])), Ok(Parsed::App));
+        assert_eq!(parse(&os(&["app", "--help"])), Ok(Parsed::Help(Topic::App)));
+        assert!(parse(&os(&["app", "x"])).is_err());
+        assert!(parse(&os(&[])).is_err(), "no subcommand never opens a window");
     }
 
     #[test]
