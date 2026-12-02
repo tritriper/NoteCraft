@@ -15,7 +15,6 @@ use notecraft_md::Document;
 use notecraft_store::{Journal, JournalOp, OpKind, OpenMode, Project, RelPath, Workspace, digest, journal_path};
 
 use crate::corpus::{self, Spec};
-
 /// A counter may exceed its baseline by this many percent before `--check` fails.
 const BUDGET_PERCENT: u64 = 15;
 /// Test hook: makes the Markdown round trip do this many percent more work.
@@ -58,9 +57,13 @@ fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
 /// Parse each page, replace its first block and write it back.
 fn md_round_trip(texts: &[String], m: &mut Metrics) {
     let extra = std::env::var(REGRESS_ENV).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
-    let total = texts.len() + texts.len() * extra / 100;
     let (mut pages, mut blocks, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
-    for text in texts.iter().cycle().take(total) {
+    // The hook repeats every `100 / extra`-th page, so the extra work is spread over big and small pages alike.
+    let runs = texts.iter().enumerate().flat_map(|(i, text)| {
+        let repeats = 1 + ((i + 1) * extra / 100 - i * extra / 100);
+        std::iter::repeat_n(text, repeats)
+    });
+    for text in runs {
         let mut doc = Document::parse(text);
         let first = doc.block_text(0).unwrap_or("").to_owned();
         doc.replace_block(0, &format!("{first} edited"));
@@ -131,7 +134,8 @@ fn measure_in(dir: &Path) -> Result<Metrics, String> {
     let timed = |label: &str, start: Instant| println!("  {label:<22} {:>8.1} ms (informational)", start.elapsed().as_secs_f64() * 1000.0);
     let spec = Spec::named("S").ok_or("size S is missing")?;
     let start = Instant::now();
-    corpus::generate(spec, SEED, dir)?;
+    let mut sink = corpus::DiskSink::new(dir);
+    corpus::generate(spec, SEED, &mut sink)?;
     timed("gen-corpus S", start);
     let start = Instant::now();
     let ws = Workspace::open(&Project::new(dir), OpenMode::ReadWrite).map_err(|e| e.to_string())?;
