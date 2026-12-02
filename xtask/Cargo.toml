@@ -16,3 +16,4 @@ notecraft-engine = { workspace = true }
 notecraft-store = { workspace = true }
 notecraft-md = { workspace = true }
 notecraft-model = { workspace = true }
+notecraft-ui-egui = { workspace = true }
