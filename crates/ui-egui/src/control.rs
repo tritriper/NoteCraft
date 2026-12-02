@@ -235,14 +235,22 @@ fn read_line(reader: &mut BufReader<TcpStream>, buf: &mut Vec<u8>, stop: &Atomic
     }
 }
 
-/// Answers a connection that did not authenticate and ends it. What the client already sent is
-/// read and dropped (a little, briefly): closing a socket with unread input resets the
-/// connection, and the reset can reach the client before the refusal.
-fn refuse_unauthenticated(out: &mut TcpStream, reader: &mut BufReader<TcpStream>) {
-    let _ = send(out, &failure(Value::Null, "unauthorized", "authentication required", json!({ "reason": "auth" })));
+/// Most bytes read and dropped after a last reply, before the connection closes.
+const DRAIN_MAX: u64 = 4 * MAX_LINE as u64;
+
+/// Sends a last reply and ends the connection. What the client is still sending is read and
+/// dropped (bounded, briefly): closing a socket with unread input resets the connection, and on
+/// some systems the reset reaches the client before the reply, which it then never reads.
+fn close_with(out: &mut TcpStream, reader: &mut BufReader<TcpStream>, reply: &Value) {
+    let _ = send(out, reply);
     let _ = out.shutdown(Shutdown::Write);
     let _ = out.set_read_timeout(Some(Duration::from_millis(200)));
-    let _ = std::io::copy(&mut reader.by_ref().take(64 * 1024), &mut std::io::sink());
+    let _ = std::io::copy(&mut reader.by_ref().take(DRAIN_MAX), &mut std::io::sink());
+}
+
+/// Answers a connection that did not authenticate and ends it.
+fn refuse_unauthenticated(out: &mut TcpStream, reader: &mut BufReader<TcpStream>) {
+    close_with(out, reader, &failure(Value::Null, "unauthorized", "authentication required", json!({ "reason": "auth" })));
 }
 
 /// The request's `id` when it is a number or a short string, else null.
@@ -283,7 +291,11 @@ fn serve(stream: &TcpStream, shared: &Shared) {
             Line::Text(l) => l,
             Line::Closed => return,
             Line::TooLong => {
-                let _ = send(&mut out, &failure(Value::Null, "invalid_params", "the request line is too long", json!({ "max": MAX_LINE })));
+                close_with(
+                    &mut out,
+                    &mut reader,
+                    &failure(Value::Null, "invalid_params", "the request line is too long", json!({ "max": MAX_LINE })),
+                );
                 return;
             }
         };
