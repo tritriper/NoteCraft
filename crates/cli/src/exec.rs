@@ -40,6 +40,25 @@ pub fn invoke(config: Config, args: &[OsString], stdout: &mut dyn Write, stderr:
                 EXIT_FAILED
             }
         },
+        Ok(Parsed::Control(control)) => {
+            let mut fail = |message: &str, reason: &str| {
+                write_error(stderr, &json!({ "code": "io", "message": message, "details": { "reason": reason, "port": control.port } }));
+                EXIT_FAILED
+            };
+            let Some(token_dir) = notecraft_ui_egui::default_token_dir() else {
+                return fail("the control token has no folder: set NOTECRAFT_CONTROL_DIR to an absolute folder", "control_start");
+            };
+            let options = notecraft_ui_egui::DesktopOptions {
+                control: Some(notecraft_ui_egui::ControlConfig { port: control.port, token_dir }),
+                write_root: control.write_root.clone(),
+            };
+            match notecraft_ui_egui::run_desktop_with(options) {
+                Ok(()) => EXIT_OK,
+                // The channel is bound before the window opens: a port in use never shows a window.
+                Err(e) if e.is_control() => fail(e.message(), "control_start"),
+                Err(e) => fail(e.message(), "window_start"),
+            }
+        }
         Ok(Parsed::Mcp(mcp)) => serve_mcp(config, &mcp, stdout, stderr),
         Ok(Parsed::Run(run)) => match execute(config, &run) {
             Outcome::Usage(usage) => usage_exit(stderr, &usage),

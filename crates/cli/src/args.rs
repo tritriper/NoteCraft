@@ -48,10 +48,21 @@ pub struct McpArgs {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct ControlArgs {
+    pub port: u16,
+    pub write_root: Option<PathBuf>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum Parsed {
+    /// The window with the control channel on 127.0.0.1.
+    Control(ControlArgs),
     Version,
     Help(Topic),
-    Commands { json: bool, query: Option<String> },
+    Commands {
+        json: bool,
+        query: Option<String>,
+    },
     Run(RunArgs),
     Mcp(McpArgs),
     App,
@@ -64,6 +75,8 @@ Commands:
   commands [--json] [--query TEXT]   List the commands and their parameters
   run <id> --workspace DIR [...]     Run one command and print its result as JSON
   app                                Open the desktop window
+  --control PORT [--automation-write-root DIR]
+                                     Open the desktop window with the control channel on 127.0.0.1:PORT
   mcp --automation-read-root DIR --automation-write-root DIR [--workspace DIR]
                                      Serve the commands to an agent over stdio (MCP)
 
@@ -77,9 +90,16 @@ object on stderr), 2 the command line was not accepted.
 
 pub const APP_HELP: &str = "\
 Usage: notecraft app
+       notecraft --control PORT [--automation-write-root DIR]
 
 Opens the desktop window. It needs a display and a graphics driver; without them it exits with
 status 1 and says why. The other commands need neither.
+
+--control PORT also listens on 127.0.0.1:PORT (loopback only, no other port is tried; a port in
+use exits 1 naming it). The per-launch token is written to PORT.token in the folder named by
+NOTECRAFT_CONTROL_DIR, else notecraft/control in the user's data folder. A client's first line
+must be an auth request (method auth, params.token). ui.screenshot writes below
+--automation-write-root only; without it the command is refused.
 ";
 
 pub const COMMANDS_HELP: &str = "\
@@ -227,11 +247,27 @@ pub fn parse(args: &[OsString]) -> Result<Parsed, Usage> {
         Some("--help" | "-h") => Ok(Parsed::Help(Topic::Main)),
         Some("mcp") => parse_mcp(rest),
         Some("app") => parse_app(rest),
-        Some("--control") => Err(Usage::new("--control is not available yet")),
+        Some(t) if t == "--control" || t.starts_with("--control=") => parse_control(args),
         Some("commands") => parse_commands(rest),
         Some("run") => parse_run(rest),
         _ => Err(Usage::new(format!("unknown subcommand {}", describe(first)))),
     }
+}
+
+/// `--control PORT [--automation-write-root DIR]`: the window with the control channel (ADR 0013 #8).
+fn parse_control(args: &[OsString]) -> Result<Parsed, Usage> {
+    let specs = [OptSpec { name: "--control", takes_value: true }, OptSpec { name: "--automation-write-root", takes_value: true }];
+    let c = match collect(args, &specs) {
+        Ok(c) => c,
+        Err(Stop::Help) => return Ok(Parsed::Help(Topic::App)),
+        Err(Stop::Usage(u)) => return Err(u),
+    };
+    if let Some(extra) = c.positionals.first() {
+        return Err(Usage::new(format!("unexpected argument {}", describe(extra))));
+    }
+    let port = c.text("--control")?.and_then(|t| t.parse::<u16>().ok()).filter(|p| *p != 0);
+    let Some(port) = port else { return Err(Usage::new("--control needs a port from 1 to 65535")) };
+    Ok(Parsed::Control(ControlArgs { port, write_root: c.value("--automation-write-root").map(PathBuf::from) }))
 }
 
 fn parse_app(args: &[OsString]) -> Result<Parsed, Usage> {
@@ -334,6 +370,16 @@ mod tests {
         assert_eq!(parse(&os(&["app", "--help"])), Ok(Parsed::Help(Topic::App)));
         assert!(parse(&os(&["app", "x"])).is_err());
         assert!(parse(&os(&[])).is_err(), "no subcommand never opens a window");
+    }
+
+    #[test]
+    fn control_takes_a_port_and_an_optional_write_root() {
+        assert_eq!(parse(&os(&["--control", "7777"])), Ok(Parsed::Control(ControlArgs { port: 7777, write_root: None })));
+        let p = parse(&os(&["--control=7777", "--automation-write-root", "/w"]));
+        assert_eq!(p, Ok(Parsed::Control(ControlArgs { port: 7777, write_root: Some(PathBuf::from("/w")) })));
+        for args in [&["--control"][..], &["--control", "0"], &["--control", "70000"], &["--control", "x"], &["--control", "1", "extra"]] {
+            assert!(parse(&os(args)).is_err(), "{args:?}");
+        }
     }
 
     #[test]
