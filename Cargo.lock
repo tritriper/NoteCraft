@@ -4082,6 +4082,7 @@ dependencies = [
  "notecraft-md",
  "notecraft-model",
  "notecraft-store",
+ "notecraft-ui-egui",
  "serde_json",
 ]
 
