@@ -38,33 +38,77 @@ fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
     files
 }
 
-// AT-L0-12-a
-#[test]
-fn at_l0_12_a_the_same_seed_gives_a_byte_identical_corpus() {
-    // Size M's shape (pages and a database of rows), scaled down so the test stays fast.
-    let (a, b) = (scratch("a1"), scratch("a2"));
-    for out in [&a, &b] {
-        let r = run_gen(&["--size", "M", "--pages", "300", "--rows", "200", "--seed", "7"], out);
-        assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+/// FNV-1a 64 over the bytes `parts`, in order.
+fn fnv(parts: &[&[u8]]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for part in parts {
+        for byte in *part {
+            h = (h ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+        }
     }
-    let (ta, tb) = (tree(&a), tree(&b));
-    assert!(ta.len() > 500, "pages and rows were generated");
-    assert_eq!(ta, tb);
-    let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    h
+}
+
+/// The stream digest line of a corpus held in `files` (path relative to the workspace folder):
+/// file count, byte count and the wrapping sum of FNV-1a 64 of `path NUL content`.
+fn digest_line(files: &BTreeMap<String, Vec<u8>>) -> String {
+    let bytes: usize = files.values().map(Vec::len).sum();
+    let sum = files.iter().fold(0u64, |acc, (path, data)| acc.wrapping_add(fnv(&[path.as_bytes(), &[0], data])));
+    format!("files={} bytes={bytes} digest={sum:016x}", files.len())
+}
+
+fn hash_of(args: &[&str]) -> String {
+    let r = xtask().arg("gen-corpus").args(args).arg("--hash").output().unwrap();
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let out = String::from_utf8_lossy(&r.stdout).into_owned();
+    out.lines().find(|l| l.starts_with("files=")).map(str::to_owned).unwrap_or_else(|| panic!("no digest line in {out:?}"))
+}
+
+// AT-L0-12-a (spec gate-1.7: corpus M itself, hashed in memory, not written twice)
+#[test]
+fn at_l0_12_a_corpus_m_twice_from_one_seed_is_byte_identical() {
+    let (first, second) = (hash_of(&["--size", "M", "--seed", "7"]), hash_of(&["--size", "M", "--seed", "7"]));
+    assert_eq!(first, second);
+    // 10,000 pages + the database page + 100,000 rows.
+    let files: usize = first.split(' ').next().and_then(|f| f.strip_prefix("files=")).and_then(|n| n.parse().ok()).unwrap();
+    assert!(files >= 110_000, "{first}");
+    assert_ne!(first, hash_of(&["--size", "M", "--seed", "8"]));
 }
 
 // AT-L0-12-a
 #[test]
-fn at_l0_12_a_another_seed_gives_another_corpus_and_the_workspace_opens_with_its_counts() {
-    let (a, b) = (scratch("s1"), scratch("s2"));
+fn at_l0_12_a_the_disk_sink_writes_what_the_hasher_hashes() {
+    let out = scratch("disk");
+    let args = ["--size", "M", "--pages", "300", "--rows", "200", "--seed", "7"];
+    let r = run_gen(&args, &out);
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let ws = notecraft_store::Workspace::open(&notecraft_store::Project::new(&out), notecraft_store::OpenMode::ReadWrite).unwrap();
+    let on_disk: BTreeMap<String, Vec<u8>> = tree(ws.dir()).into_iter().filter(|(path, _)| path.starts_with("pages/")).collect();
+    assert!(on_disk.len() > 500);
+    assert_eq!(digest_line(&on_disk), hash_of(&args));
+    // The run that wrote the files prints the same line.
+    assert!(String::from_utf8_lossy(&r.stdout).contains(&digest_line(&on_disk)));
+    let _ = std::fs::remove_dir_all(&out);
+}
+
+// AT-L0-12-a
+#[test]
+fn corpus_s_has_the_spec_counts_and_pathological_files_and_never_overwrites_a_workspace() {
+    let a = scratch("s1");
     assert!(run_gen(&["--size", "S", "--seed", "1"], &a).status.success());
-    assert!(run_gen(&["--size", "S", "--seed", "2"], &b).status.success());
-    assert_ne!(tree(&a), tree(&b));
     let ws = notecraft_store::Workspace::open(&notecraft_store::Project::new(&a), notecraft_store::OpenMode::ReadWrite).unwrap();
-    assert_eq!(ws.count_items().map(|c| c.pages), Some(100));
+    let counts = ws.count_items().unwrap();
+    assert_eq!((counts.pages, counts.databases, counts.rows), (1000, 1, 10_000));
+    let files = tree(ws.dir());
+    assert!(files.values().any(Vec::is_empty), "an empty file");
+    assert!(files.values().any(|f| f.len() >= 1 << 20), "a page of 1 MiB");
+    assert!(files.values().any(|f| f.windows(2).any(|w| w == b"\r\n")), "a CRLF file");
+    assert!(files.values().any(|f| f.split(|b| *b == b'\n').any(|l| l.len() > 100_000)), "a very long line");
+    assert!(files.values().any(|f| std::str::from_utf8(f).is_ok_and(|t| !t.is_ascii())), "non-ASCII text");
     // A corpus is never written over an existing workspace.
     assert!(!run_gen(&["--size", "S", "--seed", "1"], &a).status.success());
-    let _ = (std::fs::remove_dir_all(&a), std::fs::remove_dir_all(&b));
+    assert_ne!(hash_of(&["--size", "S", "--seed", "1"]), hash_of(&["--size", "S", "--seed", "2"]));
+    let _ = std::fs::remove_dir_all(&a);
 }
 
 #[test]
