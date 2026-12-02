@@ -1,6 +1,6 @@
 # Gaps
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-11-25 · **Change:** major (first version, at the scaffold)
+> **Last reviewed:** 2026-11-26 · **Last updated:** 2026-11-27 · **Change:** major (regrouped by the lots of the behaviour spec, draft 2)
 
 Everything known to be missing, grouped by the milestone that delivers it
 ([roadmap.md](roadmap.md)). This is the work list: when a story lands, remove or shrink its entry
@@ -10,66 +10,90 @@ usual detail (missing, evidence, impact, estimate) once development starts.
 Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interface · **P** performance ·
 **S** stability · **Q** quality gates.
 
-## M0 — Foundations
+## M0 — Foundations (L0)
 
-### 1. No session, undo or command registry (F, A)
-- **Missing:** the engine `Session`, undo/redo, the `CommandSpec` registry and its parity catalog.
-- **Story:** US-L0-02.
-
-### 2. No workspace on disk (FF)
-- **Missing:** creating and opening a workspace inside a `.craft` project; its manifest; stable ids
-  that survive renames, moves and Git merges.
-- **Story:** US-L0-03, US-L0-04. The `.craft` project format itself is not settled yet
+### 1. No engine, workspace or agent surfaces (F, A, FF)
+- **Open (US-L0-05, spec gate-1.6, D-47): CLI text not yet through craft-i18n.** Help, usage errors and the
+  readable stderr line are English literals. Wiring craft-libs `craft-i18n` (rev `110d4a7`) needs the ICU4X data
+  tree (about 20 new transitive crates, plus `windows-registry` and `objc2-foundation` per target, each to be checked
+  against standards/licences.md), the catalogs embedded from a `CRAFT_I18N_DIR` checkout, and a `Cargo.lock`
+  and `cargo xtask wasm` review; none of that fits a rework of the CLI. Not a permanent departure: do it with the
+  UI's translation setup (US-L0-07); JSON results and error objects stay untranslated.
+- **Open (US-L0-07): window text not yet through craft-i18n.** The window's strings pass through one `tr()` function
+  (English is the key and the text), so wiring `craft-i18n` later changes one place; the same ICU4X data and
+  `CRAFT_I18N_DIR` cost as for the CLI applies. The window's "Open…" and "Create…" are honest placeholders: they
+  report "not available yet" because no folder picker (`rfd`) is wired; use `notecraft run workspace.open`/`create`.
+  Sizes and fonts still come from egui's defaults; only colours come from `craft-theme` tokens.
+- **Done (US-L0-02):** session, undo/redo and the command registry ([ADR 0003](adr/0003-command-registry-and-undo.md)).
+- **Done (US-L0-03):** create, open, close and describe a workspace on disk, with the manifest codec,
+  confined file access, and the network rules in `cargo xtask layers` and `lints`
+  ([ADR 0005](adr/0005-workspace-on-disk.md)). **Still open there:** `conflicts` in the `workspace.open`
+  result (L1), a web file-system backend (US-L0-07 or later), cleaning of staging folders and
+  `*.craft_tmp` files left by a crash (done in US-L0-10). Spec gate-1.2 is done (D-43); trash
+  detection in the item count is a front-matter scan until the L1 index exists.
+- **Done (US-L0-10):** atomic multi-file commits with a forward-replaying intent journal in
+  `.local/journal/<txid>.json`, the hash check before applying (`conflict`), recovery on `workspace.open` and in a
+  session (`recovery: {replayed, rolledBack, failed}`, read-only `recovery`), a compensating transaction for a
+  failure after the commit point, and the journal-aware sweep ([ADR 0008](adr/0008-transactions-and-lock-follow-gate-1-5.md),
+  which supersedes [ADR 0006](adr/0006-multi-file-commit-journal.md) #1, #3 to #7, #10). **Still open there:** pruning of
+  empty folders after a rollback (L1), MCP `batch` through one journal, the banner for `readOnlyReason: "recovery"`
+  (US-L0-07), folder renames in the journal and streamed digests for files over 4 MiB (L1 attachments), the `seen`
+  map as index revisions (L1), a staged-write API in craft-libs (the store composes `temp_name`, `sync_file`,
+  `retry_rename`, `sync_dir`), a staged save keeps the permissions of the file it replaces (ADR 0008 #16) and refuses a link
+  as target, and the spec-room points: the unit of `replayed` and `rolledBack` (operations and temporaries), `failed`
+  for a read-only open that did not attempt a replay, replay continues after a failed operation, one-change commits
+  keep no journal, `conflict` with `details.reason: "changed"`.
+- **Done (US-L0-11):** one writer at a time: an OS lock per mutating command in `.local/lock`, a holder
+  record, a bounded wait, `disabled`/`locked`, stale-lock detection on open, recovery and the sweep under
+  the lock ([ADR 0007](adr/0007-workspace-write-lock.md)). **Still open there:** forwarding a command
+  through the running app (US-L0-09), MCP `batch` under one lock (US-L0-06), the UI wait and `staleLock`
+  banner (US-L0-07), and the spec-room points (closed by gate-1.5: `staleLock` is a boolean, `disabled` carries `holder`, the lock is in `.local/`, no locks gives
+  read-only `noLock`; still open: `host` is `null` in L0, one-try open when the lock is busy, `noLock` for every lock failure at open; see ADR 0008).
+- **Done (US-L0-05):** `notecraft commands [--json] [--query]` and `notecraft run <id> --workspace DIR`
+  with exit codes 0/1/2, ASCII JSON, confinement to the workspace folder
+  ([ADR 0009](adr/0009-cli-run-surface.md)). **Still open there:** `run --script` (stdout for several
+  results and the exit code of a failed step are unspecified), `mcp` (US-L0-06), the
+  desktop app with no argument (US-L0-07 built it as `notecraft app`; no argument stays a usage error, ADR 0013). No shipped command writes a file yet, so AT-L0-05-a runs with
+  `workspace.create`/`workspace.info` and a fixture command; US-L1-01 re-runs it with `page.create` on
+  the built binary.
+- **Done (US-L0-09):** `notecraft --control PORT` opens the window with the control channel on 127.0.0.1 (token file, `auth` first line, `engine.execute`, `engine.commands`, `ui.screenshot`, `ui.inspect`, command ids; [ADR 0013](adr/0013-desktop-window-and-offscreen-capture.md) #8 to #12). **Still open there:** `workspace.inspect`, `ui.click`, `ui.key` and `ui.text` answer `disabled` with `details.reason: "notImplemented"` until US-L1-29; `ui.screenshot` without `path` (the spec says `path?`; the command requires it); the control channel is not confined to automation roots (it runs the app's own session for the person who owns the token file); `workspace.open`/`create` from the channel does not update the window (empty state only).
+- **Open (US-L0-06, spec gate-1.8): MCP protocol revision (A).** SPEC §10.1 announces revision `2026-07-28`; craft-libs `mcp-server` at `110d4a7` announces `2025-06-18` (and accepts `2025-06-18`, `2025-03-26`, `2024-11-05`). NoteCraft adds nothing of its own on top, so the fix is a change in craft-libs `mcp-server`, then a `rev` move in its own PR here. No code change in NoteCraft.
+- **Done (US-L0-13):** the parity catalog counts `ui.*` features (registered and enabled in an off-screen window session) in the same total and rising floor as headless ones; the checklist marks UI-only features "UI". `ui.openWorkspace` and `ui.createWorkspace` are not enabled while they answer "not available yet". The CLI = MCP surface test stays headless-only.
+- **Missing:** MCP server;
+  benchmark harness; surface parity test; Markdown parser prototype; hostile-parameter sweep; the
+  egui window and the web build of the app.
+- **Stories:** US-L0-02 to US-L0-14. The `.craft` project format is not settled
   ([storytold/artcraft#2131](https://github.com/storytold/artcraft/issues/2131)), so workspace access
   goes behind an interface.
 
-### 3. No CLI commands, MCP server or control channel (A)
-- **Missing:** `notecraft run <command>`, `notecraft commands`, `notecraft mcp` with mandatory
-  automation roots; today the binary only prints its version.
-- **Story:** US-L0-05, US-L0-06.
+## M1 — Pages, core (L1a)
 
-### 4. No user interface and no web build of the app (U)
-- **Missing:** the egui window, the off-screen screenshot example and the desktop/web app shells.
-  The wasm check covers the non-UI library crates only.
-- **Story:** US-L0-07.
+### 2. No pages, blocks, links or search (F, FF, U)
+- **Missing:** the folder tree of pages, the block editor, links and backlinks, search, lossless
+  Markdown, pages through MCP, the application shell and keymap.
+- **Stories:** see [roadmap.md](roadmap.md#m1--l1a-pages-core).
 
-### 5. No hostile-input sweep (S, Q)
-- **Missing:** a test that calls every registered command with absurd parameters.
-- **Story:** US-L0-08.
+## M1.5 — Pages, robustness and finish (L1b)
 
-## M1 — Pages
+### 3. No resilience to merges and external edits; no accessibility or themes pass (S, U)
+- **Stories:** see [roadmap.md](roadmap.md#m15--l1b-pages-robustness-and-finish).
 
-### 6. No pages, blocks, links or search (F, FF)
-- **Missing:** the page tree, the block editor (paragraphs, headings, lists, to-dos, quotes,
-  callouts, code, dividers, toggles, images, simple tables), slash insertion, block reordering,
-  page links and backlinks, full-text search, lossless Markdown round trip, pages through MCP.
-- **Stories:** US-L1-01 to US-L1-12.
+## M2 — Databases (L2)
 
-## M2 — Databases
+### 4. No databases (F, FF, P)
+- **Stories:** see [roadmap.md](roadmap.md#m2--l2-databases).
 
-### 7. No databases (F, FF, P)
-- **Missing:** databases whose rows are pages, typed properties, the table view, sort/filter/group
-  and saved views, relations, rollups, the formula subset, Git-mergeable storage with a rebuildable
-  cache, databases through MCP.
-- **Stories:** US-L2-01 to US-L2-11.
+## M3 — Views (L3)
 
-## M3 — Tasks and views
+### 5. No board, list or calendar views; no Tasks template (F, U)
+- **Stories:** see [roadmap.md](roadmap.md#m3--l3-views).
 
-### 8. No tasks or task views (F, U, A)
-- **Missing:** the Tasks template, board, list and calendar views, links to `.craft` items and
-  commits, the agent task workflow, "My tasks", due-date reminders.
-- **Stories:** US-L3-01 to US-L3-08.
+## M4 — Interop (L4)
 
-## M4 — Import and export
+### 6. No import or export (FF)
+- **Stories:** see [roadmap.md](roadmap.md#m4--l4-interop).
 
-### 9. No import or export (FF)
-- **Missing:** import of the reference product's Markdown + CSV export and of Markdown folders;
-  export to Markdown, CSV, HTML and PDF.
-- **Stories:** US-L4-01 to US-L4-05.
+## Later (L5, V2)
 
-## Cross-cutting
-
-### 10. No localisation, accessibility pass or performance budget yet (U, P)
-- **Missing:** strings through craft-i18n, the accessibility checks of the suite standard, and
-  measured performance budgets (targets to confirm in the spec: 10,000 pages, 100,000 rows).
-- **When:** from M1, with the first UI.
+Agent-specific processes, in-app conflict resolution and the server edition (several users,
+login, web UI) are backlog, not gaps of v1.

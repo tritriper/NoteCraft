@@ -26,8 +26,46 @@ notecraft-mcp = { path = "crates/mcp" }
 # L6
 notecraft-ui-egui = { path = "crates/ui-egui" }
 
-# external (tooling only so far)
+# external (tooling, the engine and the store)
 serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+sha2 = { version = "0.10", default-features = false }
+
+# craft-libs: every crate at one rev, merged on craft-libs main (shared rule 10)
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-mcp-server = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-format = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+
+craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-png = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-control = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+
+# external (ui-egui only: `cargo xtask layers` keeps egui and eframe out of every other crate)
+egui = { version = "0.37", default-features = false }
+eframe = { version = "0.37", default-features = false }
+egui_kittest = "0.37"
+
+# external (md: Markdown block spans)
+pulldown-cmark = { version = "0.13", default-features = false }
+
+# external (model: ids)
+getrandom = { version = "0.4", default-features = false }
+js-sys = "0.3"
+
+# The egui family from the suite's reviewed fork, at the one commit craft-libs 110d4a7 uses, so craft-theme's
+# colour type and egui's are the same type (shared rule 10).
+[patch.crates-io]
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "b9770908e0f304896f9658d239a7b29cf8af1564" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "a517b3846ee8457d84ee4975110bfda6797c44dc" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

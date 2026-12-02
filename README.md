@@ -7,10 +7,11 @@ model.
   project. Pages are Markdown with front matter. No account, no network.
 - **Git is the history and sync layer.** Formats are chosen to diff and merge well; any cache is
   rebuilt from the text.
-- **Agents are first-class users.** Every action is a named command, reachable from the UI,
+- **Scriptable from outside.** Every action is a named command, reachable from the UI,
   shortcuts, the CLI, the control channel and MCP with the same parameters.
 - **One app, three modes.** A database is a collection of pages; a task is a database row.
 
+For personal use first; collaboration between several people is a later server edition.
 Targets: macOS, Windows, Linux and BSD desktops. A web edition is planned later, with the
 server edition.
 
@@ -28,6 +29,7 @@ channel, components and the wasm target.
 ```sh
 cargo xtask ci                     # everything CI runs: fmt, clippy, tests, assets, layers, lints, wasm
 cargo run -p notecraft-cli -- --version
+cargo run -p notecraft-cli -- commands --json
 ```
 
 Individual checks: `cargo xtask fmt|clippy|test|assets|layers|lints|wasm`.
