@@ -9,7 +9,7 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 
 | Milestone | Lot | Goal | Depends on | Status |
 |---|---|---|---|---|
-| [M0](#m0--l0-foundations) | L0 | The repository scaffold, the engine (session, undo, command registry), the workspace on disk inside a `.craft` project, stable ids, the CLI, the MCP server, the control channel, an empty window and the web build, all behind `cargo xtask ci`. | — | in progress |
+| [M0](#m0--l0-foundations) | L0 | The repository scaffold, the engine (session, undo, command registry), the workspace on disk inside a `.craft` project, stable ids, the CLI, the MCP server, the control channel, an empty window and the web build, all behind `cargo xtask ci`. | — | done |
 | [M1](#m1--l1a-pages-core) | L1a | Pages: folder tree, editor blocks, links and backlinks, search, lossless Markdown, pages through MCP, the application shell and keymap. | L0 | planned |
 | [M1.5](#m15--l1b-pages-robustness-and-finish) | L1b | Survive Git merges, external changes and hostile files; accessibility, themes, welcome screen; MCP notifications. | L1a | planned |
 | [M2](#m2--l2-databases) | L2 | Databases as collections of pages with typed properties, the table view, sort, filter, group and saved views, relations, rollups, the formula subset, Git-mergeable storage with a rebuildable cache, databases through MCP. | L1a | planned |
@@ -30,7 +30,7 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 | US-L0-06 | Minimal MCP server | done |
 | US-L0-07 | Empty egui window, off-screen capture and wasm build | done |
 | US-L0-08 | Hostile-parameter sweep | done |
-| US-L0-09 | Control channel | planned |
+| US-L0-09 | Control channel | done |
 | US-L0-10 | Atomic multi-file transactions and crash recovery | done |
 | US-L0-11 | Workspace lock and single engine | done |
 | US-L0-12 | Benchmark harness and synthetic corpus | done |
