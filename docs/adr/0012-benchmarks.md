@@ -42,3 +42,23 @@ not the speed of an implementation: a slower algorithm with the same counters pa
 more work per operation (extra parses, bigger output, extra files) and corpus or format drift.
 Real timings against ENF-04 are confirmed in L2 with the same corpus (M, L), on a reference
 laptop, outside the gate.
+
+## Amendment 2026-12-02 (D-48, spec gate-1.7)
+
+- **Sizes now come from the spec** (decision 1 and its "our own default" are superseded): S = 1,000
+  pages + one database of 10,000 rows x 12 properties (used for every merge); M = 10,000 pages
+  (log-normal sizes, median 2 KiB, tail up to 1 MiB, nested, about 5 links per page) + one
+  database of 100,000 rows x 12 properties; L = 50,000 pages + 500,000 rows (load and never-crash
+  only, no time budget). Each size starts with pathological pages (empty file, 1 MiB page, deep
+  nesting, a very long line, odd Unicode, CRLF, whitespace only). Word lists and templates are
+  our own work (rule 24). Sizes are drawn with integer arithmetic only, so bytes do not depend on
+  the OS's libm.
+- **Sinks.** The generator streams through a sink: the disk sink writes the workspace, the hash
+  sink only tallies file count, bytes and an order-free digest (`gen-corpus --hash`). AT-L0-12-a
+  generates M twice through the hash sink instead of writing 110,000 files twice; one small test
+  checks that the disk sink writes what the hasher hashes.
+- **Gate.** `bench --check` still gates the deterministic counters at 15 %, now on S (about 2.6 s
+  with the 11,000-file corpus written to disk, informational).
+- **Later.** An instruction-count gate (iai-callgrind or equivalent, Linux only, corpus S, fail
+  above 10 %) is required once real hot code lands, at the latest with AT-L1-10-e. The work
+  counters stay as the portable gate.

@@ -8,6 +8,7 @@
 mod assets;
 mod bench;
 mod corpus;
+use corpus::Sink as _;
 mod layers;
 mod lints;
 mod parity;
@@ -38,7 +39,7 @@ Commands:
   lints    Every crate root denies unwrap/expect/panic/…; the workspace forbids unsafe code
   wasm     cargo check --target wasm32-unknown-unknown on the non-UI library crates
   parity   Regenerate docs/parity-checklist.md from the engine catalog; `parity --check` only compares
-  gen-corpus --size S|M|L [--pages N --rows N] [--seed N] --out DIR
+  gen-corpus --size S|M|L [--pages N --rows N] [--seed N] (--out DIR | --hash)
            Write a deterministic synthetic workspace (S: 100 pages; M: 10,000 pages and a 10,000-row database; L: 100,000 rows)
   bench    Run the benchmarks on corpus S; `--check` fails 15 % over xtask/bench-baseline.json, `--update` rewrites it
   help     Print this help
@@ -188,7 +189,7 @@ fn bench_check(root: &Path) -> Result<(), String> {
 fn tool_command(name: &str, args: &[String]) -> ExitCode {
     let mut size = None;
     let (mut pages, mut rows, mut seed, mut out, mut baseline) = (None, None, 1u64, None, None);
-    let (mut check, mut update) = (false, false);
+    let (mut check, mut update, mut hash) = (false, false, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("`{arg}` needs a value"));
@@ -198,6 +199,10 @@ fn tool_command(name: &str, args: &[String]) -> ExitCode {
             ("gen-corpus", "--rows") => value().and_then(|v| v.parse().map(|n| rows = Some(n)).map_err(|_| format!("bad --rows `{v}`"))),
             ("gen-corpus", "--seed") => value().and_then(|v| v.parse().map(|n| seed = n).map_err(|_| format!("bad --seed `{v}`"))),
             ("gen-corpus", "--out") => value().map(|v| out = Some(PathBuf::from(v))),
+            ("gen-corpus", "--hash") => {
+                hash = true;
+                Ok(())
+            }
             ("bench", "--baseline") => value().map(|v| baseline = Some(PathBuf::from(v))),
             ("bench", "--check") => {
                 check = true;
@@ -216,10 +221,21 @@ fn tool_command(name: &str, args: &[String]) -> ExitCode {
     let result = if name == "bench" {
         workspace_root().and_then(|root| bench::run(&root, &bench::Options { check, update, baseline }))
     } else {
-        let Some(out) = out else { return usage_error("gen-corpus needs --out DIR") };
+        if out.is_some() == hash {
+            return usage_error("gen-corpus needs --out DIR or --hash, not both");
+        }
         let Some(base) = corpus::Spec::named(size.as_deref().unwrap_or("S")) else { return usage_error("--size is S, M or L") };
         let spec = corpus::Spec { pages: pages.unwrap_or(base.pages), rows: rows.unwrap_or(base.rows) };
-        corpus::generate(spec, seed, &out)
+        match &out {
+            Some(out) => {
+                let mut sink = corpus::DiskSink::new(out);
+                corpus::generate(spec, seed, &mut sink).map(|()| println!("{}", sink.tally().line()))
+            }
+            None => {
+                let mut sink = corpus::HashSink::default();
+                corpus::generate(spec, seed, &mut sink).map(|()| println!("{}", sink.tally().line()))
+            }
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
