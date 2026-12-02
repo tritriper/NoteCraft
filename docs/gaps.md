@@ -52,11 +52,12 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
 - **Done (US-L0-05):** `notecraft commands [--json] [--query]` and `notecraft run <id> --workspace DIR`
   with exit codes 0/1/2, ASCII JSON, confinement to the workspace folder
   ([ADR 0009](adr/0009-cli-run-surface.md)). **Still open there:** `run --script` (stdout for several
-  results and the exit code of a failed step are unspecified), `mcp` (US-L0-06), `--control` (US-L0-09), the
+  results and the exit code of a failed step are unspecified), `mcp` (US-L0-06), the
   desktop app with no argument (US-L0-07 built it as `notecraft app`; no argument stays a usage error, ADR 0013). No shipped command writes a file yet, so AT-L0-05-a runs with
   `workspace.create`/`workspace.info` and a fixture command; US-L1-01 re-runs it with `page.create` on
   the built binary.
-- **Missing:** MCP server; control channel;
+- **Done (US-L0-09):** `notecraft --control PORT` opens the window with the control channel on 127.0.0.1 (token file, `auth` first line, `engine.execute`, `engine.commands`, `ui.screenshot`, `ui.inspect`, command ids; [ADR 0013](adr/0013-desktop-window-and-offscreen-capture.md) #8 to #12). **Still open there:** `workspace.inspect`, `ui.click`, `ui.key` and `ui.text` answer `disabled` with `details.reason: "notImplemented"` until US-L1-29; `ui.screenshot` without `path` (the spec says `path?`; the command requires it); the control channel is not confined to automation roots (it runs the app's own session for the person who owns the token file); `workspace.open`/`create` from the channel does not update the window (empty state only).
+- **Missing:** MCP server;
   benchmark harness; surface parity test; Markdown parser prototype; hostile-parameter sweep; the
   egui window and the web build of the app.
 - **Stories:** US-L0-02 to US-L0-14. The `.craft` project format is not settled

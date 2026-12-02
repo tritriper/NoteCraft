@@ -439,11 +439,29 @@ fn parts_that_are_not_built_yet_exit_2_instead_of_pretending() {
     let p = stale_workspace(&s, "proj");
     let before = tree(s.path());
     let script = s.path().join("script.txt");
-    let cases = [os(&[&"run", &"--script", &script, &"--workspace", &p]), os(&[&"mcp"]), os(&[&"--control", &"1234"]), os(&[])];
+    let cases = [os(&[&"run", &"--script", &script, &"--workspace", &p]), os(&[&"mcp"]), os(&[])];
     for args in cases {
         let out = bin(&args);
         assert_eq!(out.code, 2, "{args:?}");
         assert!(out.stdout.is_empty() && !out.stderr.is_empty(), "{args:?}");
     }
     assert_eq!(tree(s.path()), before);
+}
+
+// US-L0-09: `--control PORT` with the port taken exits 1 naming it, before any window opens, and
+// no other port is tried. A malformed port is a usage error.
+#[test]
+fn control_with_a_port_in_use_exits_1_naming_the_port() {
+    let held = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = held.local_addr().unwrap().port();
+    let s = Scratch::new();
+    let dir = s.dir("tokens");
+    let out = bin_full(&os(&[&"--control", &port.to_string()]), None, &[("NOTECRAFT_CONTROL_DIR", dir.as_path())]);
+    let err = out.error();
+    assert!(err["message"].as_str().unwrap().contains(&port.to_string()), "{err}");
+    assert_eq!(err["details"]["reason"], json!("control_start"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no token file");
+    for bad in ["0", "99999", "abc"] {
+        assert_eq!(bin(&os(&[&"--control", &bad])).code, 2, "{bad}");
+    }
 }

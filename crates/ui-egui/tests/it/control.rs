@@ -45,7 +45,8 @@ static WRITE_FIELDS: [Field; 2] = [
     Field { name: "path", kind: Kind::String { max_len: 256 }, required: true, description: "workspace path" },
     Field { name: "text", kind: Kind::String { max_len: 4096 }, required: true, description: "content" },
 ];
-static APPEND_FIELDS: [Field; 1] = [Field { name: "line", kind: Kind::String { max_len: 256 }, required: true, description: "line appended to pages/log.md" }];
+static APPEND_FIELDS: [Field; 1] =
+    [Field { name: "line", kind: Kind::String { max_len: 256 }, required: true, description: "line appended to pages/log.md" }];
 
 fn text(p: &Map<String, Value>, key: &str) -> String {
     p.get(key).and_then(Value::as_str).unwrap_or("").to_string()

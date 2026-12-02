@@ -19,6 +19,14 @@ static SCREENSHOT_FIELDS: [Field; 4] = [
     Field { name: "pixelsPerPoint", kind: Kind::Number { min: 0.25, max: 8.0 }, required: false, description: "scale, default 1" },
 ];
 
+/// Reads the window's accessibility tree (the control channel's `ui.inspect`).
+pub const UI_INSPECT: &str = "ui.inspect";
+
+static INSPECT_FIELDS: [Field; 2] = [
+    Field { name: "width", kind: Kind::Integer { min: 1, max: 8192 }, required: false, description: "pixels, default 1280" },
+    Field { name: "height", kind: Kind::Integer { min: 1, max: 8192 }, required: false, description: "pixels, default 720" },
+];
+
 fn headless(_: &Session) -> Option<&'static str> {
     Some("headless")
 }
@@ -27,7 +35,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 3] {
+fn specs() -> [CommandSpec; 4] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -42,6 +50,7 @@ fn specs() -> [CommandSpec; 3] {
         spec(UI_OPEN_WORKSPACE, "Open a workspace", ParamsSchema::NONE),
         spec(UI_CREATE_WORKSPACE, "Create a workspace", ParamsSchema::NONE),
         spec(UI_SCREENSHOT, "Capture the window as a PNG", ParamsSchema(&SCREENSHOT_FIELDS)),
+        spec(UI_INSPECT, "Read the window's accessibility tree", ParamsSchema(&INSPECT_FIELDS)),
     ]
 }
 

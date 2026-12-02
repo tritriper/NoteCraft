@@ -29,3 +29,32 @@ Status: accepted (US-L0-07). Reversible.
    controls also get an edge so colour is not the only signal.
 7. **Accessibility.** Buttons are plain egui buttons: role Button, name equal to the visible label, Tab moves
    egui focus, Enter activates. Tests read the accesskit tree through `egui_kittest`.
+
+## Addendum: the control channel (US-L0-09)
+
+8. **Start.** `notecraft --control PORT [--automation-write-root DIR]` opens the window (as `app`) and listens on
+   `127.0.0.1:PORT`, loopback only. The port is bound before the window opens: a port in use exits 1 with
+   `details.reason: control_start` and `details.port`, the message names the port, no window opens and no other port
+   is tried (craft-libs' `bind_with_fallback` is deliberately not used). Port 0 is a usage error on the command line
+   (tests use it through `ControlConfig`). `ui.screenshot` writes only below `--automation-write-root`.
+9. **Token.** craft-libs `craft-control` (rev 110d4a7, no `agents` feature): `new_token` (32 random bytes, hex),
+   `App::write_token_file` (`<PORT>.token`, user-only permissions) in `NOTECRAFT_CONTROL_DIR`, else
+   `notecraft/control` in the user's data folder, and `tokens_match` (constant time). The file is removed when the
+   app ends. craft-libs' `Hub` is not used: its wire (a token in every request, string errors) differs from the
+   NoteCraft spec (commands.md §9.2), so only its token pieces are reused.
+10. **Wire.** JSON lines. The first line must be `{"id", "method": "auth", "params": {"token"}}`; anything else (a
+    wrong token, a command, bad JSON, an empty line) is answered `{"ok": false, "error": {"code": "unauthorized",
+    "message": "authentication required", ...}}` and the connection is closed, with no hint of which part was wrong.
+    Then `{"id", "method", "params"}` gives `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error": {code,
+    message, details}}` (the engine's error object). Lines are limited to 1 MiB, 16 connections, 5 s to authenticate.
+    `unauthorized` is a channel-level code outside commands.md §1.1's list.
+11. **Dispatch.** Server threads only read lines and queue a request; the window thread (`ControlHost::poll`, every
+    frame and every 50 ms) owns the `Session` and the `NotecraftApp` and answers. `ui.*` ids run in the window, the
+    rest in the session, so the channel and the window write through one session: writes are serialised and none is
+    lost (AT-L0-11-a through the app's engine). The session waits at most 200 ms for another process's workspace lock
+    (`UI_LOCK_WAIT`), then answers `disabled`/`locked`, so the window never freezes on the lock. Methods: `engine.execute`
+    (`command`, `params`), `engine.commands`, `ui.screenshot`, `ui.inspect` (the accessibility tree as JSON), any other
+    name as a command id. `workspace.inspect`, `ui.click`, `ui.key`, `ui.text` answer `disabled` with
+    `details.reason: "notImplemented"` until US-L1-29 (rule 15).
+12. **Limits.** The channel is not confined to automation roots (it is the person's own session, behind a token only
+    they can read); `ui.screenshot` without `path` is refused by the command's schema (spec: `path?`).

@@ -9,7 +9,7 @@ use notecraft_engine::{CmdError, CmdResult, ErrorCode, Registry};
 use serde_json::{Value, json};
 
 use crate::capture;
-use crate::commands::{UI_CREATE_WORKSPACE, UI_OPEN_WORKSPACE, UI_SCREENSHOT};
+use crate::commands::{UI_CREATE_WORKSPACE, UI_INSPECT, UI_OPEN_WORKSPACE, UI_SCREENSHOT};
 
 /// The empty state's title (the translation key is the English text).
 pub const EMPTY_STATE_TITLE: &str = "Open or create a workspace";
@@ -148,6 +148,11 @@ impl NotecraftApp {
             UI_SCREENSHOT => {
                 self.last_command = Some(UI_SCREENSHOT);
                 self.screenshot(params)
+            }
+            UI_INSPECT => {
+                self.last_command = Some(UI_INSPECT);
+                let int = |key: &str, default: u32| params.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(default);
+                capture::inspect(self, int("width", 1280), int("height", 720)).map_err(|e| CmdError::invalid(None, e.to_string()))
             }
             _ => Err(CmdError::new(ErrorCode::Unsupported, "the window does not run this command").with_detail("id", spec.id)),
         }

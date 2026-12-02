@@ -16,6 +16,7 @@ notecraft-engine = { workspace = true }
 notecraft-model = { workspace = true }
 craft-theme = { workspace = true }
 craft-png = { workspace = true }
+craft-control = { workspace = true }
 egui = { workspace = true, features = ["default_fonts"] }
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
 serde_json = { workspace = true }

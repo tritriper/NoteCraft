@@ -6,6 +6,7 @@ use std::collections::HashMap;
 
 use egui::epaint::{ImageDelta, Primitive};
 use egui::{Color32, Context, Pos2, RawInput, Rect, TextureId, ViewportInfo, vec2};
+use serde_json::{Value, json};
 
 use crate::app::NotecraftApp;
 use crate::error::UiError;
@@ -72,6 +73,42 @@ pub fn render(app: &mut NotecraftApp, width: u32, height: u32, pixels_per_point:
         rgba.extend_from_slice(&px.to_srgba_unmultiplied());
     }
     Ok(Shot { width, height, rgba })
+}
+
+/// The accessibility tree of `app` as JSON: `{"nodes": [{"role", "label"?, "focused"}]}` (what
+/// `ui.inspect` returns). Runs the UI for a few frames on a bare context, like [`render`].
+pub fn inspect(app: &mut NotecraftApp, width: u32, height: u32) -> Result<Value, UiError> {
+    check_size(width, height, 1.0)?;
+    let ctx = Context::default();
+    ctx.enable_accesskit();
+    let points = vec2(width as f32, height as f32);
+    let mut tree = None;
+    for _ in 0..SETTLE_FRAMES {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, points)), ..RawInput::default() };
+        let mut output = ctx.run_ui(input, |ui| app.ui(ui));
+        output.textures_delta.clear();
+        if let Some(update) = output.platform_output.accesskit_update {
+            tree = Some(update);
+        }
+    }
+    let update = tree.ok_or_else(|| UiError::new("the window exposed no accessibility tree"))?;
+    let focus = update.focus;
+    let nodes: Vec<Value> = update
+        .nodes
+        .iter()
+        .map(|(id, node)| {
+            let mut entry = json!({ "role": format!("{:?}", node.role()), "focused": *id == focus });
+            if let Some(map) = entry.as_object_mut() {
+                for (key, text) in [("label", node.label()), ("value", node.value())] {
+                    if let Some(text) = text {
+                        map.insert(key.into(), Value::String(text.chars().take(200).collect()));
+                    }
+                }
+            }
+            entry
+        })
+        .collect();
+    Ok(json!({ "width": width, "height": height, "nodes": nodes }))
 }
 
 /// [`render`], encoded as a PNG.

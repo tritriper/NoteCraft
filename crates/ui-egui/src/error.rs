@@ -6,11 +6,22 @@ use std::fmt;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UiError {
     message: String,
+    control: bool,
 }
 
 impl UiError {
     pub fn new(message: impl Into<String>) -> UiError {
-        UiError { message: message.into() }
+        UiError { message: message.into(), control: false }
+    }
+
+    /// The control channel could not start (port in use, no token folder).
+    pub fn control(message: impl Into<String>) -> UiError {
+        UiError { message: message.into(), control: true }
+    }
+
+    /// Whether this is a control channel start error rather than a window one.
+    pub fn is_control(&self) -> bool {
+        self.control
     }
 
     pub fn message(&self) -> &str {

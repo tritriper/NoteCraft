@@ -116,8 +116,16 @@ fn read_all(mut r: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8
 
 /// Runs the built `notecraft` binary; killed and failed after `LONG`.
 pub fn bin_in(args: &[OsString], cwd: Option<&Path>) -> Out {
+    bin_full(args, cwd, &[])
+}
+
+/// [`bin_in`] with extra environment variables.
+pub fn bin_full(args: &[OsString], cwd: Option<&Path>, env: &[(&str, &Path)]) -> Out {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_notecraft"));
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
     if let Some(cwd) = cwd {
         cmd.current_dir(cwd);
     }
