@@ -1,8 +1,8 @@
 # NoteCraft roadmap
 
-**Stage: pre-alpha (scaffold)** · next: M0 Foundations
+**Stage: pre-alpha** · M0 Foundations done · next: M1 Pages, core (after gate 2)
 
-> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-11-26 · **Change:** minor (milestones re-synced with the behaviour spec, draft 2)
+> **Last reviewed:** 2026-11-25 · **Last updated:** 2026-12-02 · **Change:** minor (M0 closed, spec gate-1.8)
 
 NoteCraft is the Craft suite's pages, databases and tasks app: one app with three modes over one
 data model, local-first, Git as its history and sync layer, agents as first-class users. This page
@@ -18,7 +18,7 @@ is the summary. The detail is in:
 
 | Milestone | Status | Stories done |
 |---|---|---|
-| M0 Foundations (L0) | in progress | 13 / 14 |
+| M0 Foundations (L0) | done | 14 / 14 |
 | M1 Pages, core (L1a) | planned | 0 / 21 |
 | M1.5 Pages, robustness (L1b) | planned | 0 / 9 |
 | M2 Databases (L2) | planned | 0 / 20 |
@@ -26,14 +26,20 @@ is the summary. The detail is in:
 | M4 Interop (L4) | planned | 0 / 7 |
 | M5+ Backlog (L5, V2 server edition) | backlog | — |
 
-The repository holds the crate skeleton, the quality gates (`cargo xtask ci`) and CI. Stories are
-built one at a time from the behaviour spec (gate 1, draft 2), each as a PR to `dev`.
+M0 is done: the engine, the workspace on disk, the CLI, the MCP server, the control channel, an
+empty window with off-screen capture, benchmarks and the parity catalog, all behind
+`cargo xtask ci`. Stories are built one at a time from the behaviour spec (now gate-1.8), each as a
+PR to `dev`; `dev` goes to `main` at the end of each lot.
 
 ## Progress log
 
 Each change adds one file to [`docs/progress/`](docs/progress/) named `YYYY-MM-DD-<story-id>.md`
 instead of editing this page, so parallel branches don't conflict (shared rule 19). Latest:
 
+- 2026-12-02 — [M0 closed](docs/progress/2026-12-02-l0-close.md)
+- 2026-12-02 — [US-L0-13: parity counts ui.* features (gate-1.8)](docs/progress/2026-12-02-us-l0-13-gate-1-8.md)
+- 2026-12-02 — [US-L0-09: control channel](docs/progress/2026-12-02-us-l0-09.md)
+- 2026-12-02 — [US-L0-12: corpus sizes (gate-1.7)](docs/progress/2026-12-02-us-l0-12-gate-1-7.md)
 - 2026-12-01 — [US-L0-07: empty egui window and off-screen capture](docs/progress/2026-12-01-us-l0-07.md)
 - 2026-12-01 — [US-L0-12: benchmark harness and synthetic corpus](docs/progress/2026-12-01-us-l0-12.md)
 - 2026-12-01 — [US-L0-14: Markdown parser prototype and round-trip corpus](docs/progress/2026-12-01-us-l0-14.md)
