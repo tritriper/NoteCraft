@@ -78,6 +78,12 @@ impl NotecraftApp {
         self.last_command
     }
 
+    /// Whether `id` is registered in this window's registry and the window runs it now. The two
+    /// folder commands answer "not available yet" when run, so they are not enabled (rule 15).
+    pub fn command_enabled(&self, id: &str) -> bool {
+        self.registry.get(id).is_some() && matches!(id, UI_SCREENSHOT | UI_INSPECT)
+    }
+
     /// What the window last told the person ("" before anything happened).
     pub fn status(&self) -> &str {
         &self.status

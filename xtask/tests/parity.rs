@@ -4,8 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use notecraft_engine::Registry;
-use notecraft_engine::catalog::{ROWS, covered};
+use notecraft_engine::catalog::ROWS;
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf()
@@ -26,17 +25,19 @@ fn at_l0_13_b_the_committed_checklist_is_the_generated_one() {
 #[test]
 fn at_l0_13_b_the_checklist_marks_each_feature_covered_or_missing_grouped_by_lot() {
     let text = checklist();
-    let flags = covered(&Registry::builtin());
+    let flags = notecraft_ui_egui::coverage();
     let mut last_heading_pos = 0;
     for lot in ["L0", "L1", "L2", "L3", "L4", "L5"] {
         let pos = text.find(&format!("## {lot}")).unwrap_or_else(|| panic!("no section {lot}"));
         assert!(pos >= last_heading_pos, "{lot} is out of order");
         last_heading_pos = pos;
     }
-    for (row, (id, ok)) in ROWS.iter().zip(&flags) {
+    for (row, cov) in ROWS.iter().zip(&flags) {
+        let (id, ok) = (&cov.feature, &cov.covered);
         let line = text.lines().find(|l| l.contains(id)).unwrap_or_else(|| panic!("{id} is not listed"));
         let mark = if *ok { "- [x] " } else { "- [ ] " };
         assert!(line.starts_with(mark), "{id}: {line}");
+        assert_eq!(line.contains(", UI)"), cov.ui_only, "{id}: UI marker");
         let section = text.find(&format!("## {}", row.lot)).unwrap();
         assert!(text.find(line).unwrap() > section, "{id} is not under its lot");
     }

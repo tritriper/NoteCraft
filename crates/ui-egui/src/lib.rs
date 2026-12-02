@@ -13,6 +13,7 @@ mod control;
 mod desktop;
 mod error;
 mod host;
+mod parity;
 
 pub use app::{EMPTY_STATE_TITLE, NotecraftApp};
 pub use commands::{UI_CREATE_WORKSPACE, UI_INSPECT, UI_OPEN_WORKSPACE, UI_SCREENSHOT, register_commands};
@@ -20,3 +21,4 @@ pub use control::{ControlConfig, ControlServer, default_token_dir};
 pub use desktop::{DesktopOptions, run_desktop, run_desktop_with};
 pub use error::UiError;
 pub use host::{ControlHost, UI_LOCK_WAIT};
+pub use parity::coverage;

@@ -14,8 +14,9 @@ pub struct Row {
 }
 
 /// Every feature of the catalog, grouped by lot (our own wording). A row is covered when it names
-/// at least one command and every command it names is registered; `ui.*` ids belong to `ui-egui`,
-/// so rows naming them stay missing until it registers them.
+/// at least one command and every command it names is registered and enabled: headless ids in a
+/// headless session ([`covered`]), `ui.*` ids in an off-screen UI session ([`coverage`]); `ui.*`
+/// ids belong to `ui-egui`, which the engine cannot see, so the caller says which are enabled.
 pub const ROWS: &[Row] = &[
     Row { feature: "F-WS-01", mode: "all", lot: "L0", summary: "Create a workspace in a project folder", commands: &["workspace.create"] },
     Row {
@@ -260,14 +261,14 @@ pub const ROWS: &[Row] = &[
         feature: "F-IO-01",
         mode: "all",
         lot: "L4",
-        summary: "Import pages from a Markdown + CSV export of another notes app",
+        summary: "Import a Markdown + CSV export archive from another notes app: pages",
         commands: &["import.archive"],
     },
     Row {
         feature: "F-IO-02",
         mode: "all",
         lot: "L4",
-        summary: "Import databases, properties and relations from such an export",
+        summary: "Import a Markdown + CSV export archive from another notes app: databases, properties and relations",
         commands: &["import.archive"],
     },
     Row {
@@ -318,7 +319,38 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-V2-03", mode: "all", lot: "L5", summary: "Desktop app connected to a server workspace (V2)", commands: &[] },
 ];
 
-/// For each row, whether every command it names is registered.
+/// Whether `id` is a window command (`ui.*`), run by the UI crate and not by a headless session.
+pub fn is_ui_command(id: &str) -> bool {
+    id.split_once('.').is_some_and(|(area, _)| area == "ui")
+}
+
+/// Whether a row names only window commands: the checklist marks such a feature "UI".
+pub fn is_ui_only(row: &Row) -> bool {
+    !row.commands.is_empty() && row.commands.iter().all(|c| is_ui_command(c))
+}
+
+/// One row's standing: covered or missing, and whether it is a UI-only feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Coverage {
+    pub feature: &'static str,
+    pub covered: bool,
+    pub ui_only: bool,
+}
+
+/// Covered rows over both surfaces (SPEC §13): every command id of a row must be usable, a headless
+/// id when it is registered in `headless`, a `ui.*` id when `ui_enabled` says the off-screen UI
+/// session registers and enables it. Both kinds count in the same total.
+pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<Coverage> {
+    ROWS.iter()
+        .map(|r| {
+            let usable = |c: &str| if is_ui_command(c) { ui_enabled(c) } else { headless.get(c).is_some() };
+            Coverage { feature: r.feature, covered: !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)), ui_only: is_ui_only(r) }
+        })
+        .collect()
+}
+
+/// For each row, whether every command it names is registered in a headless registry; rows naming
+/// `ui.*` ids stay missing here (the CLI = MCP surface covers headless commands only).
 pub fn covered(registry: &Registry) -> Vec<(&'static str, bool)> {
     ROWS.iter().map(|r| (r.feature, !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some()))).collect()
 }
@@ -334,5 +366,28 @@ mod tests {
         assert!(c.contains(&("F-WS-01", true)));
         assert!(c.contains(&("F-WS-02", true)));
         assert!(c.contains(&("F-CMD-11", true)));
+    }
+
+    #[test]
+    fn a_ui_row_is_covered_only_when_its_command_is_enabled_in_the_ui_session() {
+        let registry = Registry::builtin();
+        let find = |cov: &[Coverage]| cov.iter().copied().find(|c| c.feature == "F-UI-01");
+        let off = coverage(&registry, &|_| false);
+        let on = coverage(&registry, &|id| id == "ui.screenshot");
+        assert_eq!(find(&off).map(|c| c.covered), Some(false));
+        assert_eq!(find(&on).map(|c| (c.covered, c.ui_only)), Some((true, true)));
+        // The headless view never covers a window command.
+        assert!(covered(&registry).contains(&("F-UI-01", false)));
+    }
+
+    #[test]
+    fn the_ui_answer_changes_only_rows_that_name_window_commands() {
+        let registry = Registry::builtin();
+        let headless = covered(&registry);
+        for (row, (cov, (_, ok))) in ROWS.iter().zip(coverage(&registry, &|_| true).iter().zip(&headless)) {
+            if !row.commands.iter().any(|c| is_ui_command(c)) {
+                assert_eq!(cov.covered, *ok, "{}", row.feature);
+            }
+        }
     }
 }
