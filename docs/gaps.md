@@ -36,7 +36,7 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   session (`recovery: {replayed, rolledBack, failed}`, read-only `recovery`), a compensating transaction for a
   failure after the commit point, and the journal-aware sweep ([ADR 0008](adr/0008-transactions-and-lock-follow-gate-1-5.md),
   which supersedes [ADR 0006](adr/0006-multi-file-commit-journal.md) #1, #3 to #7, #10). **Still open there:** pruning of
-  empty folders after a rollback (L1), MCP `batch` through one journal, the banner for `readOnlyReason: "recovery"`
+  empty folders after a rollback (L1), the banner for `readOnlyReason: "recovery"`
   (US-L0-07), folder renames in the journal and streamed digests for files over 4 MiB (L1 attachments), the `seen`
   map as index revisions (L1), a staged-write API in craft-libs (the store composes `temp_name`, `sync_file`,
   `retry_rename`, `sync_dir`), a staged save keeps the permissions of the file it replaces (ADR 0008 #16) and refuses a link
@@ -46,7 +46,7 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
 - **Done (US-L0-11):** one writer at a time: an OS lock per mutating command in `.local/lock`, a holder
   record, a bounded wait, `disabled`/`locked`, stale-lock detection on open, recovery and the sweep under
   the lock ([ADR 0007](adr/0007-workspace-write-lock.md)). **Still open there:** forwarding a command
-  through the running app (US-L0-09), MCP `batch` under one lock (US-L0-06), the UI wait and `staleLock`
+  through the running app (US-L0-09), the UI wait and `staleLock`
   banner (US-L0-07), and the spec-room points (closed by gate-1.5: `staleLock` is a boolean, `disabled` carries `holder`, the lock is in `.local/`, no locks gives
   read-only `noLock`; still open: `host` is `null` in L0, one-try open when the lock is busy, `noLock` for every lock failure at open; see ADR 0008).
 - **Done (US-L0-05):** `notecraft commands [--json] [--query]` and `notecraft run <id> --workspace DIR`

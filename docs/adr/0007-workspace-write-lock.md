@@ -65,8 +65,8 @@ below the UI, because `platform` brings the theme, i18n and clipboard. The works
 - The lock serialises writes, but it does not refresh what a session holds in memory. In L1, a
   handler that edits from cached state must check, under the lock, that the files are still what
   it read (`expectedRev`, file stamps, rescan). Undo already checks the bytes (ADR 0003).
-- MCP `batch` (US-L0-06) must hold the lock once for the whole batch, so that a batch is one step
-  and is not interleaved with another writer.
+- MCP `batch` (US-L0-06) holds the lock once for the whole batch, so that a batch is one step
+  and is not interleaved with another writer (ADR 0010 #4, spec D-49).
 - The app (US-L0-07) must not block its UI thread for 5 s: it runs commands off the UI thread, or
   uses a short wait and shows the `locked` error.
 - L1's cache rebuild must not delete `.cache/lock` or `.cache/lock.json`, any more than

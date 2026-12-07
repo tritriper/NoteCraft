@@ -18,10 +18,14 @@ impl<'a> Ctx<'a> {
         Ctx { session, staged: Vec::new() }
     }
 
-    /// Reads a file, seeing the changes this command staged so far.
+    /// Reads a file, seeing the changes this command staged so far and, in a batch, those of the
+    /// commands before it.
     pub fn read(&self, path: &str) -> Result<Option<Vec<u8>>, CmdError> {
         if let Some((_, v)) = self.staged.iter().rev().find(|(p, _)| p == path) {
             return Ok(v.clone());
+        }
+        if let Some(v) = self.session.pending_read(path) {
+            return Ok(v);
         }
         match self.session.files() {
             Some(f) => {
