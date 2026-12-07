@@ -67,7 +67,7 @@ pub const ROWS: &[Row] = &[
         feature: "F-PG-04",
         mode: "P",
         lot: "L1",
-        summary: "Page tree: nest, move, reorder; cycles refused",
+        summary: "Page tree: nest, move, reorder; cycles refused (commands; the tree panel comes with US-L1-24)",
         commands: &["page.move", "page.list"],
     },
     Row { feature: "F-PG-05", mode: "P", lot: "L1", summary: "Read a page with its revision", commands: &["page.get"] },

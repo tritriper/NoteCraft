@@ -88,7 +88,9 @@ impl Registry {
     /// The engine's own commands.
     pub fn builtin() -> Registry {
         let mut r = Registry { specs: Vec::new() };
-        for spec in commands::edit::specs().into_iter().chain(commands::workspace::specs()).chain(commands::page::specs()) {
+        for spec in
+            commands::edit::specs().into_iter().chain(commands::workspace::specs()).chain(commands::page::specs()).chain(commands::tree::specs())
+        {
             // Built-in ids are valid and distinct (a unit test checks it).
             let _ = r.register(spec);
         }
@@ -148,7 +150,8 @@ mod tests {
     #[test]
     fn builtin_ids_are_valid_and_distinct() {
         let r = Registry::builtin();
-        let expected = commands::edit::specs().len() + commands::workspace::specs().len() + commands::page::specs().len();
+        let expected =
+            commands::edit::specs().len() + commands::workspace::specs().len() + commands::page::specs().len() + commands::tree::specs().len();
         assert_eq!(r.list().len(), expected);
     }
 }

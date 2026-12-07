@@ -2,10 +2,11 @@
 //! `pages/` that reads the head of every Markdown file. Until the index of L1 exists, every page
 //! command scans; the scan sees what the running command or batch has staged.
 
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use notecraft_md::frontmatter::{self, FenceState, MAX_BYTES, Meta};
-use notecraft_model::Id;
+use notecraft_model::{Id, order};
 use serde_json::{Value, json};
 
 use crate::adopted::adopted_id;
@@ -59,6 +60,24 @@ impl Page {
 
     pub fn is_trashed(&self) -> bool {
         self.meta.trashed.is_some()
+    }
+
+    /// The page's order key when it is usable (a key that is not counts as absent, G2-65).
+    pub fn key(&self) -> Option<&str> {
+        self.meta.order.as_deref().filter(|k| order::is_usable(k))
+    }
+}
+
+/// The order siblings are shown in (file-format §4.1, §4.3): keyed pages by key (code point),
+/// equal keys by id; pages without a usable key after them, by title and then id. The path settles
+/// two files that carry one id.
+pub(crate) fn display_order(a: &Page, b: &Page) -> Ordering {
+    let by_id = a.id.cmp(&b.id).then_with(|| a.path.cmp(&b.path));
+    match (a.key(), b.key()) {
+        (Some(x), Some(y)) => x.cmp(y).then(by_id),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => a.meta.title.as_deref().unwrap_or("").cmp(b.meta.title.as_deref().unwrap_or("")).then(by_id),
     }
 }
 
@@ -243,6 +262,25 @@ impl Tree {
     /// The pages whose file sits in `folder`.
     pub fn in_folder(&self, folder: &str) -> Vec<&Page> {
         self.pages.iter().filter(|p| p.folder() == folder).collect()
+    }
+
+    /// The pages of `folder` in the order they are shown.
+    pub fn shown_in(&self, folder: &str) -> Vec<&Page> {
+        let mut pages = self.in_folder(folder);
+        pages.sort_by(|a, b| display_order(a, b));
+        pages
+    }
+
+    /// Every folder that holds pages, with its pages in the order they are shown.
+    pub fn by_folder(&self) -> HashMap<&str, Vec<&Page>> {
+        let mut map: HashMap<&str, Vec<&Page>> = HashMap::new();
+        for p in &self.pages {
+            map.entry(p.folder()).or_default().push(p);
+        }
+        for pages in map.values_mut() {
+            pages.sort_by(|a, b| display_order(a, b));
+        }
+        map
     }
 }
 

@@ -16,6 +16,7 @@ mod error;
 mod files;
 mod history;
 mod journal;
+mod linkpath;
 mod lock;
 mod pages;
 mod registry;

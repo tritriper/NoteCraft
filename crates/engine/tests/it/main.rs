@@ -15,6 +15,7 @@ mod registry;
 mod roundtrip;
 mod support;
 mod transactions;
+mod tree;
 mod undo;
 mod workspace;
 mod workspace_gate12;
