@@ -64,8 +64,12 @@ fn options() -> Options {
 
 fn kind_of(tag: &Tag<'_>, text: &str) -> BlockKind {
     match tag {
+        // Display math (`$$`) has no mapping: it stays a raw block.
+        Tag::Paragraph if text.trim_start().starts_with("$$") => BlockKind::Other,
         Tag::Paragraph => BlockKind::Paragraph,
-        Tag::Heading { .. } => BlockKind::Heading,
+        // Only `#` headings are mapped (file-format §4.5); a setext heading stays raw.
+        Tag::Heading { .. } if text.trim_start_matches(' ').starts_with('#') => BlockKind::Heading,
+        Tag::Heading { .. } => BlockKind::Other,
         Tag::List(_) => BlockKind::List,
         Tag::BlockQuote(Some(
             BlockQuoteKind::Note | BlockQuoteKind::Tip | BlockQuoteKind::Important | BlockQuoteKind::Warning | BlockQuoteKind::Caution,
@@ -80,25 +84,65 @@ fn kind_of(tag: &Tag<'_>, text: &str) -> BlockKind {
     }
 }
 
+/// The part of `gap` from its first non-blank line to the end of its last one, as offsets in
+/// `gap`; `None` when it is all blank.
+fn raw_part(gap: &str) -> Option<Range<usize>> {
+    let mut at = 0usize;
+    let (mut first, mut last) = (None, 0usize);
+    for line in gap.split_inclusive('\n') {
+        let end = at + line.len();
+        if !line.trim().is_empty() {
+            first.get_or_insert(at);
+            last = end;
+        }
+        at = end;
+    }
+    first.map(|f| f..last)
+}
+
+/// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
+fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
+    let mut out = Vec::with_capacity(parsed.len());
+    let mut at = bom;
+    let end = Block { kind: BlockKind::Other, span: source.len()..source.len() };
+    for block in parsed.into_iter().chain(std::iter::once(end)) {
+        let gap = source.get(at..block.span.start).unwrap_or("");
+        if let Some(part) = raw_part(gap) {
+            out.push(Block { kind: BlockKind::Other, span: at + part.start..at + part.end });
+        }
+        at = block.span.end;
+        if block.span.start < source.len() || !block.span.is_empty() {
+            out.push(block);
+        }
+    }
+    out
+}
+
 impl Document {
     /// Reads any text; never fails. Spans that the parser reports out of order or off a `char`
-    /// boundary are dropped, so the source is always reproduced.
+    /// boundary are dropped, so the source is always reproduced. Text between the parsed blocks
+    /// that is not blank (link reference definitions, for one) becomes a raw `Other` block, so
+    /// every part of the file that NoteCraft does not map shows up as a block.
     pub fn parse(source: &str) -> Self {
-        let mut blocks: Vec<Block> = Vec::new();
+        // A byte order mark is not part of any block; the parser must not see it, or it would
+        // not recognise a front matter after it.
+        let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+        let body = source.get(bom..).unwrap_or("");
+        let mut parsed: Vec<Block> = Vec::new();
         let mut depth = 0usize;
         let mut floor = 0usize;
         let mut push = |kind: BlockKind, span: Range<usize>| {
-            let ok = span.start >= floor && span.start <= span.end && source.is_char_boundary(span.start) && source.is_char_boundary(span.end);
+            let ok = span.start >= floor && span.start <= span.end && body.is_char_boundary(span.start) && body.is_char_boundary(span.end);
             if ok {
                 floor = span.end;
-                blocks.push(Block { kind, span });
+                parsed.push(Block { kind, span: span.start + bom..span.end + bom });
             }
         };
-        for (event, span) in Parser::new_ext(source, options()).into_offset_iter() {
+        for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
             match event {
                 Event::Start(tag) => {
                     if depth == 0 {
-                        let text = source.get(span.clone()).unwrap_or("");
+                        let text = body.get(span.clone()).unwrap_or("");
                         push(kind_of(&tag, text), span);
                     }
                     depth += 1;
@@ -108,6 +152,7 @@ impl Document {
                 _ => {}
             }
         }
+        let blocks = with_raw_gaps(source, bom, parsed);
         let edits = vec![None; blocks.len()];
         Self { source: source.to_owned(), blocks, edits }
     }
