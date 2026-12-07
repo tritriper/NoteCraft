@@ -128,6 +128,12 @@ fn continues(line: &str) -> bool {
 /// The index range of the lines of entry `key` (its line and its continuation lines).
 fn entry(p: &Parsed<'_>, key: &str) -> Option<std::ops::Range<usize>> {
     let start = p.lines.iter().position(|l| key_of(l.text) == Some(key))?;
+    Some(entry_from(p, start))
+}
+
+/// The index range of the lines of the entry that starts at line `start` (its line and its
+/// continuation lines).
+fn entry_from(p: &Parsed<'_>, start: usize) -> std::ops::Range<usize> {
     let mut end = start + 1;
     loop {
         if p.lines.get(end).is_some_and(|l| continues(l.text)) {
@@ -145,36 +151,28 @@ fn entry(p: &Parsed<'_>, key: &str) -> Option<std::ops::Range<usize>> {
         }
         break;
     }
-    Some(start..end)
+    start..end
 }
 
 /// The value text after `key:` on the entry's first line, with a trailing comment of a plain
 /// scalar removed.
 fn scalar_text(line: &str) -> Option<String> {
     let colon = line.find(':')?;
-    let value = line.get(colon + 1..)?.trim();
+    parse_scalar(line.get(colon + 1..)?, false)
+}
+
+/// A scalar: plain, single- or double-quoted. With `strict`, text after a closing quote that is
+/// not a comment is refused. `None` for anything else (block scalars, flow collections, anchors,
+/// tags, an unclosed quote).
+fn parse_scalar(value: &str, strict: bool) -> Option<String> {
+    let value = value.trim();
     if value.is_empty() {
         return Some(String::new());
     }
-    if let Some(inner) = value.strip_prefix('"') {
-        return unescape_double(inner);
-    }
-    if let Some(inner) = value.strip_prefix('\'') {
-        let mut out = String::new();
-        let mut chars = inner.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\'' {
-                if chars.peek() == Some(&'\'') {
-                    chars.next();
-                    out.push('\'');
-                } else {
-                    return Some(out);
-                }
-            } else {
-                out.push(c);
-            }
-        }
-        return None;
+    if value.starts_with(['"', '\'']) {
+        let (text, rest) = read_quoted(value)?;
+        let rest = rest.trim();
+        return if strict && !(rest.is_empty() || rest.starts_with('#')) { None } else { Some(text) };
     }
     if value.starts_with(['|', '>', '[', '{', '&', '*', '!']) {
         return None;
@@ -183,14 +181,30 @@ fn scalar_text(line: &str) -> Option<String> {
     Some(value.get(..cut)?.trim_end().to_string())
 }
 
-/// The text of a double-quoted scalar after its opening quote; `None` when it is not closed or
-/// has an escape this reader does not know.
-fn unescape_double(inner: &str) -> Option<String> {
+/// A quoted scalar at the start of `s` and the text after its closing quote; `None` when it is
+/// not closed or a double-quoted one has an escape this reader does not know.
+fn read_quoted(s: &str) -> Option<(String, &str)> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
     let mut out = String::new();
-    let mut chars = inner.chars();
+    if quote == '\'' {
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.as_str().starts_with('\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Some((out, chars.as_str()));
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return None;
+    }
     while let Some(c) = chars.next() {
         match c {
-            '"' => return Some(out),
+            '"' => return Some((out, chars.as_str())),
             '\\' => match chars.next()? {
                 '"' => out.push('"'),
                 '\\' => out.push('\\'),
@@ -215,6 +229,158 @@ fn hex(chars: &mut std::str::Chars<'_>, n: usize) -> Option<char> {
         v = v * 16 + chars.next()?.to_digit(16)?;
     }
     char::from_u32(v)
+}
+
+/// The most keys the reader returns; more is `TooLarge`.
+pub const MAX_KEYS: usize = 1_000;
+/// The longest list the reader returns; a longer one is kept as an unknown (`Raw`) value.
+pub const MAX_LIST: usize = 1_000;
+
+/// A value of the YAML subset this reader understands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    /// A plain, single- or double-quoted scalar, unquoted (an empty value is the empty string).
+    Scalar(String),
+    /// A flow (`[a, b]`) or block (`- a` lines) list of scalars.
+    List(Vec<String>),
+    /// Anything else (maps, nested lists, block scalars, anchors, over-long lists...): the lines
+    /// are kept verbatim in the file and this reader gives no value.
+    Raw,
+}
+
+/// One top-level key of the front matter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Entry {
+    pub key: String,
+    pub value: Value,
+}
+
+/// What the head of a file holds, as far as front matter goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FenceState {
+    /// No opening `---` line: the file has no front matter.
+    Absent,
+    /// An opening and a closing fence within the size limit.
+    Closed,
+    /// An opening fence and no closing one: the block cannot be parsed.
+    Unclosed,
+    /// The closing fence is further than 64 KiB from the start: the block cannot be parsed.
+    TooLarge,
+}
+
+/// Whether `text` has a front matter, and if it does, whether it can be parsed within the limits.
+pub fn fence_state(text: &str) -> FenceState {
+    match parse(text) {
+        Ok(_) => FenceState::Closed,
+        Err(FrontMatterError::TooLarge) => FenceState::TooLarge,
+        Err(FrontMatterError::Missing) => {
+            let rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+            let (open, eol) = split_line(rest);
+            if open.trim_end() == "---" && !eol.is_empty() { FenceState::Unclosed } else { FenceState::Absent }
+        }
+    }
+}
+
+/// A flow list `[a, "b", 'c']` on one line; `None` when it is not one this reader reads.
+fn flow_list(value: &str) -> Option<Vec<String>> {
+    let mut rest = value.trim().strip_prefix('[')?;
+    let mut items = Vec::new();
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix(']') {
+            let after = after.trim();
+            return (after.is_empty() || after.starts_with('#')).then_some(items);
+        }
+        if items.len() >= MAX_LIST {
+            return None;
+        }
+        let (item, after) = if rest.starts_with(['"', '\'']) {
+            read_quoted(rest)?
+        } else {
+            let end = rest.find([',', ']'])?;
+            let (raw, after) = rest.split_at(end);
+            let raw = raw.trim();
+            if raw.is_empty() || raw.contains(['[', '{', '#']) || raw.starts_with(['|', '>', '&', '*', '!']) || raw.contains(": ") {
+                return None;
+            }
+            (raw.to_string(), after)
+        };
+        items.push(item);
+        rest = after.trim_start();
+        match rest.strip_prefix(',') {
+            Some(next) => rest = next,
+            None if rest.starts_with(']') => {}
+            None => return None,
+        }
+    }
+}
+
+/// A block list: every continuation line is `- scalar`, all at one indent.
+fn block_list(lines: &[&str]) -> Option<Vec<String>> {
+    let mut indent = None;
+    let mut items = Vec::new();
+    for line in lines {
+        let body = line.trim_start();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        let depth = line.len() - body.len();
+        if *indent.get_or_insert(depth) != depth {
+            return None;
+        }
+        let item = if body == "-" { "" } else { body.strip_prefix("- ")? };
+        let item = item.trim();
+        let nested = item.starts_with("- ") || item == "-" || (!item.starts_with(['"', '\'']) && (item.contains(": ") || item.ends_with(':')));
+        if nested || items.len() >= MAX_LIST {
+            return None;
+        }
+        items.push(parse_scalar(item, true)?);
+    }
+    Some(items)
+}
+
+fn value_of(first: &str, rest: &[&str]) -> Value {
+    let Some(colon) = first.find(':') else { return Value::Raw };
+    let after = first.get(colon + 1..).unwrap_or("").trim();
+    let comment_only = after.is_empty() || after.starts_with('#');
+    let has_rest = rest.iter().any(|l| !l.trim().is_empty());
+    if comment_only && has_rest {
+        return block_list(rest).map_or(Value::Raw, Value::List);
+    }
+    if has_rest {
+        return Value::Raw;
+    }
+    if after.starts_with('[') {
+        return flow_list(after).map_or(Value::Raw, Value::List);
+    }
+    if comment_only {
+        return Value::Scalar(String::new());
+    }
+    parse_scalar(after, true).map_or(Value::Raw, Value::Scalar)
+}
+
+/// The top-level keys of the front matter, in file order, with the values this reader
+/// understands (scalars and lists of scalars); anything else is `Value::Raw`, never an error.
+/// `Err` only when the block itself cannot be used: no closed block, over 64 KiB, or more than
+/// [`MAX_KEYS`] keys.
+pub fn read_entries(text: &str) -> Result<Vec<Entry>, FrontMatterError> {
+    let p = parse(text)?;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(line) = p.lines.get(i) {
+        let Some(key) = key_of(line.text) else {
+            i += 1;
+            continue;
+        };
+        let range = entry_from(&p, i);
+        let rest: Vec<&str> = p.lines.get(range.start + 1..range.end).unwrap_or(&[]).iter().map(|l| l.text).collect();
+        if out.len() >= MAX_KEYS {
+            return Err(FrontMatterError::TooLarge);
+        }
+        out.push(Entry { key: key.to_string(), value: value_of(line.text, &rest) });
+        i = range.end.max(i + 1);
+    }
+    Ok(out)
 }
 
 /// Reads the system keys. `Err(Missing)` when the file has no front matter.

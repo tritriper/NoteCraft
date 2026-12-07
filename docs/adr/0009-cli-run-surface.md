@@ -97,3 +97,11 @@ What the spec leaves open, and what the code base imposes:
 - **`run --script FILE` moved to L1** (AT-L1-01-g, commands.md section 9.1.1); #11 answered it
   with exit 2 and "not available yet" until US-L1-01 (done; its pre-check refuses
   `workspace.create|open|close` steps with exit 2, ADR 0014 #10).
+
+## Amendment 2026-12-07 (US-L1-11, G2-55): notices
+
+- `workspace.open` may carry `notices: [{code, message, path}]` (absent when there is none). Today's only
+  code is `front_matter_unreadable` with the message "The metadata of this page could not be read" and the
+  workspace-relative `path` of the page (at most 200 per open). The implicit open of `run` and
+  `run --script` writes one `notecraft: warning: <message> (<path>)` line per notice to stderr, after the
+  items of #6 and only when the command succeeds; the text is escaped and clipped like every readable line (#8).

@@ -2,6 +2,9 @@
 //! byte-identical. The corpus is generated here (our own work, deterministic), so line endings
 //! never depend on a checkout's conversion settings.
 
+mod reader;
+mod roundtrip;
+
 use notecraft_md::{BlockKind, Document};
 
 /// Small deterministic generator (no dependency, same corpus on every platform).

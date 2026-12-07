@@ -1902,6 +1902,7 @@ dependencies = [
  "notecraft-search",
  "notecraft-store",
  "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]

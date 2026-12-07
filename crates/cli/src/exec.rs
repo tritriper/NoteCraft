@@ -309,6 +309,11 @@ fn open_warnings(opened: &Value) -> Vec<String> {
     if let Some(notice) = opened.get("notice").and_then(Value::as_str) {
         lines.push(format!("notice: {}", safe_text(notice)));
     }
+    // One line per notice (ADR 0009 amendment, G2-55): the message and the page it is about.
+    for notice in opened.get("notices").and_then(Value::as_array).into_iter().flatten() {
+        let text = |key: &str| notice.get(key).and_then(Value::as_str).map(safe_text).unwrap_or_default();
+        lines.push(format!("{} ({})", text("message"), text("path")));
+    }
     lines
 }
 

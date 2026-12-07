@@ -42,3 +42,9 @@ the order-key module is owned by US-L1-02 (G2-65), but this story must already c
 - `md` gains `frontmatter` (no new dependency); `model` gains `names` and `order`; `store` gains `Workspace::list` and `read_head`; `engine` gains `Kind::Id`, `Ctx::{list, peek, new_id, now_ms}` and the page commands; the session's id generator sits in a `RefCell` so a handler can draw ids.
 - The catalog rows F-PG-01 and F-PG-02 are covered; F-PG-03 stays open until `ui.trash` exists. The rising floors go from 4 to 6 (engine) and 6 to 8 (both surfaces).
 - Crash tests of `page.delete` and `page.emptyTrash` re-run AT-L0-10-a with the real commands; the two-process test of AT-L0-11-a and the verbatim AT-L0-05-a run `notecraft run page.create` on the built binary.
+
+## Amendment 2026-12-07 (US-L1-11)
+
+Decision 2 ("a page is a file whose front matter has a valid `id`") and the "stays and is never read" part of
+decision 5 are superseded by [ADR 0015](0015-lossless-markdown-and-adopted-pages.md): a Markdown file without
+an id is an adopted page with a derived id, and the front matter reader now also reads lists.

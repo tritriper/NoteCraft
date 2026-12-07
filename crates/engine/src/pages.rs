@@ -4,13 +4,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use notecraft_md::frontmatter::{self, MAX_BYTES, Meta};
+use notecraft_md::frontmatter::{self, FenceState, MAX_BYTES, Meta};
 use notecraft_model::Id;
 use serde_json::{Value, json};
 
+use crate::adopted::adopted_id;
 use crate::ctx::Ctx;
 use crate::error::{CmdError, ErrorCode};
-use crate::files::EntryKind;
+use crate::files::{DirEntry, DiskFiles, EntryKind, Files};
 
 /// The root of the page tree.
 pub(crate) const ROOT: &str = "pages";
@@ -21,10 +22,23 @@ const MAX_ENTRIES: usize = 1_000_000;
 /// The file that makes a folder a database (L2): its folder is not scanned as pages.
 const DATABASE_FILE: &str = "database.md";
 
+/// Why a page is an adopted file: a Markdown file NoteCraft did not write (ADR 0015).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Adopted {
+    /// No front matter at all: the id is derived and the title is the file stem.
+    NoFrontMatter,
+    /// A readable front matter without a usable `id`: the id is derived, the keys are kept.
+    NoId,
+    /// A front matter that cannot be parsed within the limits: kept raw and never rewritten.
+    Unreadable,
+}
+
 /// A page found on disk.
 #[derive(Debug, Clone)]
 pub(crate) struct Page {
     pub id: Id,
+    /// Set when the file has no `id` of its own yet; the first write adds it.
+    pub adopted: Option<Adopted>,
     /// Workspace-relative path of the file.
     pub path: String,
     pub meta: Meta,
@@ -58,25 +72,77 @@ fn limit() -> CmdError {
     CmdError::new(ErrorCode::Io, "the page tree is too large to scan").with_detail("reason", "scan_limit")
 }
 
-/// The id of a page head: `None` when the file is not a page we manage.
-fn read_page(ctx: &Ctx<'_>, path: &str) -> Option<(Id, Meta)> {
-    let bytes = ctx.peek(path, MAX_BYTES + 8).ok()??;
-    let text = String::from_utf8_lossy(&bytes);
-    let meta = frontmatter::read_meta(&text).ok()?;
-    let id = Id::parse(meta.id.as_deref()?).ok()?;
-    Some((id, meta))
+/// What a scan reads: the entries of a folder and the head of a file.
+pub(crate) trait Source {
+    fn entries(&self, folder: &str) -> Result<Vec<DirEntry>, CmdError>;
+    fn head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, CmdError>;
 }
 
-/// Scans `pages/`. A file without front matter or without a valid `id` is not a page (adoption
-/// of such files is US-L1-17), a file that cannot be read is skipped, and a folder with a
-/// `database.md` is left alone (databases are L2).
+impl Source for Ctx<'_> {
+    fn entries(&self, folder: &str) -> Result<Vec<DirEntry>, CmdError> {
+        self.list(folder)
+    }
+
+    fn head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, CmdError> {
+        self.peek(path, max)
+    }
+}
+
+impl Source for DiskFiles {
+    fn entries(&self, folder: &str) -> Result<Vec<DirEntry>, CmdError> {
+        Ok(self.list(folder)?)
+    }
+
+    fn head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, CmdError> {
+        Ok(self.read_head(path, max)?)
+    }
+}
+
+/// The page a file is: its own id when it has one, else the id derived from the workspace and
+/// the path (file-format §2.1). `None` when the file cannot be read, or is adopted in a session
+/// that has no workspace id.
+fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
+    let bytes = src.head(path, MAX_BYTES + 8).ok()??;
+    let text = String::from_utf8_lossy(&bytes);
+    let stem = path.rsplit('/').next().and_then(|n| n.strip_suffix(".md")).unwrap_or_default();
+    let derived = || {
+        let rel = path.strip_prefix(ROOT).and_then(|r| r.strip_prefix('/')).unwrap_or(path);
+        workspace_id.map(|w| adopted_id(w, rel))
+    };
+    let by_stem = |mut meta: Meta| {
+        if meta.title.is_none() {
+            meta.title = Some(stem.to_string());
+        }
+        meta
+    };
+    match frontmatter::fence_state(&text) {
+        FenceState::Closed => {
+            let meta = frontmatter::read_meta(&text).ok()?;
+            match meta.id.as_deref().and_then(|i| Id::parse(i).ok()) {
+                Some(id) => Some((id, meta, None)),
+                None => Some((derived()?, by_stem(meta), Some(Adopted::NoId))),
+            }
+        }
+        FenceState::Absent => Some((derived()?, by_stem(Meta::default()), Some(Adopted::NoFrontMatter))),
+        FenceState::Unclosed | FenceState::TooLarge => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable))),
+    }
+}
+
+/// Scans `pages/`. A Markdown file without an id of its own is an adopted page (ADR 0015): its
+/// id is derived and nothing is written. A file that cannot be read is skipped, and a folder with
+/// a `database.md` is left alone (databases are L2).
 pub(crate) fn scan(ctx: &Ctx<'_>) -> Result<Tree, CmdError> {
+    let workspace_id = ctx.session().workspace().map(|w| w.manifest().id_text.clone());
+    scan_source(ctx, workspace_id.as_deref())
+}
+
+pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Result<Tree, CmdError> {
     let mut pages: Vec<Page> = Vec::new();
     let mut tokens = HashSet::new();
     let mut stack = vec![(ROOT.to_string(), 0usize)];
     let mut seen = 0usize;
     while let Some((folder, depth)) = stack.pop() {
-        let entries = ctx.list(&folder)?;
+        let entries = src.entries(&folder)?;
         seen += entries.len();
         if seen > MAX_ENTRIES {
             return Err(limit());
@@ -94,9 +160,13 @@ pub(crate) fn scan(ctx: &Ctx<'_>) -> Result<Tree, CmdError> {
                 EntryKind::Dir => return Err(limit()),
                 EntryKind::File => {
                     let Some(stem) = e.name.strip_suffix(".md") else { continue };
-                    tokens.insert(stem.rsplit('-').next().unwrap_or(stem).to_ascii_lowercase());
-                    if let Some((id, meta)) = read_page(ctx, &path) {
-                        pages.push(Page { id, path, meta, parent: None });
+                    let found = read_page(src, &path, workspace_id);
+                    // An adopted file's name has no short id: it reserves none.
+                    if found.as_ref().is_none_or(|(_, _, adopted)| adopted.is_none()) {
+                        tokens.insert(stem.rsplit('-').next().unwrap_or(stem).to_ascii_lowercase());
+                    }
+                    if let Some((id, meta, adopted)) = found {
+                        pages.push(Page { id, adopted, path, meta, parent: None });
                     }
                 }
                 EntryKind::Other => {}
