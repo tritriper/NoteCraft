@@ -17,8 +17,8 @@ use crate::session::Session;
 
 /// A title, in characters (file-format §10).
 const TITLE_MAX: usize = 1_000;
-/// Page Markdown through the engine's string cap (commands.md §1.0 allows 10 MiB, ADR 0014).
-const MARKDOWN_MAX: usize = 1 << 20;
+/// Whole-page Markdown, in bytes (commands.md §1.0: the page file limit, file-format §10).
+const MARKDOWN_MAX: usize = 10 << 20;
 /// An icon: one emoji, with room for joiners and modifiers.
 const ICON_MAX: usize = 32;
 /// The most files one delete stages.
@@ -28,7 +28,7 @@ static CREATE_FIELDS: [Field; 5] = [
     Field { name: "title", kind: Kind::String { max_len: TITLE_MAX }, required: false, description: "the page title; empty when absent" },
     Field { name: "parent", kind: Kind::Id, required: false, description: "the page to create it under; absent: a root page" },
     Field { name: "after", kind: Kind::Id, required: false, description: "a sibling to place it after; absent: last" },
-    Field { name: "markdown", kind: Kind::String { max_len: MARKDOWN_MAX }, required: false, description: "the body, as Markdown" },
+    Field { name: "markdown", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: false, description: "the body, as Markdown (at most 10 MiB)" },
     Field { name: "icon", kind: Kind::String { max_len: ICON_MAX }, required: false, description: "one emoji" },
 ];
 static RENAME_FIELDS: [Field; 3] = [

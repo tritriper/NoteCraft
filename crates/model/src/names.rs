@@ -1,5 +1,7 @@
 //! File names of pages (file-format §2.1): short ids with their collision extension, and slugs.
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::id::Id;
 
 /// The shortest short id, in characters.
@@ -30,87 +32,33 @@ pub fn short_id(id: Id, taken: &dyn Fn(&str) -> bool) -> String {
     id.short(Id::LEN)
 }
 
-/// Letters that NFKD would split into a base letter and a mark, and the compatibility forms of
-/// Latin text, with the ASCII they fold to. Other scripts are not letters here (they become `-`).
-const FOLD: &[(&str, &str)] = &[
-    ("àáâãäåāăąǎȁȃạảấầẩẫậắằẳẵặ", "a"),
-    ("æǣǽ", "ae"),
-    ("çćĉċčƈ", "c"),
-    ("ďđƌ", "d"),
-    ("èéêëēĕėęěȅȇẹẻẽếềểễệ", "e"),
-    ("ƒ", "f"),
-    ("ĝğġģǧ", "g"),
-    ("ĥħ", "h"),
-    ("ìíîïĩīĭįıǐȉȋỉị", "i"),
-    ("ĵ", "j"),
-    ("ķƙ", "k"),
-    ("ĺļľŀł", "l"),
-    ("ñńņňŉ", "n"),
-    ("òóôõöøōŏőơǒǫȍȏọỏốồổỗộớờởỡợ", "o"),
-    ("œ", "oe"),
-    ("ŕŗřȑȓ", "r"),
-    ("śŝşšș", "s"),
-    ("ß", "ss"),
-    ("ţťŧț", "t"),
-    ("ùúûüũūŭůűųưǔȕȗụủứừửữự", "u"),
-    ("ŵ", "w"),
-    ("ýÿŷỳỹỷ", "y"),
-    ("źżž", "z"),
-    ("þ", "th"),
-    ("ð", "d"),
-    ("ﬀ", "ff"),
-    ("ﬁ", "fi"),
-    ("ﬂ", "fl"),
-    ("¹", "1"),
-    ("²", "2"),
-    ("³", "3"),
-];
+/// Latin letters that NFKD does not split into a base letter and a mark, with the ASCII they fold to.
+const FOLD: &[(char, &str)] =
+    &[('ß', "ss"), ('æ', "ae"), ('œ', "oe"), ('ø', "o"), ('đ', "d"), ('ð', "d"), ('ł', "l"), ('þ', "th"), ('ħ', "h"), ('ı', "i"), ('ŧ', "t")];
 
-/// Appends the ASCII form of `c` (already lower case) to `out`: letters and digits as they are,
-/// full-width forms and Latin letters with marks folded, everything else as a separator.
-/// Returns whether `c` produced anything.
-fn fold_into(c: char, out: &mut String) -> bool {
-    if c.is_ascii_alphanumeric() {
-        out.push(c);
-        return true;
-    }
-    // Full-width ASCII (U+FF01..U+FF5E) is the compatibility form of U+0021..U+007E.
-    if let Some(ascii) = u32::from(c).checked_sub(0xFEE0).filter(|_| ('\u{FF01}'..='\u{FF5E}').contains(&c)).and_then(char::from_u32) {
-        let lower = ascii.to_ascii_lowercase();
-        if lower.is_ascii_alphanumeric() {
-            out.push(lower);
-            return true;
-        }
-        return false;
-    }
-    match FOLD.iter().find(|(set, _)| set.contains(c)) {
-        Some((_, ascii)) => {
-            out.push_str(ascii);
-            true
-        }
-        None => false,
-    }
-}
-
-/// The slug of a title: lower case, ASCII-folded, runs of anything else become one `-`, trimmed,
-/// at most 60 characters; `untitled` when nothing is left. Combining marks are dropped, so a
-/// title typed with decomposed letters gives the same slug.
+/// The slug of a title (file-format §2.1): Unicode NFKD, combining marks dropped, ASCII letters
+/// and numerals lower-cased, the few Latin letters NFKD leaves whole folded by a small table,
+/// every other run of characters one `-`, trimmed, at most 60 characters; `untitled` when
+/// nothing is left (a title in a script with no ASCII form, such as Greek or CJK, gives
+/// `untitled`; the file name then is `untitled-<shortid>.md`, unique through its short id).
 pub fn slug(title: &str) -> String {
     let mut out = String::new();
     let mut pending_dash = false;
-    for c in title.chars().flat_map(char::to_lowercase) {
+    for c in title.nfkd().flat_map(char::to_lowercase) {
         if ('\u{300}'..='\u{36F}').contains(&c) {
             continue;
         }
-        let mut piece = String::new();
-        if fold_into(c, &mut piece) {
-            if pending_dash && !out.is_empty() {
-                out.push('-');
+        let folded =
+            if c.is_ascii_alphanumeric() { Some(c.to_string()) } else { FOLD.iter().find(|(from, _)| *from == c).map(|(_, to)| (*to).to_string()) };
+        match folded {
+            Some(piece) => {
+                if pending_dash && !out.is_empty() {
+                    out.push('-');
+                }
+                pending_dash = false;
+                out.push_str(&piece);
             }
-            pending_dash = false;
-            out.push_str(&piece);
-        } else {
-            pending_dash = true;
+            None => pending_dash = true,
         }
         if out.len() >= SLUG_MAX {
             break;
@@ -133,7 +81,9 @@ mod tests {
         assert_eq!(slug("  --Café Münster – Été!! "), "cafe-munster-ete");
         assert_eq!(slug("Cafe\u{301}"), "cafe", "a decomposed accent is dropped");
         assert_eq!(slug("ＡＢＣ １２３"), "abc-123");
-        assert_eq!(slug("Straße ﬁn"), "strasse-fin");
+        assert_eq!(slug("Straße ﬁn ²"), "strasse-fin-2");
+        assert_eq!(slug("Ångström Łódź Øl"), "angstrom-lodz-ol");
+        assert_eq!(slug("Ａ\u{FF0D}ｚ"), "a-z");
         assert_eq!(slug("日本語 / ../.."), "untitled");
         assert_eq!(slug(""), "untitled");
         let long = slug(&"ab ".repeat(100));

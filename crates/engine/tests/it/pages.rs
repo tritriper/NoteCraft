@@ -558,6 +558,39 @@ fn page_commands_are_disabled_without_a_workspace_and_refused_in_a_read_only_one
     assert_eq!(snapshot(&dir), before);
 }
 
+// commands.md 1.0: whole-page Markdown may be 10 MiB, every other string 1 MiB
+#[test]
+fn page_markdown_may_be_10_mib_and_every_other_string_stays_at_1_mib() {
+    let mut w = W::new();
+    // Just over 1 MiB is a normal page; the file can be read back by the next command (file-format 10).
+    let big = format!("{}\n", "x".repeat((1 << 20) + 1));
+    let (id, path) = w.create(json!({ "title": "Big", "markdown": big }));
+    assert!(w.read(&path).len() > 1 << 20);
+    w.ok("page.rename", json!({ "page": id, "title": "Big renamed" }));
+    // Up to the 10 MiB limit, with the front matter on top: still readable and changeable.
+    let ten = "y".repeat(10 << 20);
+    let (id10, path10) = w.create(json!({ "markdown": ten }));
+    assert!(w.read(&path10).len() > 10 << 20);
+    w.ok("page.trash", json!({ "page": id10 }));
+    w.ok("page.restore", json!({ "page": id10 }));
+    w.ok("page.delete", json!({ "page": id10, "path": path10 }));
+    assert!(!w.exists(&path10));
+
+    // Over 10 MiB: refused with param and limit, nothing written.
+    let before = w.pages();
+    let e = w.err("page.create", json!({ "markdown": "z".repeat((10 << 20) + 1) }));
+    assert_eq!(e.code.as_str(), "invalid_params");
+    assert_eq!(e.details.get("param"), Some(&json!("markdown")));
+    assert_eq!(e.details.get("limit"), Some(&json!(10 << 20)));
+    assert_eq!(w.pages(), before);
+    // Any other string over 1 MiB is refused the same way.
+    let e = w.err("page.rename", json!({ "page": id, "title": "t", "expectedRev": "r".repeat((1 << 20) + 1) }));
+    assert_eq!(e.code.as_str(), "invalid_params");
+    assert_eq!(e.details.get("param"), Some(&json!("expectedRev")));
+    assert!(e.details.get("limit").and_then(Value::as_u64).is_some_and(|l| l <= 1 << 20));
+    assert_eq!(w.pages(), before);
+}
+
 #[test]
 fn the_page_commands_are_registered_with_the_right_flags() {
     let r = registry();

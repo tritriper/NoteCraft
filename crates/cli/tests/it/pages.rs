@@ -132,6 +132,39 @@ fn at_l1_01_g_a_script_stops_at_the_first_failing_step_and_keeps_the_earlier_one
     assert!(all[0].1.contains(&format!("id: {}", results[0]["page"].as_str().unwrap())));
 }
 
+// commands.md 1.0: a large page goes through --params-file (the entry point caps a request at 64 MiB)
+#[test]
+fn a_page_over_1_mib_goes_through_params_file_and_one_over_10_mib_is_refused() {
+    let s = Scratch::new();
+    let p = workspace(&s, "proj");
+    let file = |name: &str, markdown: String| {
+        let f = s.path().join(name);
+        std::fs::write(&f, json!({ "title": "Big", "markdown": markdown }).to_string()).unwrap();
+        f
+    };
+    let ok = file("ok.json", "a".repeat((1 << 20) + 1));
+    let out = bin(&os(&[&"run", &"page.create", &"--params-file", &ok, &"--workspace", &p]));
+    assert_eq!(out.code, 0, "{}", out.stderr_text());
+    let written = std::fs::read_to_string(p.join("notecraft").join(out.json()["path"].as_str().unwrap())).unwrap();
+    assert!(written.len() > 1 << 20);
+
+    let before = pages(&p);
+    let over = file("over.json", "a".repeat((10 << 20) + 1));
+    let out = bin(&os(&[&"run", &"page.create", &"--params-file", &over, &"--workspace", &p]));
+    let e = out.error();
+    assert_eq!(e["code"], json!("invalid_params"));
+    assert_eq!(e["details"]["param"], json!("markdown"));
+    assert_eq!(e["details"]["limit"], json!(10 << 20));
+    assert_eq!(pages(&p), before, "nothing written");
+
+    // Over the entry point's own cap: a usage error before anything is opened.
+    let huge = s.path().join("huge.json");
+    std::fs::write(&huge, vec![b' '; (64 << 20) + 1]).unwrap();
+    let out = bin(&os(&[&"run", &"page.create", &"--params-file", &huge, &"--workspace", &p]));
+    assert_eq!(out.code, 2);
+    assert!(out.stderr_text().contains("64 MiB"), "{}", out.stderr_text());
+}
+
 // commands.md 9.1.1: success
 #[test]
 fn a_script_that_succeeds_prints_every_result_in_order() {

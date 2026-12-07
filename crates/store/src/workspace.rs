@@ -16,6 +16,10 @@ use crate::path::RelPath;
 use crate::project::{Project, is_workspace_dir};
 use crate::sweep::{self, Swept};
 
+/// The most `read` returns: a page file of 10 MiB (file-format §10) with a front matter of 64 KiB and room
+/// for a hand edit. Bigger files are refused without being read.
+pub const FILE_MAX_BYTES: u64 = 10 * 1024 * 1024 + 128 * 1024;
+
 /// The manifest's file name.
 pub const MANIFEST: &str = "workspace.json";
 
@@ -213,13 +217,13 @@ impl Workspace {
         let full = self.confined(path)?;
         match fs::metadata(&full) {
             Ok(m) if m.is_file() => {
-                if m.len() > MANIFEST_MAX_BYTES {
+                if m.len() > FILE_MAX_BYTES {
                     return Err(StoreError::Io { path: path.as_str().to_string(), message: "file too large".to_string() });
                 }
                 let mut bytes = Vec::new();
                 let file = fs::File::open(&full).map_err(|e| io_error(&full, &e))?;
-                file.take(MANIFEST_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| io_error(&full, &e))?;
-                if bytes.len() as u64 > MANIFEST_MAX_BYTES {
+                file.take(FILE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| io_error(&full, &e))?;
+                if bytes.len() as u64 > FILE_MAX_BYTES {
                     return Err(StoreError::Io { path: path.as_str().to_string(), message: "file too large".to_string() });
                 }
                 Ok(Some(bytes))

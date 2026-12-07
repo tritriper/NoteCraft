@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 getrandom = { workspace = true }
+unicode-normalization = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }

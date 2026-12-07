@@ -9,6 +9,8 @@ use crate::error::CmdError;
 /// SPEC §5.0.4 hard limits, applied even when a field declares more.
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_ARRAY_ITEMS: usize = 10_000;
+/// The most any `Kind::Text` may declare: the CLI's whole-request cap (commands.md §1.0).
+const MAX_TEXT_BYTES: usize = 64 << 20;
 
 /// The pattern of an id in the listed schema: a first digit 0 to 7, then 25 characters of the alphabet.
 const ID_PATTERN: &str = "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$";
@@ -19,6 +21,11 @@ pub enum Kind {
     /// A string of at most `max_len` characters (and never more than 1 MiB).
     String {
         max_len: usize,
+    },
+    /// A long string with a limit in UTF-8 bytes, for the parameters commands.md §1.0 lists
+    /// (whole-page Markdown, 10 MiB). Never more than 64 MiB.
+    Text {
+        max_bytes: usize,
     },
     Integer {
         min: i64,
@@ -103,6 +110,12 @@ fn validate_object(fields: &[Field], obj: &Map<String, Value>, prefix: &str) -> 
     Ok(())
 }
 
+/// A value over its limit: `invalid_params` with `details.field`, `details.param` and
+/// `details.limit` (commands.md §1.0).
+fn over_limit(path: &str, limit: usize, message: String) -> CmdError {
+    CmdError::invalid(Some(path), message).with_detail("param", path).with_detail("limit", limit as u64)
+}
+
 fn wrong(path: &str, expected: &str, v: &Value) -> CmdError {
     CmdError::invalid(Some(path), format!("{path}: expected {expected}, got {}", show(v)))
 }
@@ -114,7 +127,14 @@ fn validate_value(kind: &Kind, v: &Value, path: &str) -> Result<(), CmdError> {
             let limit = (*max_len).min(MAX_STRING_BYTES);
             // The byte cap is the cheap first check; the declared limit counts characters.
             if s.len() > MAX_STRING_BYTES || s.chars().count() > limit {
-                return Err(CmdError::invalid(Some(path), format!("{path}: longer than {limit} characters")));
+                return Err(over_limit(path, limit, format!("{path}: longer than {limit} characters")));
+            }
+        }
+        Kind::Text { max_bytes } => {
+            let s = v.as_str().ok_or_else(|| wrong(path, "a string", v))?;
+            let limit = (*max_bytes).min(MAX_TEXT_BYTES);
+            if s.len() > limit {
+                return Err(over_limit(path, limit, format!("{path}: longer than {limit} bytes")));
             }
         }
         Kind::Integer { min, max } => {
@@ -151,7 +171,7 @@ fn validate_value(kind: &Kind, v: &Value, path: &str) -> Result<(), CmdError> {
             let a = v.as_array().ok_or_else(|| wrong(path, "an array", v))?;
             let limit = (*max_items).min(MAX_ARRAY_ITEMS);
             if a.len() > limit {
-                return Err(CmdError::invalid(Some(path), format!("{path}: more than {limit} items")));
+                return Err(over_limit(path, limit, format!("{path}: more than {limit} items")));
             }
             for (i, item) in a.iter().enumerate() {
                 validate_value(items, item, &format!("{path}.{i}"))?;
@@ -186,6 +206,7 @@ fn kind_schema(kind: &Kind) -> Value {
         Kind::String { max_len } => json!({ "type": "string", "maxLength": (*max_len).min(MAX_STRING_BYTES) }),
         Kind::Integer { min, max } => json!({ "type": "integer", "minimum": min, "maximum": max }),
         Kind::Number { min, max } => json!({ "type": "number", "minimum": min, "maximum": max }),
+        Kind::Text { max_bytes } => json!({ "type": "string", "maxLength": (*max_bytes).min(MAX_TEXT_BYTES) }),
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Id => json!({ "type": "string", "minLength": Id::LEN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
         Kind::Enum(options) => json!({ "type": "string", "enum": options }),
