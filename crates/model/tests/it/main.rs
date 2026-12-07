@@ -2,4 +2,5 @@
 
 mod hostile;
 mod ids;
+mod order;
 mod support;

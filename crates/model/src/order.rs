@@ -69,7 +69,7 @@ pub fn between(before: Option<&str>, after: Option<&str>) -> Option<String> {
         return None;
     }
     let key = midpoint(before.unwrap_or("").as_bytes(), after.map(str::as_bytes), 0)?;
-    String::from_utf8(key).ok()
+    String::from_utf8(key).ok().filter(|k| is_usable(k))
 }
 
 /// A key after every key of `keys` (unusable ones are ignored); the first key of a list when
@@ -77,6 +77,102 @@ pub fn between(before: Option<&str>, after: Option<&str>) -> Option<String> {
 pub fn after_all<'a>(keys: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let last = keys.into_iter().filter(|k| is_usable(k)).max();
     between(last, None)
+}
+
+/// Where a moved page goes among its siblings: its own key, and the keys of the siblings that had
+/// to be rewritten so that it can sit there (indices into the list given to [`place`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub key: String,
+    pub rewrites: Vec<(usize, String)>,
+}
+
+/// Appends `n` keys, increasing, strictly between `lo` and `hi`, spread by bisection so that
+/// their length grows with the logarithm of `n`, not with `n`.
+fn spread(lo: Option<&str>, hi: Option<&str>, n: usize, out: &mut Vec<String>) -> Option<()> {
+    if n == 0 {
+        return Some(());
+    }
+    match hi {
+        None => {
+            let top = between(lo, None)?;
+            spread(lo, Some(&top), n - 1, out)?;
+            out.push(top);
+            Some(())
+        }
+        Some(h) => {
+            let mid = between(lo, Some(h))?;
+            let left = (n - 1) / 2;
+            spread(lo, Some(&mid), left, out)?;
+            out.push(mid.clone());
+            spread(Some(&mid), Some(h), n - 1 - left, out)
+        }
+    }
+}
+
+/// A key for a page placed at index `at` among `siblings`, the keys of its new siblings in display
+/// order (the moved page not among them; `None` = no key). A key that is not usable counts as
+/// absent. Siblings with equal keys are shown by id and keyless ones after the keyed ones, so
+/// when no key fits between the neighbours, the fewest siblings are given keys of their own
+/// (`rewrites`): the keyless ones before the place, or the shorter side of a run of equal keys.
+/// `None` when the keys that would be needed exceed the key limit, or `at` is out of range.
+pub fn place(siblings: &[Option<&str>], at: usize) -> Option<Placement> {
+    let key = |i: usize| siblings.get(i).copied().flatten().filter(|k| is_usable(k));
+    if at > siblings.len() {
+        return None;
+    }
+    let finish = |mut keys: Vec<String>, first: usize, moved_last: bool| {
+        if keys.iter().any(|k| !is_usable(k)) {
+            return None;
+        }
+        let moved = if moved_last { keys.pop()? } else { keys.remove(0) };
+        let rewrites = (first..).zip(keys).collect();
+        Some(Placement { key: moved, rewrites })
+    };
+    let prev_missing = at > 0 && key(at - 1).is_none();
+    if prev_missing {
+        // Every keyless sibling from the first one up to the place needs a key.
+        let first = (0..siblings.len()).find(|&i| key(i).is_none())?;
+        let mut keys = Vec::new();
+        spread(first.checked_sub(1).and_then(key), None, at - first + 1, &mut keys)?;
+        return finish(keys, first, true);
+    }
+    let prev = at.checked_sub(1).and_then(key);
+    let next = key(at);
+    match (prev, next) {
+        (Some(p), Some(n)) if p == n => {
+            let mut a = at - 1;
+            while a > 0 && key(a - 1) == Some(p) {
+                a -= 1;
+            }
+            let mut b = at;
+            while key(b) == Some(p) {
+                b += 1;
+            }
+            let (left, right) = (at - a, b - at);
+            let mut keys = Vec::new();
+            if left <= right {
+                spread(a.checked_sub(1).and_then(key), Some(p), left + 1, &mut keys)?;
+                finish(keys, a, true)
+            } else {
+                spread(Some(p), key(b), right + 1, &mut keys)?;
+                finish(keys, at, false)
+            }
+        }
+        _ => match between(prev, next) {
+            Some(k) => Some(Placement { key: k, rewrites: Vec::new() }),
+            // Two long neighbours leave no room within the key limit: give one of them a new key.
+            None => {
+                let mut keys = Vec::new();
+                if at > 0 && spread(at.checked_sub(2).and_then(key), next, 2, &mut keys).is_some() {
+                    return finish(keys, at - 1, true);
+                }
+                keys.clear();
+                spread(prev, key(at + 1), 2, &mut keys)?;
+                finish(keys, at, false)
+            }
+        },
+    }
 }
 
 #[cfg(test)]
