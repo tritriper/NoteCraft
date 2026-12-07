@@ -403,6 +403,28 @@ fn a_batch_is_all_or_nothing_and_names_the_command_that_failed() {
 }
 
 #[test]
+fn a_failed_batch_reports_the_failed_index_and_the_error_object_and_writes_nothing() {
+    let s = Scratch::new();
+    let root = s.dir("root");
+    let project = workspace(&s, "root/proj");
+    let mut c = Client::fixture(&root, &project, LONG);
+    let commands = json!([
+        { "command": "test.write", "params": { "path": "pages/a.md", "text": "A" } },
+        { "command": "test.write", "params": { "path": "pages/b.md", "text": "B" } },
+        { "command": "test.write", "params": { "path": ".local/evil", "text": "C" } },
+    ]);
+    let result = c.tool("batch", json!({ "commands": commands }));
+    assert!(is_error(&result), "{result}");
+    let error = structured(&result);
+    assert!(error["code"].is_string() && error["message"].is_string(), "the error object of the failing command: {result}");
+    assert_eq!(error["details"]["failedIndex"], json!(2), "{result}");
+    assert_eq!(error["details"]["index"], json!(2), "{result}");
+    assert!(!page(&project, "a.md").exists() && !page(&project, "b.md").exists(), "nothing was written: {result}");
+    let undo = c.execute("edit.undo", json!({}));
+    assert!(is_error(&undo), "a failed batch leaves no undo step: {undo}");
+}
+
+#[test]
 fn the_mcp_server_holds_the_write_lock_as_an_mcp_process() {
     let s = Scratch::new();
     let root = s.dir("root");

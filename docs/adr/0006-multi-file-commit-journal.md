@@ -72,7 +72,7 @@ consuming application".
   tree (file-format §2.0), must prune the folders a rollback or recovery created.
 - L1's cache rebuild must not delete `.cache/journal/`, and recovery must run before the cache is
   loaded or rebuilt.
-- The `batch` command of MCP (commands.md §1, "one step") must commit through one journal.
+- The `batch` command of MCP (commands.md §1, "one step") commits through one journal (ADR 0010 #3).
 - The symlink check-then-use window of ADR 0005 is not narrowed here; that is left to US-L0-11
   (one writer) and to a later craft-libs API that opens files relative to a folder handle.
 

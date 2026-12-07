@@ -90,7 +90,7 @@ Nothing has been released, so no workspace on disk needs a migration.
 - Carry-overs to L1: a page move renames folders, so the journal needs a `rename` operation for
   folders; digests of temporaries and targets over 4 MiB (attachments) must be streamed; the
   `seen` map becomes the index's revisions; the cache rebuild may delete `.cache/` freely but never
-  touches `.local/`; MCP `batch` is one transaction under one lock and one journal.
+  touches `.local/`; MCP `batch` is one transaction under one lock and one journal (done: ADR 0010 #3, #4).
 - Workspaces made by development builds before this change have a `.gitignore` without `.local/`
   and a `.cache/lock`. Opening never rewrites `.gitignore` (AT-L0-03-d); nothing was released, so
   no repair command is planned.

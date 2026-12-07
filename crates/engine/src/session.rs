@@ -44,8 +44,8 @@ pub struct Session {
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
     process: Process,
-    /// While a batch runs: the steps its commands made, held back from the history (`batch`).
-    collecting: Option<Vec<Step>>,
+    /// While a batch runs: what its commands staged so far, for the later ones to read (`batch`).
+    pending: Option<Pending>,
 }
 
 impl Session {
@@ -64,7 +64,7 @@ impl Session {
             seen: RefCell::new(HashMap::new()),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
-            collecting: None,
+            pending: None,
         }
     }
 
@@ -219,7 +219,7 @@ impl Session {
                     Err(_) => return Err(CmdError::internal()),
                 };
                 let changes = self.commit(id, staged)?;
-                self.record(Step { command: id.to_string(), changes });
+                self.history.push(Step { command: id.to_string(), changes });
                 Ok(value)
             }
             Handler::Undo => self.travel(true),
@@ -232,24 +232,17 @@ impl Session {
         }
     }
 
-    /// Records a step: in the history, or with the running batch.
-    fn record(&mut self, step: Step) {
-        match &mut self.collecting {
-            Some(steps) if !step.changes.is_empty() => steps.push(step),
-            Some(_) => {}
-            None => self.history.push(step),
-        }
-    }
-
-    /// Runs `commands` in order as one undo step: all of them or none. Every command is checked
-    /// first (it exists, takes its parameters, is a command that edits files: not undo, redo or a
-    /// workspace lifecycle command), so a refusal runs nothing. When one fails at run time the
-    /// steps before it are taken back. The error names the command (`index`, `command`) and, when
-    /// something had run, whether it was taken back (`rolledBack`). Each command takes the write
-    /// lock for itself, so another writer may change files between two of them; the take-back then
-    /// reports `conflict` rather than overwrite.
+    /// Runs `commands` in order as one undo step: all of them or none (spec D-49). Every command
+    /// is checked first (it exists, takes its parameters, is a command that edits files: not undo,
+    /// redo or a workspace lifecycle command), so a refusal runs nothing. The batch then takes the
+    /// write lock once, runs the handlers one after the other (each sees what the earlier ones
+    /// staged), and commits everything as one transaction (one journal) before it releases the
+    /// lock. When a command fails, nothing was written: the session is as it was and no undo step
+    /// exists. The error names the command (`index` and `failedIndex`, 0-based, and `command`).
     pub fn batch(&mut self, commands: &[(String, Value)]) -> Result<Vec<Value>, CmdError> {
-        let at = |i: usize, id: &str, e: CmdError| e.with_detail("index", i as u64).with_detail("command", clipped(id));
+        let at = |i: usize, id: &str, e: CmdError| {
+            e.with_detail("index", i as u64).with_detail("failedIndex", i as u64).with_detail("command", clipped(id))
+        };
         for (i, (id, params)) in commands.iter().enumerate() {
             let Some(spec) = self.registry.get(id).copied() else {
                 let e = self.run(id, params).err().unwrap_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"));
@@ -261,40 +254,81 @@ impl Session {
             }
             spec.params.validate(params).map_err(|e| at(i, id, e))?;
         }
-        self.collecting = Some(Vec::new());
-        let mut results = Vec::new();
-        let mut failed = None;
-        for (i, (id, params)) in commands.iter().enumerate() {
-            match self.run(id, params) {
-                Ok(v) => results.push(v),
-                Err(e) => {
-                    failed = Some((i, e));
-                    break;
-                }
+        // Held until the step is recorded; released on any return or panic (ADR 0007 #1).
+        let first = commands.first().map_or("", |c| c.0.as_str());
+        let _guard = self.locked().map_err(|e| at(0, first, e))?;
+        self.pending = Some(Pending::default());
+        let staged = self.stage_all(commands);
+        self.pending = None;
+        let staging = staged.map_err(|(i, e)| at(i, &commands[i].0, e))?;
+        let changes = match self.commit("batch", staging.ops) {
+            Ok(changes) => changes,
+            Err(e) => {
+                // A commit error that names a path belongs to the last command that staged it.
+                let last = commands.len().saturating_sub(1);
+                let named = e.details.get("path").and_then(Value::as_str).and_then(|p| staging.owners.get(p).copied());
+                let i = named.unwrap_or(last);
+                return Err(at(i, commands.get(i).map_or("", |c| c.0.as_str()), e));
             }
+        };
+        if !changes.is_empty() {
+            self.history.push(Step { command: "batch".to_string(), changes });
         }
-        let steps = self.collecting.take().unwrap_or_default();
-        let changes = merge(&steps);
-        if let Some((i, e)) = failed {
-            let mut e = at(i, &commands[i].0, e);
-            if !changes.is_empty() {
-                let undone = self.take_back(&changes);
-                e = e.with_detail("rolledBack", undone.is_ok());
-                if let Err(why) = undone {
-                    e = e.with_detail("rollbackError", why.message);
-                }
-            }
-            return Err(e);
-        }
-        self.history.push(Step { command: "batch".to_string(), changes });
-        Ok(results)
+        Ok(staging.results)
     }
 
-    /// Writes every file of `changes` back to what it held before the batch.
-    fn take_back(&mut self, changes: &[Change]) -> Result<(), CmdError> {
-        let _guard = self.locked()?;
-        let ops: Vec<Staged> = changes.iter().rev().map(|c| (c.path.clone(), c.before.clone())).collect();
-        self.commit("batch", ops).map(|_| ())
+    /// Runs the handlers of a batch without writing: each command's staged changes go to
+    /// `pending`, where the next one reads them. Returns what they staged, or the failing
+    /// command's index and error.
+    fn stage_all(&mut self, commands: &[(String, Value)]) -> Result<Staging, (usize, CmdError)> {
+        let mut results = Vec::with_capacity(commands.len());
+        let mut owners: HashMap<String, usize> = HashMap::new();
+        for (i, (id, params)) in commands.iter().enumerate() {
+            let (value, staged) = self.stage_one(id, params).map_err(|e| (i, e))?;
+            if let Some((path, _)) = staged.iter().find(|(p, _)| is_reserved(p)) {
+                return Err((i, reserved(path)));
+            }
+            for (path, _) in &staged {
+                owners.insert(path.clone(), i);
+            }
+            if let Some(pending) = &mut self.pending {
+                pending.stage(staged);
+            }
+            results.push(value);
+        }
+        let ops = self.pending.take().map(Pending::into_ops).unwrap_or_default();
+        Ok(Staging { results, ops, owners })
+    }
+
+    /// One command of a batch: the gates of `run`, then the handler, under the batch's lock.
+    fn stage_one(&mut self, id: &str, params: &Value) -> Result<(Value, Vec<Staged>), CmdError> {
+        let spec = self.registry.get(id).copied().ok_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"))?;
+        let Handler::Apply(handler) = spec.run else {
+            return Err(CmdError::invalid(None, format!("{} cannot run inside a batch", clipped(id))));
+        };
+        if spec.mutates {
+            self.write_gate()?;
+        }
+        let enabled = catch_unwind(AssertUnwindSafe(|| (spec.enabled)(self))).map_err(|_| CmdError::internal())?;
+        if let Some(reason) = enabled {
+            return Err(CmdError::disabled(id, reason));
+        }
+        let empty = Map::new();
+        let map = params.as_object().unwrap_or(&empty);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut ctx = Ctx::new(self);
+            let value = handler(&mut ctx, map)?;
+            Ok::<_, CmdError>((value, ctx.into_staged()))
+        }));
+        match outcome {
+            Ok(r) => r,
+            Err(_) => Err(CmdError::internal()),
+        }
+    }
+
+    /// What a running batch has staged for `path` (`Some(None)`: removed), for `Ctx::read`.
+    pub(crate) fn pending_read(&self, path: &str) -> Option<Option<Vec<u8>>> {
+        self.pending.as_ref().and_then(|p| p.get(path))
     }
 
     /// Takes the write lock for command `id` (none when no workspace is open), then recovers
@@ -389,9 +423,7 @@ impl Session {
     /// restore the files already touched in reverse order. Returns the changes actually made.
     fn commit(&mut self, command: &str, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
         if let Some((path, _)) = ops.iter().find(|(p, _)| is_reserved(p)) {
-            return Err(CmdError::new(ErrorCode::Io, "the cache and local folders are reserved and cannot be changed by a command")
-                .with_detail("reason", "reserved")
-                .with_detail("path", clipped(path)));
+            return Err(reserved(path));
         }
         if ops.is_empty() {
             return Ok(Vec::new());
@@ -514,17 +546,45 @@ fn apply_direct(files: &mut dyn Files, plan: &[Planned], done: &mut Vec<Staged>)
     Ok(())
 }
 
-/// One change per file: the bytes before the first step and after the last.
-fn merge(steps: &[Step]) -> Vec<Change> {
-    let mut out: Vec<Change> = Vec::new();
-    for c in steps.iter().flat_map(|s| s.changes.iter()) {
-        match out.iter_mut().find(|o| o.path == c.path) {
-            Some(o) => o.after = c.after.clone(),
-            None => out.push(c.clone()),
+/// What a batch's handlers staged: their results, the changes (the last one per path winning)
+/// and the command that staged each path last.
+struct Staging {
+    results: Vec<Value>,
+    ops: Vec<Staged>,
+    owners: HashMap<String, usize>,
+}
+
+/// What the commands of a running batch staged: the last change per path, in order of first
+/// staging.
+#[derive(Default)]
+struct Pending {
+    order: Vec<String>,
+    latest: HashMap<String, Option<Vec<u8>>>,
+}
+
+impl Pending {
+    fn stage(&mut self, staged: Vec<Staged>) {
+        for (path, bytes) in staged {
+            if self.latest.insert(path.clone(), bytes).is_none() {
+                self.order.push(path);
+            }
         }
     }
-    out.retain(|c| c.before != c.after);
-    out
+
+    fn get(&self, path: &str) -> Option<Option<Vec<u8>>> {
+        self.latest.get(path).cloned()
+    }
+
+    fn into_ops(mut self) -> Vec<Staged> {
+        self.order.into_iter().filter_map(|p| self.latest.remove(&p).map(|bytes| (p, bytes))).collect()
+    }
+}
+
+/// The refusal of a change under the cache or local folders.
+fn reserved(path: &str) -> CmdError {
+    CmdError::new(ErrorCode::Io, "the cache and local folders are reserved and cannot be changed by a command")
+        .with_detail("reason", "reserved")
+        .with_detail("path", clipped(path))
 }
 
 fn clipped(path: &str) -> String {

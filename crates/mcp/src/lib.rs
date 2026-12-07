@@ -106,8 +106,8 @@ impl Tools for EngineTools {
             tool(
                 "batch",
                 "Run commands as one step",
-                "Runs the commands in order as one undo step: all or none. At the first failure the earlier ones are taken back \
-                 and the error names the command that failed (details.index).",
+                "Runs the commands in order as one undo step under one lock: all or none. At the first failure nothing is written \
+                 and the error names the command that failed (details.failedIndex, 0-based).",
                 object(
                     json!({ "commands": { "type": "array", "description": "The commands, in order (at most 1000)", "items": step } }),
                     &["commands"],
