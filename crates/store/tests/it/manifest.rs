@@ -196,3 +196,13 @@ fn unknown_keys_are_kept_and_written_back() {
     assert!(at("format") < at("id") && at("id") < at("name") && at("name") < at("settings"));
     assert!(at("settings") < at("x-future") && at("x-future") < at("zz"), "{out}");
 }
+
+// US-L1-11: an adopted file's id is derived from the workspace id "as written in workspace.json".
+#[test]
+fn the_workspace_id_is_kept_as_written() {
+    let lower = valid_manifest(&current_tag()).replace(FIXTURE_ID, &FIXTURE_ID.to_lowercase());
+    let m = parse(&lower).unwrap();
+    assert_eq!(m.id_text, FIXTURE_ID.to_lowercase(), "the text of the file, not the canonical form");
+    assert_eq!(m.workspace.id.to_string(), FIXTURE_ID);
+    assert_eq!(parse(&valid_manifest(&current_tag())).unwrap().id_text, FIXTURE_ID);
+}

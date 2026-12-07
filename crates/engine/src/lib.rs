@@ -8,6 +8,7 @@
 //! commands open, create and close the session's workspace on disk (ADR 0005).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod adopted;
 pub mod catalog;
 mod commands;
 mod ctx;
@@ -23,6 +24,7 @@ mod schema;
 mod session;
 mod workspace;
 
+pub use adopted::adopted_id;
 pub use ctx::Ctx;
 pub use error::{CmdError, CmdResult, ErrorCode};
 pub use files::{DirEntry, EntryKind, FileError, Files};

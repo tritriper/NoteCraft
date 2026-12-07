@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
-use crate::pages::{Page, ROOT, Tree, scan};
+use crate::pages::{Adopted, Page, ROOT, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -132,9 +132,46 @@ fn front_matter_error(page: &Page, e: frontmatter::FrontMatterError) -> CmdError
     }
 }
 
-/// Stages `key` on `page` and returns the new revision.
+/// `invalid_params`: the page's front matter cannot be read, so no command rewrites it.
+fn unreadable(page: &Page) -> CmdError {
+    CmdError::new(ErrorCode::InvalidParams, format!("{}: the metadata of this page could not be read; it is kept as it is", page.path))
+        .with_detail("field", "page")
+        .with_detail("reason", "front_matter_unreadable")
+        .with_detail("path", page.path.as_str())
+}
+
+/// The text of an adopted file after its first write: a front matter with the derived `id`, the
+/// `title` (the file stem unless the file has one) and `created` (now), then `key`, on top of the
+/// body bytes, which stay as they are (file-format §4.1, ADR 0015).
+fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
+    let fail = |e| front_matter_error(page, e);
+    let mut out = if kind == Adopted::NoFrontMatter {
+        let (bom, rest) = if text.starts_with('\u{FEFF}') { ("\u{FEFF}", text.get('\u{FEFF}'.len_utf8()..).unwrap_or("")) } else { ("", text) };
+        let crlf = rest.contains("\r\n") && !rest.replace("\r\n", "").contains('\n');
+        let eol = if crlf { "\r\n" } else { "\n" };
+        format!("{bom}---{eol}---{eol}{rest}")
+    } else {
+        text.to_string()
+    };
+    out = frontmatter::set_key(&out, "id", Some(&page.id.to_string())).map_err(fail)?;
+    for name in ["title", "created"] {
+        if name == key || frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == name) {
+            continue;
+        }
+        let v = if name == "title" { frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")) } else { timestamp(ctx.now_ms()?)? };
+        out = frontmatter::set_key(&out, name, Some(&v)).map_err(fail)?;
+    }
+    frontmatter::set_key(&out, key, value).map_err(fail)
+}
+
+/// Stages `key` on `page` and returns the new revision. An adopted file gets its front matter
+/// with this write; one whose front matter cannot be read is refused.
 fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, value: Option<&str>) -> Result<String, CmdError> {
-    let new = frontmatter::set_key(text, key, value).map_err(|e| front_matter_error(page, e))?;
+    let new = match page.adopted {
+        None => frontmatter::set_key(text, key, value).map_err(|e| front_matter_error(page, e))?,
+        Some(Adopted::Unreadable) => return Err(unreadable(page)),
+        Some(kind) => first_write(ctx, page, text, kind, key, value)?,
+    };
     if new != text {
         ctx.write(&page.path, new.as_bytes());
     }

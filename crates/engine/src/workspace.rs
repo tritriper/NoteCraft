@@ -14,6 +14,7 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::DiskFiles;
 use crate::journal::recover;
 use crate::lock::me;
+use crate::pages::{Adopted, scan_source};
 use crate::registry::Lifecycle;
 use crate::roots::{Roots, confine};
 use crate::session::Session;
@@ -179,9 +180,29 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
         if let Some(recovery) = recovery {
             map.insert("recovery".to_string(), recovery);
         }
+        let notices = notices(&workspace);
+        if !notices.is_empty() {
+            map.insert("notices".to_string(), Value::Array(notices));
+        }
     }
     session.install(Some(Opened { workspace, writable }));
     Ok(result)
+}
+
+/// The most notices one open reports.
+const NOTICES_MAX: usize = 200;
+
+/// What the user should know about pages (G2-55): a page whose front matter cannot be read. The
+/// scan only reads; a tree too large to scan reports nothing.
+fn notices(workspace: &Workspace) -> Vec<Value> {
+    let files = DiskFiles(workspace.clone());
+    let Ok(tree) = scan_source(&files, Some(&workspace.manifest().id_text)) else { return Vec::new() };
+    tree.pages
+        .iter()
+        .filter(|p| p.adopted == Some(Adopted::Unreadable))
+        .take(NOTICES_MAX)
+        .map(|p| json!({ "code": "front_matter_unreadable", "message": "The metadata of this page could not be read", "path": p.path }))
+        .collect()
 }
 
 /// Removes crash leftovers. Staging folders live in the project folder: it is swept only when

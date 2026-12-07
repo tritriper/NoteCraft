@@ -73,14 +73,17 @@ fn delete_leaves_files_that_are_not_pages_in_the_child_folder() {
     let dir = children_dir(&parent_path);
     w.stray(&format!("{dir}/notes.txt"), "keep me");
     w.stray(&format!("{dir}/plain.md"), "# no front matter\n");
+    // US-L1-11: a Markdown file without front matter is an adopted page, so it goes with its parent.
+    let workspace = w.ok("workspace.info", json!({}))["workspace"].as_str().unwrap().to_string();
+    let adopted = notecraft_engine::adopted_id(&workspace, &format!("{}/plain.md", dir.trim_start_matches("pages/"))).to_string();
     w.ok("page.trash", json!({ "page": parent }));
     let r = w.ok("page.delete", json!({ "page": parent }));
-    let mut want = vec![parent.clone(), child];
+    let mut want = vec![parent.clone(), child, adopted];
     want.sort();
     assert_eq!(ids(&r["deleted"]), want, "only pages are listed");
     assert!(!w.exists(&parent_path) && !w.exists(&child_path));
     assert_eq!(w.read(&format!("{dir}/notes.txt")), "keep me");
-    assert!(w.exists(&format!("{dir}/plain.md")), "a Markdown file without front matter is not a page");
+    assert!(!w.exists(&format!("{dir}/plain.md")), "a Markdown file without front matter is a page, deleted with its parent");
 }
 
 // R1

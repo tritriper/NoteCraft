@@ -29,6 +29,8 @@ pub struct Manifest {
     /// Says which version wrote the file, when it is newer.
     pub notice: Option<String>,
     pub workspace: Workspace,
+    /// The workspace id as written in the file (any case): adopted files' ids derive from it.
+    pub id_text: String,
     /// Top-level keys this version does not know, as read (not `format_pending`).
     pub extra: Map<String, Value>,
     /// Keys of `settings` this version does not know, as read.
@@ -42,6 +44,7 @@ impl Manifest {
             format: format!("{FORMAT_FAMILY}{FORMAT_VERSION}"),
             check: FormatCheck::Current,
             notice: None,
+            id_text: workspace.id.to_string(),
             workspace,
             extra: Map::new(),
             settings_extra: Map::new(),
@@ -68,17 +71,14 @@ impl Manifest {
             Some(n) => (FormatCheck::Newer, Some(NewerFile::new("NoteCraft", n).notice())),
             None => (FormatCheck::Current, None),
         };
-        let id = value
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(|s| Id::parse(s).ok())
-            .ok_or_else(|| ManifestError::field("id", "`id` is missing or is not a workspace id"))?;
+        let id_text = value.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
+        let id = Id::parse(&id_text).map_err(|_| ManifestError::field("id", "`id` is missing or is not a workspace id"))?;
         let name = value.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()).map(str::to_string);
         let created = value.get("created").and_then(Value::as_str).map(str::to_string);
         let settings = read_settings(value.get("settings"));
         let extra = unknown(value.as_object(), &["format", "format_pending", "id", "name", "created", "settings"]);
         let settings_extra = unknown(value.get("settings").and_then(Value::as_object), &["defaultMode", "trashRetentionDays"]);
-        Ok(Manifest { format, check, notice, workspace: Workspace { id, name, created, settings }, extra, settings_extra })
+        Ok(Manifest { format, check, notice, workspace: Workspace { id, name, created, settings }, id_text, extra, settings_extra })
     }
 
     /// The canonical bytes: documented key order, 2 spaces, LF, a final newline.
