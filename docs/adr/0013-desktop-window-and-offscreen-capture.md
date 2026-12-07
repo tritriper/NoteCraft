@@ -4,9 +4,8 @@ Status: accepted (US-L0-07). Reversible.
 
 ## Decisions
 
-1. **Start.** `notecraft app` opens the window. `notecraft` with no argument stays a usage error (exit 2,
-   now naming `app`): the earlier acceptance test of US-L0-05 pins that, and a window must never open
-   by accident from a script. A start that fails (no display, no usable graphics) exits 1 with one
+1. **Start.** `notecraft app` opens the window, and so does `notecraft` with no argument
+   (commands.md §9.1; owner decision of 2026-12-07; it was a usage error until then). A start that fails (no display, no usable graphics) exits 1 with one
    error object (`details.reason: window_start`) naming what to check; a panic inside the graphics driver
    is caught and reported the same way. `run` and `mcp` need neither.
 2. **Toolkit.** egui and eframe 0.37 (wgpu, accesskit, x11, wayland), from the suite's egui fork at the

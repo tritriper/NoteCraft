@@ -69,7 +69,9 @@ pub enum Parsed {
 }
 
 pub const MAIN_HELP: &str = "\
-Usage: notecraft <command> [options]
+Usage: notecraft [<command>] [options]
+
+With no command, notecraft opens the desktop window (same as `notecraft app`).
 
 Commands:
   commands [--json] [--query TEXT]   List the commands and their parameters
@@ -232,9 +234,8 @@ fn collect(args: &[OsString], specs: &[OptSpec]) -> Result<Collected, Stop> {
 
 /// What the grammar says about `args`: a parsed invocation, or the reason it is not accepted.
 pub fn parse(args: &[OsString]) -> Result<Parsed, Usage> {
-    let Some(first) = args.first() else {
-        return Err(Usage::new("no subcommand given; run `notecraft app` to open the window (see --help)"));
-    };
+    // With no argument, `notecraft` opens the desktop window (commands.md §9.1), as `app` does.
+    let Some(first) = args.first() else { return Ok(Parsed::App) };
     let rest = args.get(1..).unwrap_or_default();
     match first.to_str() {
         Some("--version" | "-V") => {
@@ -365,11 +366,11 @@ mod tests {
     }
 
     #[test]
-    fn app_opens_the_window_only_when_named_and_takes_no_argument() {
+    fn app_opens_the_window_with_no_argument_or_when_named_and_takes_no_argument() {
         assert_eq!(parse(&os(&["app"])), Ok(Parsed::App));
+        assert_eq!(parse(&os(&[])), parse(&os(&["app"])), "no argument opens the window, like `app`");
         assert_eq!(parse(&os(&["app", "--help"])), Ok(Parsed::Help(Topic::App)));
         assert!(parse(&os(&["app", "x"])).is_err());
-        assert!(parse(&os(&[])).is_err(), "no subcommand never opens a window");
     }
 
     #[test]

@@ -439,7 +439,7 @@ fn parts_that_are_not_built_yet_exit_2_instead_of_pretending() {
     let p = stale_workspace(&s, "proj");
     let before = tree(s.path());
     let script = s.path().join("script.txt");
-    let cases = [os(&[&"run", &"--script", &script, &"--workspace", &p]), os(&[&"mcp"]), os(&[])];
+    let cases = [os(&[&"run", &"--script", &script, &"--workspace", &p]), os(&[&"mcp"])];
     for args in cases {
         let out = bin(&args);
         assert_eq!(out.code, 2, "{args:?}");
