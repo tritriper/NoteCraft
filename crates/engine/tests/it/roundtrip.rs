@@ -275,6 +275,51 @@ fn unreadable_front_matter_is_kept_listed_and_reported() {
     assert!(r.get("notices").is_none(), "{r}");
 }
 
+// SPEC 5.1.11: a front matter over the key limit cannot be parsed within limits
+#[test]
+fn a_front_matter_over_the_key_limit_is_unreadable_not_oversized() {
+    let mut w = W::new();
+    let many = format!("---\n{}---\nbody\n", (0..1_500).map(|i| format!("k{i}: v\n")).collect::<String>());
+    assert!(many.len() < 64 * 1024);
+    w.put("pages/many.md", many.as_bytes());
+    let opened = w.reopen();
+    let notices = opened["notices"].as_array().expect("notices on open");
+    assert!(notices.iter().any(|n| n["code"] == json!("front_matter_unreadable") && n["path"] == json!("pages/many.md")), "{opened}");
+    let e = w.err("page.rename", json!({ "page": w.id_of("many.md"), "title": "New" }));
+    assert_eq!(e.code.as_str(), "invalid_params");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("front_matter_unreadable"));
+    assert_eq!(w.text("pages/many.md"), many);
+}
+
+// ADR 0015 #4: an invalid id value is replaced on the first write, other keys stay
+#[test]
+fn an_invalid_id_value_is_replaced_by_the_derived_id_on_first_write() {
+    let mut w = W::new();
+    w.put("pages/odd.md", b"---\nid: not-an-id\ntags: [a, b]\n---\nbody\n");
+    w.reopen();
+    let id = w.id_of("odd.md");
+    w.ok("page.trash", json!({ "page": id }));
+    let text = w.text("pages/odd.md");
+    assert!(text.contains(&format!("id: {id}\n")) && !text.contains("not-an-id"), "{text:?}");
+    assert!(text.contains("tags: [a, b]\n") && text.ends_with("---\nbody\n"), "{text:?}");
+}
+
+// Rule 15: dropped notices are counted
+#[test]
+fn notices_over_the_cap_end_with_a_count_of_the_dropped() {
+    let mut w = W::new();
+    for i in 0..230 {
+        w.put(&format!("pages/u{i:03}.md"), b"---\nnever closed\n");
+    }
+    let opened = w.reopen();
+    let notices = opened["notices"].as_array().expect("notices");
+    let last = notices.last().expect("a last notice");
+    assert_eq!(last["code"], json!("notices_truncated"));
+    let dropped = last["count"].as_u64().expect("count");
+    assert!(dropped > 0 && (notices.len() as u64 - 1) + dropped == 230, "{last}");
+    assert!(last["message"].is_string());
+}
+
 // file-format 2.1: the derived id
 #[test]
 fn the_derived_id_is_a_version_8_uuid_from_the_first_bits_of_the_hash() {

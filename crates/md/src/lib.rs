@@ -167,12 +167,14 @@ impl Document {
         self.source.get(self.blocks.get(index)?.span.clone())
     }
 
-    /// Replaces the text of block `index`; the block's own trailing line ending is kept. Returns
+    /// Replaces the text of block `index`; the block's own trailing line ending is kept, and in a
+    /// block that uses CRLF the replacement's line endings are written as CRLF. Returns
     /// `false` when there is no such block.
     pub fn replace_block(&mut self, index: usize, text: &str) -> bool {
         let Some(original) = self.block_text(index) else { return false };
         let ending = ["\r\n", "\n", "\r"].into_iter().find(|e| original.ends_with(e)).unwrap_or("");
-        let mut replacement = text.trim_end_matches(['\r', '\n']).to_owned();
+        let body = text.trim_end_matches(['\r', '\n']);
+        let mut replacement = if original.contains("\r\n") { body.replace("\r\n", "\n").replace('\n', "\r\n") } else { body.to_owned() };
         replacement.push_str(ending);
         match self.edits.get_mut(index) {
             Some(slot) => {

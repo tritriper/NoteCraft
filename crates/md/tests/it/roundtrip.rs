@@ -119,3 +119,16 @@ fn replacing_a_raw_block_leaves_its_neighbours_alone() {
     assert!(doc.replace_block(i, "[r]: /y"));
     assert_eq!(doc.write(), "intro\n\n[r]: /y\n\n[^n]: note\n\nend\n");
 }
+
+#[test]
+fn a_replacement_in_a_crlf_block_is_written_with_crlf() {
+    let mut doc = Document::parse("one\r\n\r\ntwo\r\n");
+    assert!(doc.replace_block(0, "new\nlines"));
+    assert_eq!(doc.write(), "new\r\nlines\r\n\r\ntwo\r\n");
+    let mut doc = Document::parse("one\r\n\r\ntwo\r\n");
+    assert!(doc.replace_block(0, "new\r\nlines"));
+    assert_eq!(doc.write(), "new\r\nlines\r\n\r\ntwo\r\n");
+    let mut lf = Document::parse("one\n\ntwo\n");
+    assert!(lf.replace_block(0, "a\nb"));
+    assert_eq!(lf.write(), "a\nb\n\ntwo\n");
+}

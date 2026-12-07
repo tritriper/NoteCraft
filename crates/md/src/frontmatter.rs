@@ -264,14 +264,19 @@ pub enum FenceState {
     Closed,
     /// An opening fence and no closing one: the block cannot be parsed.
     Unclosed,
-    /// The closing fence is further than 64 KiB from the start: the block cannot be parsed.
+    /// The closing fence is further than 64 KiB from the start, or the block has more than
+    /// [`MAX_KEYS`] keys: the block cannot be parsed.
     TooLarge,
 }
 
 /// Whether `text` has a front matter, and if it does, whether it can be parsed within the limits.
 pub fn fence_state(text: &str) -> FenceState {
     match parse(text) {
-        Ok(_) => FenceState::Closed,
+        // Over the key limit, the block cannot be parsed within the limits either (SPEC 5.1.11).
+        Ok(_) => match read_entries(text) {
+            Err(FrontMatterError::TooLarge) => FenceState::TooLarge,
+            _ => FenceState::Closed,
+        },
         Err(FrontMatterError::TooLarge) => FenceState::TooLarge,
         Err(FrontMatterError::Missing) => {
             let rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);

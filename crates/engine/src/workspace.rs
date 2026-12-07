@@ -14,7 +14,7 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::DiskFiles;
 use crate::journal::recover;
 use crate::lock::me;
-use crate::pages::{Adopted, scan_source};
+use crate::pages::{Adopted, Tree, scan_source};
 use crate::registry::Lifecycle;
 use crate::roots::{Roots, confine};
 use crate::session::Session;
@@ -193,16 +193,31 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
 const NOTICES_MAX: usize = 200;
 
 /// What the user should know about pages (G2-55): a page whose front matter cannot be read. The
-/// scan only reads; a tree too large to scan reports nothing.
+/// scan only reads and runs once. A tree too large to scan gives a `scan_incomplete` notice, and
+/// notices over the cap end with a `notices_truncated` notice that counts the dropped ones.
 fn notices(workspace: &Workspace) -> Vec<Value> {
     let files = DiskFiles(workspace.clone());
-    let Ok(tree) = scan_source(&files, Some(&workspace.manifest().id_text)) else { return Vec::new() };
-    tree.pages
+    notices_of(scan_source(&files, Some(&workspace.manifest().id_text)))
+}
+
+fn notices_of(scan: Result<Tree, CmdError>) -> Vec<Value> {
+    let Ok(tree) = scan else {
+        return vec![
+            json!({ "code": "scan_incomplete", "message": "The page tree is too large to scan, so pages with unreadable metadata may not be listed" }),
+        ];
+    };
+    let mut all: Vec<Value> = tree
+        .pages
         .iter()
         .filter(|p| p.adopted == Some(Adopted::Unreadable))
-        .take(NOTICES_MAX)
         .map(|p| json!({ "code": "front_matter_unreadable", "message": "The metadata of this page could not be read", "path": p.path }))
-        .collect()
+        .collect();
+    if all.len() > NOTICES_MAX {
+        let dropped = all.len() - NOTICES_MAX;
+        all.truncate(NOTICES_MAX);
+        all.push(json!({ "code": "notices_truncated", "message": "More pages have unreadable metadata than are listed", "count": dropped }));
+    }
+    all
 }
 
 /// Removes crash leftovers. Staging folders live in the project folder: it is swept only when
@@ -287,5 +302,14 @@ mod tests {
         assert_eq!(undo.as_ref().err().map(|e| e.code), Some(ErrorCode::ReadOnly));
         assert!(session.run("workspace.info", &json!({})).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_that_fails_is_reported_not_silent() {
+        let limit = CmdError::new(ErrorCode::Io, "too large").with_detail("reason", "scan_limit");
+        let notices = notices_of(Err(limit));
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["code"], json!("scan_incomplete"));
+        assert!(notices[0]["message"].is_string());
     }
 }
