@@ -306,6 +306,31 @@ impl Workspace {
         }
     }
 
+    /// Removes the folders above `path` that are empty, nearest first, and stops at the first
+    /// one that is not, or at `floor` (which is never removed). Best effort: a folder that
+    /// cannot be removed ends the walk without an error.
+    pub fn prune_empty_dirs(&self, path: &RelPath, floor: &RelPath) {
+        if self.writable(path).is_err() {
+            return;
+        }
+        let floor_prefix = format!("{}/", floor.as_str());
+        let mut at = path.as_str();
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if !parent.starts_with(&floor_prefix) {
+                return;
+            }
+            let Ok(rel) = RelPath::parse(parent) else { return };
+            let Ok(full) = self.confined(&rel) else { return };
+            if fs::remove_dir(&full).is_err() {
+                return;
+            }
+            if let Some(up) = full.parent() {
+                let _ = craft_atomic::AtomicFs::sync_dir(&craft_atomic::RealFs, up);
+            }
+            at = parent;
+        }
+    }
+
     /// Writes `bytes` to a new temporary file beside `path` (the parent folders are created),
     /// flushes it and returns its path. The target is not touched: `rename` puts the temporary
     /// over it. A target that is a link is refused (a staged save would replace the link, not

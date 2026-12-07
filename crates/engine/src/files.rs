@@ -140,7 +140,13 @@ impl Files for DiskFiles {
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FileError> {
-        self.0.remove(&rel(path)?).map_err(|e| file_error(path, &e))
+        let target = rel(path)?;
+        self.0.remove(&target).map_err(|e| file_error(path, &e))?;
+        // A child folder is removed when it becomes empty (file-format §2.0); `pages/` stays.
+        if let Ok(floor) = notecraft_store::RelPath::parse(crate::pages::ROOT) {
+            self.0.prune_empty_dirs(&target, &floor);
+        }
+        Ok(())
     }
 
     fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {

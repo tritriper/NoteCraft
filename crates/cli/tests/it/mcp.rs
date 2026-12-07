@@ -507,6 +507,8 @@ fn at_l1_01_f_mcp_execute_page_create_writes_the_file_and_returns_the_page_id() 
     let p = root.join("proj");
     std::fs::create_dir_all(&p).unwrap();
     notecraft_engine::Session::new(notecraft_engine::Registry::builtin()).run("workspace.create", &json!({ "path": path_str(&p) })).unwrap();
+    let cli = bin(&run_args("page.create", &json!({ "title": "Via CLI" }), &p));
+    assert_eq!(cli.code, 0, "{}", cli.stderr_text());
     let mut c = Client::binary(&root, Some(&p));
     let r = c.execute("page.create", json!({ "title": "Via MCP" }));
     assert!(!is_error(&r), "{r}");
@@ -515,6 +517,15 @@ fn at_l1_01_f_mcp_execute_page_create_writes_the_file_and_returns_the_page_id() 
     let path = p.join("notecraft").join(structured(&r)["path"].as_str().unwrap());
     let text = std::fs::read_to_string(path).unwrap();
     assert!(text.contains(&format!("id: {id}")) && text.contains("title: Via MCP"));
+    // One workspace, one CLI create and one MCP create: two page files with distinct ids.
+    let ids: std::collections::BTreeSet<String> = std::fs::read_dir(p.join("notecraft/pages"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "md"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|t| t.lines().find_map(|l| l.strip_prefix("id: ").map(str::to_string)))
+        .collect();
+    assert_eq!(ids.len(), 2, "{ids:?}");
     // A command error is a tool result with the error object.
     let bad = c.execute("page.restore", json!({ "page": id }));
     assert!(is_error(&bad));

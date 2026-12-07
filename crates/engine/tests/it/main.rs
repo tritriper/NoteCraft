@@ -9,6 +9,7 @@ mod hostile;
 mod lock;
 mod pages;
 mod pages_crash;
+mod pages_review;
 mod params;
 mod registry;
 mod support;

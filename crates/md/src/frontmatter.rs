@@ -129,8 +129,21 @@ fn continues(line: &str) -> bool {
 fn entry(p: &Parsed<'_>, key: &str) -> Option<std::ops::Range<usize>> {
     let start = p.lines.iter().position(|l| key_of(l.text) == Some(key))?;
     let mut end = start + 1;
-    while p.lines.get(end).is_some_and(|l| continues(l.text)) {
-        end += 1;
+    loop {
+        if p.lines.get(end).is_some_and(|l| continues(l.text)) {
+            end += 1;
+            continue;
+        }
+        // A blank line belongs to the entry when the next non-blank line continues it.
+        let mut next = end;
+        while p.lines.get(next).is_some_and(|l| l.text.trim().is_empty()) {
+            next += 1;
+        }
+        if next > end && p.lines.get(next).is_some_and(|l| continues(l.text)) {
+            end = next + 1;
+            continue;
+        }
+        break;
     }
     Some(start..end)
 }
@@ -275,6 +288,17 @@ fn is_plain(v: &str) -> bool {
 
 /// Why a key could not be set.
 pub type SetError = FrontMatterError;
+
+/// Splits a leading front-matter block off `text`: the block's keys (the caller uses only the
+/// ones it wants) and the text after the closing fence. Without a closed, readable block the
+/// text is returned whole.
+pub fn split_front_matter(text: &str) -> (Option<Meta>, &str) {
+    let Ok(p) = parse(text) else { return (None, text) };
+    let Some(tail) = text.get(p.close..) else { return (None, text) };
+    let (line, eol) = split_line(tail);
+    let Some(body) = tail.get(line.len() + eol.len()..) else { return (None, text) };
+    (read_meta(text).ok(), body)
+}
 
 /// Sets (`Some(value)`: the text after `key: `, already a scalar) or removes (`None`) one system
 /// key and returns the new file text. The key's own lines are replaced; a new key goes after the
@@ -444,6 +468,27 @@ mod tests {
         assert_eq!(t, "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: T\norder: V\nicon: 🎬\ncreated: 2026-11-25T10:14:03Z\n---\n\n## H\n\ntext\n");
         assert_eq!(new_page(&m, ""), "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: T\norder: V\nicon: 🎬\ncreated: 2026-11-25T10:14:03Z\n---\n");
         assert_eq!(read_meta(&t).unwrap_or_default(), m);
+    }
+
+    #[test]
+    fn a_blank_line_inside_a_multi_line_value_does_not_end_the_entry() {
+        let t = "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: |\n  first\n\n  second\norder: V\n---\nbody\n";
+        assert_eq!(set_key(t, "title", Some("New")).as_deref(), Ok("---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: New\norder: V\n---\nbody\n"));
+        assert_eq!(set_key(t, "title", None).as_deref(), Ok("---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\norder: V\n---\nbody\n"));
+        // A blank line followed by a new key still ends the entry.
+        let t = "---\ntitle: A\n\norder: V\n---\n";
+        assert_eq!(set_key(t, "title", None).as_deref(), Ok("---\n\norder: V\n---\n"));
+    }
+
+    #[test]
+    fn split_gives_title_and_icon_and_the_body_without_the_block() {
+        let t = "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: T\nicon: \"x\"\nother: 1\n---\n\n## H\n";
+        let (meta, body) = split_front_matter(t);
+        let m = meta.unwrap_or_default();
+        assert_eq!((m.title.as_deref(), m.icon.as_deref()), (Some("T"), Some("x")));
+        assert_eq!(body, "\n## H\n");
+        assert_eq!(split_front_matter("no block\n---\n"), (None, "no block\n---\n"));
+        assert_eq!(split_front_matter("---\nnever closed\n"), (None, "---\nnever closed\n"));
     }
 
     #[test]

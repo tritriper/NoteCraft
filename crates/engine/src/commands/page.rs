@@ -2,6 +2,8 @@
 //! `page.emptyTrash` (commands.md §3, ADR 0014). Each reads the page tree, stages file changes
 //! and returns; the session commits them as one transaction and one undo step.
 
+use std::collections::HashSet;
+
 use notecraft_md::frontmatter::{self, Meta};
 use notecraft_model::{Id, order, short_id, slug};
 use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
@@ -79,6 +81,14 @@ fn title_param(p: &Map<String, Value>) -> Result<String, CmdError> {
     Ok(title.to_string())
 }
 
+fn usable_icon(i: &str) -> bool {
+    !(i.is_empty() || i.chars().count() > ICON_MAX || i.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+fn usable_title(t: &str) -> bool {
+    t.chars().count() <= TITLE_MAX && !t.chars().any(char::is_control)
+}
+
 fn rev_of(bytes: &[u8]) -> String {
     digest(bytes).chars().take(10).collect()
 }
@@ -135,12 +145,17 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = title_param(p)?;
     let icon = p.get("icon").and_then(Value::as_str);
     if let Some(i) = icon
-        && (i.is_empty() || i.chars().any(|c| c.is_control() || c.is_whitespace()))
+        && !usable_icon(i)
     {
         return Err(invalid("icon", "an icon is one emoji, without spaces or control characters"));
     }
     let (parent_id, after_id) = (id_param(p, "parent")?, id_param(p, "after")?);
-    let body = p.get("markdown").and_then(Value::as_str).unwrap_or("");
+    let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
+    // SPEC §5.1.13: of a front matter in `markdown` only `title` and `icon` count, and explicit
+    // parameters win. A value that would not be valid as a parameter is ignored.
+    let given = given.unwrap_or_default();
+    let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
+    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| usable_icon(i)) };
     let tree = scan(ctx)?;
     let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
     let after = after_id.map(|id| tree.live(id, Some("after"))).transpose()?;
@@ -165,14 +180,8 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     if ctx.peek(&path, 1)?.is_some() {
         return Err(CmdError::new(ErrorCode::Io, "a file with that name exists").with_detail("path", path).with_detail("reason", "exists"));
     }
-    let meta = Meta {
-        id: Some(id.to_string()),
-        title: Some(title),
-        order: Some(key),
-        icon: icon.map(str::to_string),
-        created: Some(timestamp(id.timestamp_ms())?),
-        trashed: None,
-    };
+    let meta =
+        Meta { id: Some(id.to_string()), title: Some(title), order: Some(key), icon, created: Some(timestamp(id.timestamp_ms())?), trashed: None };
     let text = frontmatter::new_page(&meta, body);
     ctx.write(&path, text.as_bytes());
     Ok(json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path }))
@@ -228,41 +237,62 @@ fn restore(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "page": id.to_string(), "rev": rev, "restoredAncestors": restored }))
 }
 
-/// Every file below `folder`, by an explicit walk (bounded in depth and count).
-fn files_below(ctx: &Ctx<'_>, folder: &str, out: &mut Vec<String>) -> Result<(), CmdError> {
-    let mut stack = vec![(folder.to_string(), 0usize)];
-    while let Some((dir, depth)) = stack.pop() {
-        for e in ctx.list(&dir)? {
+const DB_FILE: &str = "database.md";
+
+fn too_many() -> CmdError {
+    CmdError::new(ErrorCode::Io, "too many files for one transaction").with_detail("reason", "too_many_files")
+}
+
+fn too_deep() -> CmdError {
+    CmdError::new(ErrorCode::Io, "the folder is nested too deeply").with_detail("reason", "scan_limit")
+}
+
+/// Adds `path` to what a delete removes; refuses when that is more than one transaction holds.
+fn take(out: &mut Vec<String>, path: String) -> Result<(), CmdError> {
+    out.push(path);
+    if out.len() > DELETE_MAX_FILES { Err(too_many()) } else { Ok(()) }
+}
+
+/// Collects what a delete removes below `folder`: the pages the scan found and every file of a
+/// database folder (its rows included). Any other file is left alone and never read
+/// (file-format §4.4).
+fn files_below(ctx: &Ctx<'_>, known: &HashSet<&str>, folder: &str, out: &mut Vec<String>) -> Result<(), CmdError> {
+    let mut stack = vec![(folder.to_string(), 0usize, false)];
+    while let Some((dir, depth, in_database)) = stack.pop() {
+        let entries = ctx.list(&dir)?;
+        let database = in_database || entries.iter().any(|e| e.kind == EntryKind::File && e.name == DB_FILE);
+        for e in entries {
             let path = format!("{dir}/{}", e.name);
             match e.kind {
-                EntryKind::File => out.push(path),
-                EntryKind::Dir if depth < 64 => stack.push((path, depth + 1)),
-                EntryKind::Dir => return Err(CmdError::new(ErrorCode::Io, "the folder is nested too deeply").with_detail("reason", "scan_limit")),
-                EntryKind::Other => {}
-            }
-            if out.len() > DELETE_MAX_FILES {
-                return Err(CmdError::new(ErrorCode::Io, "too many files for one transaction").with_detail("reason", "too_many_files"));
+                EntryKind::File if database || known.contains(path.as_str()) => take(out, path)?,
+                EntryKind::File | EntryKind::Other => {}
+                EntryKind::Dir if depth < 64 => stack.push((path, depth + 1, database)),
+                EntryKind::Dir => return Err(too_deep()),
             }
         }
     }
     Ok(())
 }
 
-/// Stages the removal of each page and of everything below it; returns the ids removed.
+/// Stages the removal of each page and of what lies below it; returns the ids removed.
 fn remove_subtrees(ctx: &mut Ctx<'_>, tree: &Tree, roots: &[&Page]) -> Result<Vec<String>, CmdError> {
+    let known: HashSet<&str> = tree.pages.iter().map(|p| p.path.as_str()).collect();
     let mut files: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
     for page in roots {
-        files.push(page.path.clone());
+        take(&mut files, page.path.clone())?;
         ids.push(page.id.to_string());
         for d in tree.descendants(page) {
             ids.push(d.id.to_string());
         }
-        files_below(ctx, page.children_dir(), &mut files)?;
+        files_below(ctx, &known, page.children_dir(), &mut files)?;
     }
     files.sort();
     files.dedup();
     ids.dedup();
+    if files.len() > DELETE_MAX_FILES {
+        return Err(too_many());
+    }
     for f in &files {
         ctx.remove(f);
     }
