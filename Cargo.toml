@@ -48,7 +48,8 @@ egui_kittest = "0.37"
 # external (md: Markdown block spans)
 pulldown-cmark = { version = "0.13", default-features = false }
 
-# external (model: ids)
+# external (model: ids, file-name slugs)
+unicode-normalization = { version = "0.1.26", default-features = false, features = ["std"] }
 getrandom = { version = "0.4", default-features = false }
 js-sys = "0.3"
 

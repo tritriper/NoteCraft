@@ -8,10 +8,13 @@
 
 mod id;
 mod idgen;
+mod names;
+pub mod order;
 mod source;
 mod workspace;
 
 pub use id::{Id, IdError};
 pub use idgen::{GenError, IdGen};
+pub use names::{SHORT_MIN, SLUG_MAX, short_id, slug};
 pub use source::{Clock, Entropy, EntropyError, SystemClock, SystemEntropy};
 pub use workspace::{Mode, Settings, Workspace};

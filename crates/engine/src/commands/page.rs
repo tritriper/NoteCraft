@@ -1,0 +1,347 @@
+//! `page.create`, `page.rename`, `page.trash`, `page.restore`, `page.delete` and
+//! `page.emptyTrash` (commands.md §3, ADR 0014). Each reads the page tree, stages file changes
+//! and returns; the session commits them as one transaction and one undo step.
+
+use std::collections::HashSet;
+
+use notecraft_md::frontmatter::{self, Meta};
+use notecraft_model::{Id, order, short_id, slug};
+use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
+use serde_json::{Map, Value, json};
+
+use crate::ctx::Ctx;
+use crate::error::{CmdError, CmdResult, ErrorCode};
+use crate::files::EntryKind;
+use crate::pages::{Page, ROOT, Tree, scan};
+use crate::registry::{CommandSpec, Handler};
+use crate::schema::{Field, Kind, ParamsSchema};
+use crate::session::Session;
+
+/// A title, in characters (file-format §10).
+const TITLE_MAX: usize = 1_000;
+/// Whole-page Markdown, in bytes (commands.md §1.0: the page file limit, file-format §10).
+const MARKDOWN_MAX: usize = 10 << 20;
+/// An icon: one emoji, with room for joiners and modifiers.
+const ICON_MAX: usize = 32;
+/// The most files one delete stages.
+const DELETE_MAX_FILES: usize = JOURNAL_MAX_OPS - 1;
+
+static CREATE_FIELDS: [Field; 5] = [
+    Field { name: "title", kind: Kind::String { max_len: TITLE_MAX }, required: false, description: "the page title; empty when absent" },
+    Field { name: "parent", kind: Kind::Id, required: false, description: "the page to create it under; absent: a root page" },
+    Field { name: "after", kind: Kind::Id, required: false, description: "a sibling to place it after; absent: last" },
+    Field { name: "markdown", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: false, description: "the body, as Markdown (at most 10 MiB)" },
+    Field { name: "icon", kind: Kind::String { max_len: ICON_MAX }, required: false, description: "one emoji" },
+];
+static RENAME_FIELDS: [Field; 3] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "title", kind: Kind::String { max_len: TITLE_MAX }, required: true, description: "the new title" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
+static PAGE_FIELD: [Field; 1] = [Field { name: "page", kind: Kind::Id, required: true, description: "the page" }];
+static DELETE_FIELDS: [Field; 2] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page; it must be in the trash" },
+    Field {
+        name: "path",
+        kind: Kind::String { max_len: 4096 },
+        required: false,
+        description: "the file of one copy of a duplicated id, relative to the notecraft folder; the trash rule then does not apply",
+    },
+];
+
+fn enabled(s: &Session) -> Option<&'static str> {
+    if s.has_files() { None } else { Some("no_workspace") }
+}
+
+fn invalid(field: &str, message: &str) -> CmdError {
+    CmdError::invalid(Some(field), format!("{field}: {message}"))
+}
+
+fn id_param(p: &Map<String, Value>, name: &str) -> Result<Option<Id>, CmdError> {
+    match p.get(name).and_then(Value::as_str) {
+        Some(s) => Id::parse(s).map(Some).map_err(|_| invalid(name, "not an id")),
+        None => Ok(None),
+    }
+}
+
+fn required_id(p: &Map<String, Value>, name: &str) -> Result<Id, CmdError> {
+    id_param(p, name)?.ok_or_else(|| invalid(name, "required"))
+}
+
+fn title_param(p: &Map<String, Value>) -> Result<String, CmdError> {
+    let title = p.get("title").and_then(Value::as_str).unwrap_or("");
+    if title.chars().any(char::is_control) {
+        return Err(invalid("title", "a title cannot hold a control character or a line break"));
+    }
+    Ok(title.to_string())
+}
+
+fn usable_icon(i: &str) -> bool {
+    !(i.is_empty() || i.chars().count() > ICON_MAX || i.chars().any(|c| c.is_control() || c.is_whitespace()))
+}
+
+fn usable_title(t: &str) -> bool {
+    t.chars().count() <= TITLE_MAX && !t.chars().any(char::is_control)
+}
+
+fn rev_of(bytes: &[u8]) -> String {
+    digest(bytes).chars().take(10).collect()
+}
+
+fn timestamp(ms: u64) -> Result<String, CmdError> {
+    format_created(ms).ok_or_else(|| CmdError::new(ErrorCode::Io, "the clock is outside the years 0 to 9999").with_detail("reason", "clock"))
+}
+
+fn unsupported_order() -> CmdError {
+    CmdError::new(ErrorCode::Unsupported, "the order keys of the siblings leave no room at that place; nothing was written")
+        .with_detail("reason", "order_keys_unusable")
+}
+
+/// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
+/// front matter that is not oversized.
+fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
+    let bytes = ctx.read(&page.path)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
+    let text = String::from_utf8(bytes.clone()).map_err(|_| {
+        CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
+            .with_detail("path", page.path.as_str())
+            .with_detail("reason", "utf8")
+    })?;
+    if frontmatter::has_conflict_markers(&text) {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
+            .with_detail("reason", "conflicted")
+            .with_detail("path", page.path.as_str()));
+    }
+    Ok((text, bytes))
+}
+
+fn front_matter_error(page: &Page, e: frontmatter::FrontMatterError) -> CmdError {
+    match e {
+        frontmatter::FrontMatterError::TooLarge => {
+            CmdError::new(ErrorCode::ReadOnly, format!("{}: the front matter is larger than 64 KiB", page.path))
+                .with_detail("reason", "oversized")
+                .with_detail("path", page.path.as_str())
+        }
+        frontmatter::FrontMatterError::Missing => CmdError::new(ErrorCode::Corrupt, format!("{}: the front matter cannot be read", page.path))
+            .with_detail("reason", "front_matter")
+            .with_detail("path", page.path.as_str()),
+    }
+}
+
+/// Stages `key` on `page` and returns the new revision.
+fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, value: Option<&str>) -> Result<String, CmdError> {
+    let new = frontmatter::set_key(text, key, value).map_err(|e| front_matter_error(page, e))?;
+    if new != text {
+        ctx.write(&page.path, new.as_bytes());
+    }
+    Ok(rev_of(new.as_bytes()))
+}
+
+fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let title = title_param(p)?;
+    let icon = p.get("icon").and_then(Value::as_str);
+    if let Some(i) = icon
+        && !usable_icon(i)
+    {
+        return Err(invalid("icon", "an icon is one emoji, without spaces or control characters"));
+    }
+    let (parent_id, after_id) = (id_param(p, "parent")?, id_param(p, "after")?);
+    let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
+    // SPEC §5.1.13: of a front matter in `markdown` only `title` and `icon` count, and explicit
+    // parameters win. A value that would not be valid as a parameter is ignored.
+    let given = given.unwrap_or_default();
+    let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
+    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| usable_icon(i)) };
+    let tree = scan(ctx)?;
+    let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
+    let after = after_id.map(|id| tree.live(id, Some("after"))).transpose()?;
+    let dir = match (parent, after) {
+        (Some(pa), Some(af)) if af.folder() != pa.children_dir() => return Err(invalid("after", "not a child of parent")),
+        (Some(pa), _) => pa.children_dir().to_string(),
+        (None, Some(af)) => af.folder().to_string(),
+        (None, None) => ROOT.to_string(),
+    };
+    let siblings = tree.in_folder(&dir);
+    let key = match after {
+        Some(af) => {
+            let a = af.meta.order.as_deref().filter(|k| order::is_usable(k)).ok_or_else(unsupported_order)?;
+            let next = siblings.iter().filter_map(|s| s.meta.order.as_deref()).filter(|k| order::is_usable(k) && *k > a).min();
+            order::between(Some(a), next).ok_or_else(unsupported_order)?
+        }
+        None => order::after_all(siblings.iter().filter_map(|s| s.meta.order.as_deref())).ok_or_else(unsupported_order)?,
+    };
+    let id = ctx.new_id()?;
+    let short = short_id(id, &|s| tree.tokens.contains(s));
+    let path = format!("{dir}/{}-{short}.md", slug(&title));
+    if ctx.peek(&path, 1)?.is_some() {
+        return Err(CmdError::new(ErrorCode::Io, "a file with that name exists").with_detail("path", path).with_detail("reason", "exists"));
+    }
+    let meta =
+        Meta { id: Some(id.to_string()), title: Some(title), order: Some(key), icon, created: Some(timestamp(id.timestamp_ms())?), trashed: None };
+    let text = frontmatter::new_page(&meta, body);
+    ctx.write(&path, text.as_bytes());
+    Ok(json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path }))
+}
+
+fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let title = title_param(p)?;
+    let id = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let page = tree.live(id, Some("page"))?;
+    let (text, bytes) = read_text(ctx, page)?;
+    let current = rev_of(&bytes);
+    if let Some(want) = p.get("expectedRev").and_then(Value::as_str)
+        && want != current
+    {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since revision {want}", page.path))
+            .with_detail("currentRev", current)
+            .with_detail("path", page.path.as_str()));
+    }
+    let same = frontmatter::read_meta(&text).ok().and_then(|m| m.title).is_some_and(|t| t == title);
+    let rev = if same { current } else { stage_key(ctx, page, &text, "title", Some(&frontmatter::scalar(&title)))? };
+    // No page mentions another until the link index exists (US-L1-09).
+    Ok(json!({ "page": id.to_string(), "rev": rev, "updatedMentions": [] }))
+}
+
+fn trash(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let id = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let page = tree.live(id, Some("page"))?;
+    let (text, _) = read_text(ctx, page)?;
+    let now = timestamp(ctx.now_ms()?)?;
+    let rev = stage_key(ctx, page, &text, "trashed", Some(&now))?;
+    Ok(json!({ "page": id.to_string(), "rev": rev }))
+}
+
+fn restore(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let id = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let page = tree.one(id, Some("page"))?;
+    if !page.is_trashed() {
+        return Err(CmdError::new(ErrorCode::NotFound, format!("page {id} is not in the trash"))
+            .with_detail("field", "page")
+            .with_detail("reason", "not_trashed"));
+    }
+    let (text, _) = read_text(ctx, page)?;
+    let rev = stage_key(ctx, page, &text, "trashed", None)?;
+    let mut restored = Vec::new();
+    for ancestor in tree.ancestors(page).into_iter().filter(|a| a.is_trashed()) {
+        let (text, _) = read_text(ctx, ancestor)?;
+        stage_key(ctx, ancestor, &text, "trashed", None)?;
+        restored.push(ancestor.id.to_string());
+    }
+    Ok(json!({ "page": id.to_string(), "rev": rev, "restoredAncestors": restored }))
+}
+
+const DB_FILE: &str = "database.md";
+
+fn too_many() -> CmdError {
+    CmdError::new(ErrorCode::Io, "too many files for one transaction").with_detail("reason", "too_many_files")
+}
+
+fn too_deep() -> CmdError {
+    CmdError::new(ErrorCode::Io, "the folder is nested too deeply").with_detail("reason", "scan_limit")
+}
+
+/// Adds `path` to what a delete removes; refuses when that is more than one transaction holds.
+fn take(out: &mut Vec<String>, path: String) -> Result<(), CmdError> {
+    out.push(path);
+    if out.len() > DELETE_MAX_FILES { Err(too_many()) } else { Ok(()) }
+}
+
+/// Collects what a delete removes below `folder`: the pages the scan found and every file of a
+/// database folder (its rows included). Any other file is left alone and never read
+/// (file-format §4.4).
+fn files_below(ctx: &Ctx<'_>, known: &HashSet<&str>, folder: &str, out: &mut Vec<String>) -> Result<(), CmdError> {
+    let mut stack = vec![(folder.to_string(), 0usize, false)];
+    while let Some((dir, depth, in_database)) = stack.pop() {
+        let entries = ctx.list(&dir)?;
+        let database = in_database || entries.iter().any(|e| e.kind == EntryKind::File && e.name == DB_FILE);
+        for e in entries {
+            let path = format!("{dir}/{}", e.name);
+            match e.kind {
+                EntryKind::File if database || known.contains(path.as_str()) => take(out, path)?,
+                EntryKind::File | EntryKind::Other => {}
+                EntryKind::Dir if depth < 64 => stack.push((path, depth + 1, database)),
+                EntryKind::Dir => return Err(too_deep()),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Stages the removal of each page and of what lies below it; returns the ids removed.
+fn remove_subtrees(ctx: &mut Ctx<'_>, tree: &Tree, roots: &[&Page]) -> Result<Vec<String>, CmdError> {
+    let known: HashSet<&str> = tree.pages.iter().map(|p| p.path.as_str()).collect();
+    let mut files: Vec<String> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    for page in roots {
+        take(&mut files, page.path.clone())?;
+        ids.push(page.id.to_string());
+        for d in tree.descendants(page) {
+            ids.push(d.id.to_string());
+        }
+        files_below(ctx, &known, page.children_dir(), &mut files)?;
+    }
+    files.sort();
+    files.dedup();
+    ids.dedup();
+    if files.len() > DELETE_MAX_FILES {
+        return Err(too_many());
+    }
+    for f in &files {
+        ctx.remove(f);
+    }
+    Ok(ids)
+}
+
+fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let id = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let found = tree.find(id);
+    let page = match p.get("path").and_then(Value::as_str) {
+        Some(path) => {
+            if found.is_empty() {
+                return Err(CmdError::new(ErrorCode::NotFound, format!("no page {id}")).with_detail("field", "page"));
+            }
+            *found.iter().find(|c| c.path == path).ok_or_else(|| invalid("path", "not a copy of page"))?
+        }
+        None => {
+            let page = tree.one(id, Some("page"))?;
+            if !page.is_trashed() {
+                return Err(CmdError::disabled("page.delete", "not_trashed"));
+            }
+            page
+        }
+    };
+    let deleted = remove_subtrees(ctx, &tree, &[page])?;
+    // No attachments exist until US-L1-06.
+    Ok(json!({ "deleted": deleted, "removedAttachments": [] }))
+}
+
+fn empty_trash(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    let tree = scan(ctx)?;
+    // The outermost trashed pages: what lies below them goes with them.
+    let roots: Vec<&Page> = tree.pages.iter().filter(|pg| pg.is_trashed() && !tree.ancestors(pg).iter().any(|a| a.is_trashed())).collect();
+    let deleted = remove_subtrees(ctx, &tree, &roots)?;
+    Ok(json!({ "deleted": deleted }))
+}
+
+pub(crate) fn specs() -> [CommandSpec; 6] {
+    let spec = |id, label, location, params, run| CommandSpec { id, label, location, shortcut: None, params, mutates: true, enabled, run };
+    [
+        CommandSpec {
+            shortcut: Some("Mod+N"),
+            ..spec("page.create", "New page", "Page › New page", ParamsSchema(&CREATE_FIELDS), Handler::Apply(create))
+        },
+        spec("page.rename", "Rename page", "Page › Rename", ParamsSchema(&RENAME_FIELDS), Handler::Apply(rename)),
+        spec("page.trash", "Move page to trash", "Page › Move to trash", ParamsSchema(&PAGE_FIELD), Handler::Apply(trash)),
+        spec("page.restore", "Restore page", "Trash › Restore", ParamsSchema(&PAGE_FIELD), Handler::Apply(restore)),
+        spec("page.delete", "Delete page permanently", "Trash › Delete permanently", ParamsSchema(&DELETE_FIELDS), Handler::Apply(delete)),
+        spec("page.emptyTrash", "Empty trash", "Trash › Empty trash", ParamsSchema::NONE, Handler::Apply(empty_trash)),
+    ]
+}

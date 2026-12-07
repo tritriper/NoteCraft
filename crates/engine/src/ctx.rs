@@ -1,6 +1,9 @@
 //! What a command handler sees: reads that include its own staged changes, and staging.
 
+use notecraft_model::{Clock, Id, SystemClock};
+
 use crate::error::{CmdError, ErrorCode};
+use crate::files::{DirEntry, EntryKind};
 use crate::session::Session;
 
 /// A staged change: `Some(bytes)` writes, `None` removes.
@@ -36,6 +39,68 @@ impl<'a> Ctx<'a> {
             }
             None => Err(no_workspace()),
         }
+    }
+
+    /// The first `max` bytes of a file, seeing staged changes like `read`, without recording
+    /// what was seen (a scan reads many files it never changes).
+    pub fn peek(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, CmdError> {
+        let cut = |mut b: Vec<u8>| {
+            b.truncate(max);
+            b
+        };
+        if let Some((_, v)) = self.staged.iter().rev().find(|(p, _)| p == path) {
+            return Ok(v.clone().map(cut));
+        }
+        if let Some(v) = self.session.pending_read(path) {
+            return Ok(v.map(cut));
+        }
+        match self.session.files() {
+            Some(f) => Ok(f.read_head(path, max)?),
+            None => Err(no_workspace()),
+        }
+    }
+
+    /// The entries of a folder in name order, as they will be once this command (and, in a
+    /// batch, the commands before it) is committed: staged writes appear, staged removals vanish.
+    /// A folder that only a staged write implies is listed as a folder.
+    pub fn list(&self, folder: &str) -> Result<Vec<DirEntry>, CmdError> {
+        let mut entries = match self.session.files() {
+            Some(f) => f.list(folder)?,
+            None => return Err(no_workspace()),
+        };
+        let mut changes: Vec<(String, bool)> = self.session.pending_changes();
+        changes.extend(self.staged.iter().map(|(p, v)| (p.clone(), v.is_some())));
+        let prefix = format!("{folder}/");
+        for (path, written) in changes {
+            let Some(rest) = path.strip_prefix(&prefix) else { continue };
+            let (name, kind) = match rest.split_once('/') {
+                Some((dir, _)) => (dir, EntryKind::Dir),
+                None => (rest, EntryKind::File),
+            };
+            if name.is_empty() {
+                continue;
+            }
+            let at = entries.iter().position(|e| e.name == name);
+            match (written, kind, at) {
+                (true, _, None) => entries.push(DirEntry { name: name.to_string(), kind }),
+                (false, EntryKind::File, Some(i)) if entries.get(i).is_some_and(|e| e.kind == EntryKind::File) => {
+                    entries.remove(i);
+                }
+                _ => {}
+            }
+        }
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
+    }
+
+    /// The next id of the session.
+    pub fn new_id(&self) -> Result<Id, CmdError> {
+        self.session.next_id().map_err(|e| CmdError::new(ErrorCode::Io, e.to_string()).with_detail("reason", "id"))
+    }
+
+    /// Milliseconds since the Unix epoch now.
+    pub fn now_ms(&self) -> Result<u64, CmdError> {
+        SystemClock.now_ms().ok_or_else(|| CmdError::new(ErrorCode::Io, "no usable clock").with_detail("reason", "clock"))
     }
 
     /// Stages a write.

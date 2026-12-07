@@ -17,11 +17,39 @@ impl fmt::Display for FileError {
 
 impl std::error::Error for FileError {}
 
+/// What a folder entry is. Links and other special files are `Other` and never followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Other,
+}
+
+/// One entry of a folder: its name (not a path) and kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: EntryKind,
+}
+
 /// Workspace files. Paths are workspace-relative and `/`-separated. The implementation decides
 /// what a path may name and must refuse hostile ones.
 pub trait Files {
     /// The bytes of a file, or `None` when it does not exist.
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError>;
+    /// The first `max` bytes of a file, or `None` when it does not exist. The default reads the
+    /// whole file.
+    fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
+        Ok(self.read(path)?.map(|mut b| {
+            b.truncate(max);
+            b
+        }))
+    }
+    /// The entries of a folder, in name order; an absent folder is empty. The default has none,
+    /// so a port that cannot list shows an empty tree.
+    fn list(&self, _folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        Ok(Vec::new())
+    }
     /// Creates or replaces a file.
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError>;
     /// Removes a file; removing an absent file is not an error.
@@ -88,12 +116,37 @@ impl Files for DiskFiles {
         self.0.read(&rel(path)?).map_err(|e| file_error(path, &e))
     }
 
+    fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
+        self.0.read_head(&rel(path)?, max).map_err(|e| file_error(path, &e))
+    }
+
+    fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        let entries = self.0.list(&rel(folder)?).map_err(|e| file_error(folder, &e))?;
+        Ok(entries
+            .into_iter()
+            .map(|(name, kind)| DirEntry {
+                name,
+                kind: match kind {
+                    notecraft_store::EntryKind::File => EntryKind::File,
+                    notecraft_store::EntryKind::Dir => EntryKind::Dir,
+                    notecraft_store::EntryKind::Other => EntryKind::Other,
+                },
+            })
+            .collect())
+    }
+
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
         self.0.write(&rel(path)?, bytes).map_err(|e| file_error(path, &e))
     }
 
     fn remove(&mut self, path: &str) -> Result<(), FileError> {
-        self.0.remove(&rel(path)?).map_err(|e| file_error(path, &e))
+        let target = rel(path)?;
+        self.0.remove(&target).map_err(|e| file_error(path, &e))?;
+        // A child folder is removed when it becomes empty (file-format §2.0); `pages/` stays.
+        if let Ok(floor) = notecraft_store::RelPath::parse(crate::pages::ROOT) {
+            self.0.prune_empty_dirs(&target, &floor);
+        }
+        Ok(())
     }
 
     fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {

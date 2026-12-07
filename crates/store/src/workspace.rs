@@ -16,6 +16,10 @@ use crate::path::RelPath;
 use crate::project::{Project, is_workspace_dir};
 use crate::sweep::{self, Swept};
 
+/// The most `read` returns: a page file of 10 MiB (file-format §10) with a front matter of 64 KiB and room
+/// for a hand edit. Bigger files are refused without being read.
+pub const FILE_MAX_BYTES: u64 = 10 * 1024 * 1024 + 128 * 1024;
+
 /// The manifest's file name.
 pub const MANIFEST: &str = "workspace.json";
 
@@ -23,6 +27,14 @@ const GITIGNORE: &str = ".cache/\n.local/\n";
 const GITATTRIBUTES: &str = "*.md text eol=lf\n*.json text eol=lf\n";
 /// Folders `create` makes. Git keeps no empty folders, so `open` tolerates any of them missing.
 const FOLDERS: [&str; 2] = ["pages", "attachments"];
+
+/// What a folder entry is (`Workspace::list`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Other,
+}
 
 /// How to open a workspace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -205,13 +217,13 @@ impl Workspace {
         let full = self.confined(path)?;
         match fs::metadata(&full) {
             Ok(m) if m.is_file() => {
-                if m.len() > MANIFEST_MAX_BYTES {
+                if m.len() > FILE_MAX_BYTES {
                     return Err(StoreError::Io { path: path.as_str().to_string(), message: "file too large".to_string() });
                 }
                 let mut bytes = Vec::new();
                 let file = fs::File::open(&full).map_err(|e| io_error(&full, &e))?;
-                file.take(MANIFEST_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| io_error(&full, &e))?;
-                if bytes.len() as u64 > MANIFEST_MAX_BYTES {
+                file.take(FILE_MAX_BYTES + 1).read_to_end(&mut bytes).map_err(|e| io_error(&full, &e))?;
+                if bytes.len() as u64 > FILE_MAX_BYTES {
                     return Err(StoreError::Io { path: path.as_str().to_string(), message: "file too large".to_string() });
                 }
                 Ok(Some(bytes))
@@ -220,6 +232,51 @@ impl Workspace {
             Err(e) if is_absent(&e) => Ok(None),
             Err(e) => Err(io_error(&full, &e)),
         }
+    }
+
+    /// The first `max` bytes of a regular file, or `None` when it does not exist.
+    pub fn read_head(&self, path: &RelPath, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        let full = self.confined(path)?;
+        match fs::metadata(&full) {
+            Ok(m) if m.is_file() => {
+                let mut bytes = Vec::new();
+                let file = fs::File::open(&full).map_err(|e| io_error(&full, &e))?;
+                file.take(u64::try_from(max).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(|e| io_error(&full, &e))?;
+                Ok(Some(bytes))
+            }
+            Ok(_) => Err(StoreError::Io { path: path.as_str().to_string(), message: "not a regular file".to_string() }),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_error(&full, &e)),
+        }
+    }
+
+    /// The entries of a folder, in name order: files, folders, and everything else (links,
+    /// devices) as `Other`; links are never followed. An absent folder is empty. Names that are
+    /// not UTF-8 are left out. At most 100,000 entries, else an error.
+    pub fn list(&self, folder: &RelPath) -> Result<Vec<(String, EntryKind)>, StoreError> {
+        const MAX_ENTRIES: usize = 100_000;
+        let full = self.confined(folder)?;
+        let rd = match fs::read_dir(&full) {
+            Ok(rd) => rd,
+            Err(e) if is_absent(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(io_error(&full, &e)),
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| io_error(&full, &e))?;
+            if out.len() >= MAX_ENTRIES {
+                return Err(StoreError::Io { path: clip(folder.as_str()), message: "too many entries in a folder".to_string() });
+            }
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_file() => EntryKind::File,
+                Ok(t) if t.is_dir() => EntryKind::Dir,
+                _ => EntryKind::Other,
+            };
+            out.push((name, kind));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 
     /// Creates or replaces a file atomically, creating the parent folders it needs.
@@ -246,6 +303,31 @@ impl Workspace {
             }
             Err(e) if is_absent(&e) => Ok(()),
             Err(e) => Err(io_error(&full, &e)),
+        }
+    }
+
+    /// Removes the folders above `path` that are empty, nearest first, and stops at the first
+    /// one that is not, or at `floor` (which is never removed). Best effort: a folder that
+    /// cannot be removed ends the walk without an error.
+    pub fn prune_empty_dirs(&self, path: &RelPath, floor: &RelPath) {
+        if self.writable(path).is_err() {
+            return;
+        }
+        let floor_prefix = format!("{}/", floor.as_str());
+        let mut at = path.as_str();
+        while let Some((parent, _)) = at.rsplit_once('/') {
+            if !parent.starts_with(&floor_prefix) {
+                return;
+            }
+            let Ok(rel) = RelPath::parse(parent) else { return };
+            let Ok(full) = self.confined(&rel) else { return };
+            if fs::remove_dir(&full).is_err() {
+                return;
+            }
+            if let Some(up) = full.parent() {
+                let _ = craft_atomic::AtomicFs::sync_dir(&craft_atomic::RealFs, up);
+            }
+            at = parent;
         }
     }
 

@@ -30,4 +30,4 @@ pub use manifest::{FormatCheck, MANIFEST_MAX_BYTES, Manifest, format_created};
 pub use path::RelPath;
 pub use project::{DEFAULT_NAME, Project, WORKSPACE_DIR};
 pub use sweep::Swept;
-pub use workspace::{MANIFEST, OpenMode, ReadOnlyReason, Workspace};
+pub use workspace::{EntryKind, FILE_MAX_BYTES, MANIFEST, OpenMode, ReadOnlyReason, Workspace};

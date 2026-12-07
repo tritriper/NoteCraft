@@ -43,6 +43,9 @@ fn params_for(id: &str) -> Value {
         "test.writeFiles" => writes(&[("pages/a.md", "x")]),
         "edit.undo" | "edit.redo" | "test.panics" => json!({}),
         "test.appendLine" => json!({ "path": "pages/a.md", "line": "x" }),
+        "page.create" | "page.emptyTrash" => json!({}),
+        "page.rename" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "title": "x" }),
+        "page.trash" | "page.restore" | "page.delete" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN" }),
         // `go` names a folder that exists, so a handler that ran by mistake would not block.
         "test.hold" => {
             let tmp = std::env::temp_dir();

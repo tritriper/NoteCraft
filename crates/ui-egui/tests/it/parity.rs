@@ -7,7 +7,7 @@ use notecraft_ui_egui::{NotecraftApp, UI_CREATE_WORKSPACE, UI_SCREENSHOT, covera
 
 /// Covered catalog rows over both surfaces. The story that covers more rows raises it in the same
 /// change (SPEC §13); lowering it is never the fix for a failure.
-const COVERED_FLOOR: usize = 6;
+const COVERED_FLOOR: usize = 8;
 
 // AT-L0-13-c
 #[test]

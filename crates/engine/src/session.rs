@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use notecraft_model::{GenError, IdGen};
+use notecraft_model::{GenError, Id, IdGen};
 use notecraft_store::{LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
 use serde_json::{Map, Value, json};
 
@@ -25,7 +25,7 @@ pub struct Session {
     registry: Registry,
     files: Option<Box<dyn Files>>,
     history: History,
-    ids: IdGen,
+    ids: RefCell<IdGen>,
     workspace: Option<notecraft_store::Workspace>,
     roots: Option<Roots>,
     /// Whether the open workspace lies inside the write root (always true without roots).
@@ -55,7 +55,7 @@ impl Session {
             registry,
             files: None,
             history: History::default(),
-            ids: IdGen::new(),
+            ids: RefCell::new(IdGen::new()),
             workspace: None,
             roots: None,
             writable: true,
@@ -124,8 +124,22 @@ impl Session {
         self.roots.as_ref()
     }
 
-    pub(crate) fn ids_mut(&mut self) -> &mut IdGen {
-        &mut self.ids
+    /// The next id from the session's generator (ids increase within one session).
+    pub(crate) fn next_id(&self) -> Result<Id, GenError> {
+        self.ids.borrow_mut().generate()
+    }
+
+    /// Whether the session can read files (an open workspace, or a port given to `with_files`).
+    pub(crate) fn has_files(&self) -> bool {
+        self.files.is_some()
+    }
+
+    /// What a running batch has staged so far, per path (`true`: written, `false`: removed).
+    pub(crate) fn pending_changes(&self) -> Vec<(String, bool)> {
+        match &self.pending {
+            Some(p) => p.order.iter().filter_map(|path| p.latest.get(path).map(|v| (path.clone(), v.is_some()))).collect(),
+            None => Vec::new(),
+        }
     }
 
     /// Swaps in the new workspace state with one assignment each, and clears the history.
@@ -437,7 +451,7 @@ impl Session {
             return Ok(Vec::new());
         }
         if plan.len() >= 2 && files.journaled() {
-            let txid = self.ids.generate().map_err(id_error)?.to_string();
+            let txid = self.ids.get_mut().generate().map_err(id_error)?.to_string();
             let mut tx = Tx::new(txid, command, plan);
             let error = match catch_unwind(AssertUnwindSafe(|| tx.run(&mut *files))) {
                 Ok(Ok(cleared)) => {
@@ -450,7 +464,7 @@ impl Session {
                 Ok(Err(e)) => e,
                 Err(_) => CmdError::internal(),
             };
-            let ids = &mut self.ids;
+            let ids = self.ids.get_mut();
             let (error, pending) =
                 catch_unwind(AssertUnwindSafe(|| tx.fail(&mut *files, ids, error))).unwrap_or_else(|_| (CmdError::internal(), true));
             if pending {

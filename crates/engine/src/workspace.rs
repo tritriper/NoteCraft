@@ -94,7 +94,7 @@ fn create(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
     };
     let project = Project::new(dir);
     check_roots(session, &project, true)?;
-    let id = session.ids_mut().generate().map_err(id_error)?;
+    let id = session.next_id().map_err(id_error)?;
     let model = Model { id, name, created: format_created(id.timestamp_ms()), settings: Settings::default() };
     let workspace = Workspace::create(&project, model).map_err(store_error)?;
     let writable = writable(session, workspace.dir());

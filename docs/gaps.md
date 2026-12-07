@@ -51,8 +51,7 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
   read-only `noLock`; still open: `host` is `null` in L0, one-try open when the lock is busy, `noLock` for every lock failure at open; see ADR 0008).
 - **Done (US-L0-05):** `notecraft commands [--json] [--query]` and `notecraft run <id> --workspace DIR`
   with exit codes 0/1/2, ASCII JSON, confinement to the workspace folder
-  ([ADR 0009](adr/0009-cli-run-surface.md)). **Still open there:** `run --script` (stdout for several
-  results and the exit code of a failed step are unspecified), `mcp` (US-L0-06), the
+  ([ADR 0009](adr/0009-cli-run-surface.md)). **Still open there:** `mcp` (US-L0-06), the
   desktop app with no argument (US-L0-07 built it as `notecraft app`; no argument stays a usage error, ADR 0013). No shipped command writes a file yet, so AT-L0-05-a runs with
   `workspace.create`/`workspace.info` and a fixture command; US-L1-01 re-runs it with `page.create` on
   the built binary.
@@ -68,7 +67,8 @@ Kinds: **F** feature · **U** UI/UX · **FF** file format · **A** agent interfa
 
 ## M1 — Pages, core (L1a)
 
-### 2. No pages, blocks, links or search (F, FF, U)
+### 2. No blocks, links or search; the window shows no pages (F, FF, U)
+- **Done (US-L1-01):** `page.create`, `page.rename`, `page.trash`, `page.restore`, `page.delete`, `page.emptyTrash`, `run --script`, engine `Kind::Id`, short ids, slugs, minimal order keys and a front-matter subset ([ADR 0014](adr/0014-pages-on-disk.md)). **Still open there:** the window's page list and `ui.trash` (US-L1-24, G2-12/13; so F-PG-03 is not covered yet), `trashRetentionDays` auto-purge (read and ignored), `pathTooLong` (G2-19), short ids as parameters (G2-81), mentions in `page.rename` (`updatedMentions` is `[]`), attachments in `page.delete` (`removedAttachments` is `[]`), repair of equal or unusable order keys (US-L1-02, G2-15), and an index instead of a scan per command; no bound on the total bytes a delete or emptyTrash keeps in history and journal (the before-bytes are kept for undo; a cap is planned).
 - **Missing:** the folder tree of pages, the block editor, links and backlinks, search, lossless
   Markdown, pages through MCP, the application shell and keymap.
 - **Stories:** see [roadmap.md](roadmap.md#m1--l1a-pages-core).

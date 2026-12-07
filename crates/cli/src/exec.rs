@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use notecraft_engine::{CmdError, ErrorCode, Handler, Lifecycle, Process, Roots, Session};
 use serde_json::{Value, json};
 
-use crate::args::{self, APP_HELP, COMMANDS_HELP, MAIN_HELP, MCP_HELP, McpArgs, ParamsSource, Parsed, RUN_HELP, RunArgs, Topic, Usage};
+use crate::args::{self, APP_HELP, COMMANDS_HELP, MAIN_HELP, MCP_HELP, McpArgs, ParamsSource, Parsed, RUN_HELP, RunArgs, ScriptArgs, Topic, Usage};
 use crate::output::{ascii_json, safe_text, write_error, write_stdout};
 use crate::{Config, EXIT_FAILED, EXIT_OK, EXIT_USAGE, params};
 
@@ -60,6 +60,7 @@ pub fn invoke(config: Config, args: &[OsString], stdout: &mut dyn Write, stderr:
             }
         }
         Ok(Parsed::Mcp(mcp)) => serve_mcp(config, &mcp, stdout, stderr),
+        Ok(Parsed::Script(script)) => run_script(&config, &script, stdout, stderr),
         Ok(Parsed::Run(run)) => match execute(config, &run) {
             Outcome::Usage(usage) => usage_exit(stderr, &usage),
             Outcome::Failed(error) => {
@@ -195,6 +196,31 @@ fn is_dir(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// Steps (e) and (f) of ADR 0009 #4: the roots, then a session confined to them.
+fn new_session(config: &Config, workspace: &str, read_root: Option<&Path>, write_root: Option<&Path>) -> Result<Session, Outcome> {
+    for root in [read_root, write_root].into_iter().flatten() {
+        if !is_dir(root) {
+            return Err(Outcome::Usage(Usage(format!("{} is not an existing folder", safe_text(&root.to_string_lossy())))));
+        }
+    }
+    let workspace_dir = PathBuf::from(workspace);
+    let defaulted = read_root.is_none() || write_root.is_none();
+    if defaulted && let Err(e) = std::fs::metadata(&workspace_dir) {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        if matches!(e.kind(), NotFound | NotADirectory) {
+            let error =
+                CmdError::new(ErrorCode::NotFound, format!("{}: no such folder", safe_text(workspace))).with_detail("path", safe_text(workspace));
+            return Err(failed(&error));
+        }
+    }
+    let roots = Roots::new(read_root.unwrap_or(&workspace_dir), write_root.unwrap_or(&workspace_dir)).map_err(|e| failed(&e))?;
+    let mut session = Session::new(config.registry.clone());
+    session.set_roots(Some(roots));
+    session.set_process(Process::Cli);
+    session.set_lock_wait(config.lock_wait);
+    Ok(session)
+}
+
 fn execute(config: Config, run: &RunArgs) -> Outcome {
     // (b) the params, before anything else is looked at.
     let parsed = match &run.params {
@@ -238,33 +264,11 @@ fn execute(config: Config, run: &RunArgs) -> Outcome {
             safe_text(&run.workspace)
         )));
     }
-    // (e) the roots.
-    for root in [&run.read_root, &run.write_root].into_iter().flatten() {
-        if !is_dir(root) {
-            return Outcome::Usage(Usage(format!("{} is not an existing folder", safe_text(&root.to_string_lossy()))));
-        }
-    }
-    let workspace = PathBuf::from(&run.workspace);
-    let defaulted = run.read_root.is_none() || run.write_root.is_none();
-    if defaulted && let Err(e) = std::fs::metadata(&workspace) {
-        use std::io::ErrorKind::{NotADirectory, NotFound};
-        if matches!(e.kind(), NotFound | NotADirectory) {
-            let error = CmdError::new(ErrorCode::NotFound, format!("{}: no such folder", safe_text(&run.workspace)))
-                .with_detail("path", safe_text(&run.workspace));
-            return failed(&error);
-        }
-    }
-    let read = run.read_root.as_deref().unwrap_or(&workspace);
-    let write = run.write_root.as_deref().unwrap_or(&workspace);
-    let roots = match Roots::new(read, write) {
-        Ok(r) => r,
-        Err(e) => return failed(&e),
+    // (e) the roots and (f) the session.
+    let mut session = match new_session(&config, &run.workspace, run.read_root.as_deref(), run.write_root.as_deref()) {
+        Ok(session) => session,
+        Err(outcome) => return outcome,
     };
-    // (f) the session.
-    let mut session = Session::new(config.registry.clone());
-    session.set_roots(Some(roots));
-    session.set_process(Process::Cli);
-    session.set_lock_wait(config.lock_wait);
     // (g) the implicit open.
     let mut warnings = Vec::new();
     if !matches!(spec.run, Handler::Lifecycle(Lifecycle::Create | Lifecycle::Open)) {
@@ -306,4 +310,97 @@ fn open_warnings(opened: &Value) -> Vec<String> {
         lines.push(format!("notice: {}", safe_text(notice)));
     }
     lines
+}
+
+/// A script after the pre-check: each step's command id and params.
+type Steps = Vec<(String, Value)>;
+
+/// Parses the script and checks every step (commands.md 9.1.1): the shape, that each command
+/// exists, that it is not a workspace lifecycle command, and its params schema.
+fn load_script(config: &Config, file: &Path) -> Result<Steps, Usage> {
+    let value = params::from_script(file).map_err(Usage)?;
+    let Some(top) = value.as_object() else { return Err(Usage("the script must be an object with a \"commands\" array".to_string())) };
+    if let Some(extra) = top.keys().find(|k| *k != "commands") {
+        return Err(Usage(format!("the script has an unknown field {}", safe_text(extra))));
+    }
+    let Some(commands) = top.get("commands").and_then(Value::as_array) else {
+        return Err(Usage("the script needs a \"commands\" array".to_string()));
+    };
+    if commands.len() > 10_000 {
+        return Err(Usage("the script has more than 10,000 steps".to_string()));
+    }
+    let mut steps = Vec::with_capacity(commands.len());
+    for (i, step) in commands.iter().enumerate() {
+        let n = i + 1;
+        let Some(map) = step.as_object() else { return Err(Usage(format!("step {n}: must be an object with \"command\" and \"params\""))) };
+        if let Some(extra) = map.keys().find(|k| *k != "command" && *k != "params") {
+            return Err(Usage(format!("step {n}: unknown field {}", safe_text(extra))));
+        }
+        let Some(id) = map.get("command").and_then(Value::as_str) else {
+            return Err(Usage(format!("step {n}: needs a \"command\" id (a string)")));
+        };
+        let Some(spec) = config.registry.get(id).copied() else {
+            return Err(Usage(format!("step {n}: unknown command {}", safe_text(id))));
+        };
+        if matches!(spec.run, Handler::Lifecycle(_)) {
+            return Err(Usage(format!("step {n}: {} cannot run in a script; --workspace opens the workspace", safe_text(id))));
+        }
+        let params = map.get("params").cloned().unwrap_or_else(|| json!({}));
+        if let Err(e) = spec.params.validate(&params) {
+            return Err(Usage(format!("step {n}: {}", safe_text(&e.message))));
+        }
+        steps.push((id.to_string(), params));
+    }
+    Ok(steps)
+}
+
+/// `run --script`: pre-check, open the workspace, run the steps one by one (commands.md 9.1.1).
+fn run_script(config: &Config, script: &ScriptArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
+    let steps = match load_script(config, &script.script) {
+        Ok(steps) => steps,
+        Err(usage) => return usage_exit(stderr, &usage),
+    };
+    let mut session = match new_session(config, &script.workspace, script.read_root.as_deref(), script.write_root.as_deref()) {
+        Ok(session) => session,
+        Err(Outcome::Usage(usage)) => return usage_exit(stderr, &usage),
+        Err(Outcome::Failed(error)) => {
+            write_error(stderr, &error);
+            return EXIT_FAILED;
+        }
+        Err(Outcome::Done { .. }) => return EXIT_FAILED,
+    };
+    let warnings = match session.run("workspace.open", &json!({ "path": script.workspace })) {
+        Ok(opened) => open_warnings(&opened),
+        Err(e) => {
+            write_error(stderr, &error_json(&e));
+            return EXIT_FAILED;
+        }
+    };
+    let mut results: Vec<Value> = Vec::with_capacity(steps.len());
+    for (i, (id, params)) in steps.iter().enumerate() {
+        match session.run(id, params) {
+            Ok(result) => results.push(result),
+            Err(e) => {
+                let error = e.with_detail("step", (i + 1) as u64).with_detail("command", id.as_str());
+                let code = print_text(stdout, stderr, &format!("{}\n", ascii_json(&json!({ "results": results, "failedStep": i + 1 }))));
+                write_error(stderr, &error_json(&error));
+                return if code == EXIT_OK { EXIT_FAILED } else { code };
+            }
+        }
+    }
+    let code = print_text(stdout, stderr, &format!("{}\n", ascii_json(&json!({ "results": results }))));
+    if code == EXIT_OK {
+        for line in warnings {
+            let _ = writeln!(stderr, "notecraft: warning: {line}");
+        }
+        let _ = stderr.flush();
+    }
+    code
+}
+
+/// The error object of `e`, long strings clipped.
+fn error_json(e: &CmdError) -> Value {
+    let mut error = e.to_json();
+    clip_strings(&mut error);
+    error
 }
