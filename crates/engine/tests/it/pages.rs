@@ -94,7 +94,7 @@ fn rev_of(text: &str) -> String {
     digest(text.as_bytes())[..10].to_string()
 }
 
-const HAND_ID: &str = "01JDX3Q5A0Z9V8K3F9X2AB";
+const HAND_ID: &str = "01JDX3Q5A0Z9V8K3F9X2AB0000";
 
 // AT-L1-01-a
 #[test]
@@ -427,7 +427,15 @@ fn page_create_names_missing_parents_and_siblings_and_rename_checks_the_revision
 #[test]
 fn err_invalid_id_param_is_invalid_params() {
     let mut w = W::new();
-    for bad in ["", "abc", "01JDX3Q5A0Z9V8K3F9X2A", "01JDX3Q5A0Z9V8K3F9X2ABC", "ILOU0000000000000000000000", "81JDX3Q5A0Z9V8K3F9X2AB", "é1JDX3Q5A0Z9V8K3F9X2AB"] {
+    for bad in [
+        "",
+        "abc",
+        "01JDX3Q5A0Z9V8K3F9X2A",
+        "01JDX3Q5A0Z9V8K3F9X2ABC",
+        "ILOU0000000000000000000000",
+        "81JDX3Q5A0Z9V8K3F9X2AB",
+        "é1JDX3Q5A0Z9V8K3F9X2AB",
+    ] {
         for (id, params) in [
             ("page.rename", json!({ "page": bad, "title": "x" })),
             ("page.trash", json!({ "page": bad })),
@@ -498,13 +506,19 @@ fn a_batch_can_create_a_parent_and_its_child_and_is_one_undo_step() {
     let pages = w.pages();
     assert_eq!(pages.len(), 2);
     // A later command in the same batch finds what an earlier one staged.
-    let batch = w
-        .s
-        .batch(&[("page.create".to_string(), json!({ "title": "R", "after": first })), ("page.create".to_string(), json!({ "title": "S", "parent": parent }))]);
+    let batch = w.s.batch(&[
+        ("page.create".to_string(), json!({ "title": "R", "after": first })),
+        ("page.create".to_string(), json!({ "title": "S", "parent": parent })),
+    ]);
     let e = batch.expect_err("the second command names a parent that does not exist");
     assert_eq!(e.code.as_str(), "not_found");
     assert_eq!(w.pages(), pages, "all or nothing");
-    let ok = w.s.batch(&[("page.create".to_string(), json!({ "title": "R", "after": first })), ("page.rename".to_string(), json!({ "page": second, "title": "Q2" }))]).unwrap();
+    let ok =
+        w.s.batch(&[
+            ("page.create".to_string(), json!({ "title": "R", "after": first })),
+            ("page.rename".to_string(), json!({ "page": second, "title": "Q2" })),
+        ])
+        .unwrap();
     assert_eq!(ok.len(), 2);
     assert_eq!(w.pages().len(), 3);
     assert_eq!(w.ok("edit.undo", json!({}))["undone"], json!("batch"));

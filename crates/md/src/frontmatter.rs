@@ -1,0 +1,455 @@
+//! A minimal front-matter reader and line-level writer for the system keys of a page
+//! (file-format §4.1: `id`, `title`, `order`, `icon`, `created`, `trashed`), ADR 0014.
+//!
+//! It is not a YAML parser. It finds the top-level `key: value` lines between the two `---`
+//! fences, reads the six system keys when their value is a plain, single- or double-quoted
+//! scalar, and changes the file one key at a time: the key's own lines are replaced, added at
+//! their canonical place or removed, and every other byte (unknown keys, comments, the line
+//! endings, the body) stays as it was. Everything is bounded: a front matter over 64 KiB is
+//! refused (file-format §10). US-L1-11 extends this (lists, other values) in the same module.
+
+/// The longest front matter read or written, in bytes (file-format §10).
+pub const MAX_BYTES: usize = 64 * 1024;
+
+/// The system keys in canonical order (file-format §4.1).
+pub const SYSTEM_KEYS: [&str; 6] = ["id", "title", "order", "icon", "created", "trashed"];
+
+/// Why a file's front matter cannot be used.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FrontMatterError {
+    /// The file does not start with a `---` line, or the closing fence is missing.
+    Missing,
+    /// The closing fence is further than 64 KiB from the start.
+    TooLarge,
+}
+
+impl std::fmt::Display for FrontMatterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FrontMatterError::Missing => f.write_str("the file has no front matter"),
+            FrontMatterError::TooLarge => f.write_str("the front matter is larger than 64 KiB"),
+        }
+    }
+}
+
+impl std::error::Error for FrontMatterError {}
+
+/// The values of the system keys, unquoted. A key that is absent or whose value is not a scalar
+/// this reader understands is `None`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Meta {
+    pub id: Option<String>,
+    pub title: Option<String>,
+    pub order: Option<String>,
+    pub icon: Option<String>,
+    pub created: Option<String>,
+    pub trashed: Option<String>,
+}
+
+/// One line of the file: its text without the terminator, and the terminator.
+struct Line<'a> {
+    text: &'a str,
+    eol: &'a str,
+}
+
+/// The front matter of a file, as lines.
+struct Parsed<'a> {
+    /// Lines between the fences.
+    lines: Vec<Line<'a>>,
+    /// Byte offset of each of `lines` in the file.
+    starts: Vec<usize>,
+    /// Byte offset of the first line after the opening fence (also where `lines` start).
+    first: usize,
+    /// Byte offset of the closing fence line.
+    close: usize,
+    /// The terminator of the opening fence.
+    eol: &'a str,
+}
+
+fn split_line(s: &str) -> (&str, &str) {
+    match s.find('\n') {
+        Some(i) => {
+            let (head, _) = s.split_at(i + 1);
+            let text = head.strip_suffix("\r\n").or_else(|| head.strip_suffix('\n')).unwrap_or(head);
+            (text, head.get(text.len()..).unwrap_or(""))
+        }
+        None => (s, ""),
+    }
+}
+
+fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
+    let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let rest = text.get(bom..).unwrap_or("");
+    let (open, eol) = split_line(rest);
+    if open.trim_end() != "---" || eol.is_empty() {
+        return Err(FrontMatterError::Missing);
+    }
+    let first = bom + open.len() + eol.len();
+    let mut at = first;
+    let mut lines = Vec::new();
+    let mut starts = Vec::new();
+    loop {
+        if at - bom > MAX_BYTES {
+            return Err(FrontMatterError::TooLarge);
+        }
+        let Some(tail) = text.get(at..).filter(|t| !t.is_empty()) else { return Err(FrontMatterError::Missing) };
+        let (line, line_eol) = split_line(tail);
+        if line.trim_end() == "---" || line.trim_end() == "..." {
+            return Ok(Parsed { lines, starts, first, close: at, eol });
+        }
+        starts.push(at);
+        lines.push(Line { text: line, eol: line_eol });
+        at += line.len() + line_eol.len();
+    }
+}
+
+/// The key of a top-level `key: value` line (plain or quoted key), if it is one.
+fn key_of(line: &str) -> Option<&str> {
+    let first = line.chars().next()?;
+    if first.is_whitespace() || first == '#' || first == '-' {
+        return None;
+    }
+    let colon = line.find(':')?;
+    let (key, after) = (line.get(..colon)?, line.get(colon + 1..)?);
+    if !(after.is_empty() || after.starts_with(' ') || after.starts_with('\t')) {
+        return None;
+    }
+    let key = key.trim_end();
+    let unquoted =
+        key.strip_prefix('"').and_then(|k| k.strip_suffix('"')).or_else(|| key.strip_prefix('\'').and_then(|k| k.strip_suffix('\''))).unwrap_or(key);
+    Some(unquoted)
+}
+
+/// Whether `line` continues the entry above it.
+fn continues(line: &str) -> bool {
+    line.starts_with(' ') || line.starts_with('\t') || line == "-" || line.starts_with("- ")
+}
+
+/// The index range of the lines of entry `key` (its line and its continuation lines).
+fn entry(p: &Parsed<'_>, key: &str) -> Option<std::ops::Range<usize>> {
+    let start = p.lines.iter().position(|l| key_of(l.text) == Some(key))?;
+    let mut end = start + 1;
+    while p.lines.get(end).is_some_and(|l| continues(l.text)) {
+        end += 1;
+    }
+    Some(start..end)
+}
+
+/// The value text after `key:` on the entry's first line, with a trailing comment of a plain
+/// scalar removed.
+fn scalar_text(line: &str) -> Option<String> {
+    let colon = line.find(':')?;
+    let value = line.get(colon + 1..)?.trim();
+    if value.is_empty() {
+        return Some(String::new());
+    }
+    if let Some(inner) = value.strip_prefix('"') {
+        return unescape_double(inner);
+    }
+    if let Some(inner) = value.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    return Some(out);
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return None;
+    }
+    if value.starts_with(['|', '>', '[', '{', '&', '*', '!']) {
+        return None;
+    }
+    let cut = value.find(" #").unwrap_or(value.len());
+    Some(value.get(..cut)?.trim_end().to_string())
+}
+
+/// The text of a double-quoted scalar after its opening quote; `None` when it is not closed or
+/// has an escape this reader does not know.
+fn unescape_double(inner: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                '0' => out.push('\0'),
+                'x' => out.push(hex(&mut chars, 2)?),
+                'u' => out.push(hex(&mut chars, 4)?),
+                _ => return None,
+            },
+            c => out.push(c),
+        }
+    }
+    None
+}
+
+fn hex(chars: &mut std::str::Chars<'_>, n: usize) -> Option<char> {
+    let mut v = 0u32;
+    for _ in 0..n {
+        v = v * 16 + chars.next()?.to_digit(16)?;
+    }
+    char::from_u32(v)
+}
+
+/// Reads the system keys. `Err(Missing)` when the file has no front matter.
+pub fn read_meta(text: &str) -> Result<Meta, FrontMatterError> {
+    let p = parse(text)?;
+    let get = |key: &str| entry(&p, key).and_then(|r| p.lines.get(r.start)).and_then(|l| scalar_text(l.text));
+    Ok(Meta { id: get("id"), title: get("title"), order: get("order"), icon: get("icon"), created: get("created"), trashed: get("trashed") })
+}
+
+/// Whether the file holds Git conflict markers: a line starting `<<<<<<<` and, later, one
+/// starting `>>>>>>>` (file-format §11).
+pub fn has_conflict_markers(text: &str) -> bool {
+    let mut open = false;
+    for line in text.lines() {
+        if line.starts_with("<<<<<<<") {
+            open = true;
+        } else if open && line.starts_with(">>>>>>>") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The text of `value` as a YAML scalar: plain when that is safe, else double-quoted.
+pub fn scalar(value: &str) -> String {
+    if is_plain(value) {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FEFF}') => {
+                let n = u32::from(c);
+                if n <= 0xFF {
+                    out.push_str(&format!("\\x{n:02X}"));
+                } else {
+                    out.push_str(&format!("\\u{n:04X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_plain(v: &str) -> bool {
+    let Some(first) = v.chars().next() else { return false };
+    if v.trim() != v || v.ends_with(':') || v.contains(": ") || v.contains(" #") {
+        return false;
+    }
+    if "-?:,[]{}#&*!|>'\"%@`".contains(first) {
+        return false;
+    }
+    if v.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{FEFF}')) {
+        return false;
+    }
+    let lower = v.to_ascii_lowercase();
+    if matches!(lower.as_str(), "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n" | "null" | "~") {
+        return false;
+    }
+    let numeric_start = first.is_ascii_digit() || (".+-".contains(first) && v.chars().nth(1).is_some_and(|c| c.is_ascii_digit()));
+    !(numeric_start && !v.contains(char::is_whitespace))
+}
+
+/// Why a key could not be set.
+pub type SetError = FrontMatterError;
+
+/// Sets (`Some(value)`: the text after `key: `, already a scalar) or removes (`None`) one system
+/// key and returns the new file text. The key's own lines are replaced; a new key goes after the
+/// last present key that comes before it in canonical order (or first); nothing else changes.
+pub fn set_key(text: &str, key: &str, value: Option<&str>) -> Result<String, SetError> {
+    let p = parse(text)?;
+    let mut out = String::with_capacity(text.len() + 64);
+    let line_at = |i: usize| p.starts.get(i).copied().unwrap_or(p.close);
+    match (entry(&p, key), value) {
+        (Some(r), Some(v)) => {
+            let eol = p.lines.get(r.start).map_or(p.eol, |l| if l.eol.is_empty() { p.eol } else { l.eol });
+            out.push_str(text.get(..line_at(r.start)).unwrap_or(""));
+            out.push_str(&format!("{key}: {v}{eol}"));
+            out.push_str(text.get(line_at(r.end)..).unwrap_or(""));
+        }
+        (Some(r), None) => {
+            out.push_str(text.get(..line_at(r.start)).unwrap_or(""));
+            out.push_str(text.get(line_at(r.end)..).unwrap_or(""));
+        }
+        (None, Some(v)) => {
+            let rank = SYSTEM_KEYS.iter().position(|k| *k == key).unwrap_or(SYSTEM_KEYS.len());
+            let after = SYSTEM_KEYS.iter().take(rank).rev().find_map(|k| entry(&p, k)).map_or(p.first, |r| line_at(r.end));
+            out.push_str(text.get(..after).unwrap_or(""));
+            out.push_str(&format!("{key}: {v}{}", p.eol));
+            out.push_str(text.get(after..).unwrap_or(""));
+        }
+        (None, None) => return Ok(text.to_string()),
+    }
+    if out.len() > text.len() + MAX_BYTES {
+        return Err(FrontMatterError::TooLarge);
+    }
+    parse(&out)?;
+    Ok(out)
+}
+
+/// The text of a new page: the system keys that are `Some`, in canonical order, then the body.
+/// `body` is written after one blank line, with LF line endings and exactly one final newline;
+/// an empty body writes only the front matter.
+pub fn new_page(meta: &Meta, body: &str) -> String {
+    let mut out = String::from("---\n");
+    let pairs = [
+        ("id", &meta.id),
+        ("title", &meta.title),
+        ("order", &meta.order),
+        ("icon", &meta.icon),
+        ("created", &meta.created),
+        ("trashed", &meta.trashed),
+    ];
+    for (key, value) in pairs {
+        if let Some(v) = value {
+            // Timestamps and ids are written as they are: they are plain by construction.
+            let text = if matches!(key, "id" | "created" | "trashed") { v.clone() } else { scalar(v) };
+            out.push_str(&format!("{key}: {text}\n"));
+        }
+    }
+    out.push_str("---\n");
+    let body = body.strip_prefix('\u{FEFF}').unwrap_or(body).replace("\r\n", "\n").replace('\r', "\n");
+    let body = body.trim_matches('\n');
+    if !body.is_empty() {
+        out.push('\n');
+        out.push_str(body);
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: Film brief\norder: a1\n# note\ntags: [a, b]\nnotes:\n  - one\n  - two\ncreated: 2026-11-25T10:14:03Z\n---\n\n## Body\n";
+
+    #[test]
+    fn reads_the_system_keys_and_ignores_the_rest() {
+        let m = read_meta(FILE).unwrap_or_default();
+        assert_eq!(m.id.as_deref(), Some("01JDX3Q5A0Z9V8K3F9X2AB"));
+        assert_eq!(m.title.as_deref(), Some("Film brief"));
+        assert_eq!(m.order.as_deref(), Some("a1"));
+        assert_eq!(m.created.as_deref(), Some("2026-11-25T10:14:03Z"));
+        assert_eq!((m.icon, m.trashed), (None, None));
+    }
+
+    #[test]
+    fn reads_quoted_values_a_bom_and_crlf() {
+        let t = "\u{FEFF}---\r\nid: \"01JDX3Q5A0Z9V8K3F9X2AB\"\r\ntitle: 'It''s'  # c\r\nicon: \"\\u00E9\\n\"\r\n---\r\nx";
+        let m = read_meta(t).unwrap_or_default();
+        assert_eq!(m.title.as_deref(), Some("It's"));
+        assert_eq!(m.icon.as_deref(), Some("\u{e9}\n"));
+        assert!(m.id.is_some());
+    }
+
+    #[test]
+    fn a_file_without_front_matter_or_with_a_huge_one_is_refused() {
+        assert_eq!(read_meta("# Title\n"), Err(FrontMatterError::Missing));
+        assert_eq!(read_meta("---\nid: x\n"), Err(FrontMatterError::Missing), "no closing fence");
+        assert_eq!(read_meta(""), Err(FrontMatterError::Missing));
+        let big = format!("---\n{}---\n", "k: v\n".repeat(20_000));
+        assert_eq!(read_meta(&big), Err(FrontMatterError::TooLarge));
+    }
+
+    #[test]
+    fn setting_a_key_changes_only_its_own_lines() {
+        let out = set_key(FILE, "title", Some("New")).unwrap_or_default();
+        assert_eq!(out, FILE.replace("title: Film brief", "title: New"));
+        let out = set_key(FILE, "trashed", Some("2026-12-01T00:00:00Z")).unwrap_or_default();
+        assert_eq!(out, FILE.replace("created: 2026-11-25T10:14:03Z\n", "created: 2026-11-25T10:14:03Z\ntrashed: 2026-12-01T00:00:00Z\n"));
+        assert_eq!(set_key(&out, "trashed", None).unwrap_or_default(), FILE, "remove undoes add");
+        let out = set_key(FILE, "icon", Some("🎬")).unwrap_or_default();
+        assert_eq!(out, FILE.replace("order: a1\n", "order: a1\nicon: 🎬\n"));
+        assert_eq!(read_meta(&out).unwrap_or_default().icon.as_deref(), Some("🎬"));
+        // A key with continuation lines is replaced and removed as a whole.
+        assert_eq!(set_key(FILE, "notes", None).unwrap_or_default(), FILE.replace("notes:\n  - one\n  - two\n", ""));
+    }
+
+    #[test]
+    fn a_new_key_in_an_empty_front_matter_goes_first_and_crlf_is_kept() {
+        assert_eq!(set_key("---\n---\nbody", "id", Some("X")).unwrap_or_default(), "---\nid: X\n---\nbody");
+        let out = set_key("---\r\nid: X\r\n---\r\nb\r\n", "title", Some("T")).unwrap_or_default();
+        assert_eq!(out, "---\r\nid: X\r\ntitle: T\r\n---\r\nb\r\n");
+        assert_eq!(set_key("no front matter", "title", Some("T")), Err(FrontMatterError::Missing));
+    }
+
+    #[test]
+    fn scalars_round_trip_through_the_reader() {
+        let cases = [
+            "Film brief",
+            "",
+            " lead",
+            "trail ",
+            "a: b",
+            "x #y",
+            "ends:",
+            "- dash",
+            "true",
+            "Null",
+            "2026-01-01",
+            "42",
+            "3d",
+            "2024 plan",
+            "q\"uote\\",
+            "two\nlines\ttab",
+            "\u{7}bell",
+            "\u{2028}",
+            "🎬",
+            "日本語",
+            "'single'",
+            "#hash",
+            "%percent",
+        ];
+        for c in cases {
+            let t = format!("---\ntitle: {}\n---\n", scalar(c));
+            assert_eq!(read_meta(&t).ok().and_then(|m| m.title), Some(c.to_string()), "{c:?} -> {}", scalar(c));
+        }
+    }
+
+    #[test]
+    fn a_new_page_has_the_keys_in_canonical_order_and_a_clean_body() {
+        let m = Meta {
+            id: Some("01JDX3Q5A0Z9V8K3F9X2AB".into()),
+            title: Some("T".into()),
+            order: Some("V".into()),
+            icon: Some("🎬".into()),
+            created: Some("2026-11-25T10:14:03Z".into()),
+            trashed: None,
+        };
+        let t = new_page(&m, "\r\n## H\r\n\r\ntext\r\n\r\n");
+        assert_eq!(t, "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: T\norder: V\nicon: 🎬\ncreated: 2026-11-25T10:14:03Z\n---\n\n## H\n\ntext\n");
+        assert_eq!(new_page(&m, ""), "---\nid: 01JDX3Q5A0Z9V8K3F9X2AB\ntitle: T\norder: V\nicon: 🎬\ncreated: 2026-11-25T10:14:03Z\n---\n");
+        assert_eq!(read_meta(&t).unwrap_or_default(), m);
+    }
+
+    #[test]
+    fn conflict_markers_need_both_ends() {
+        assert!(has_conflict_markers("a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n"));
+        assert!(!has_conflict_markers("Title\n=======\ntext\n"));
+        assert!(!has_conflict_markers(">>>>>>> b\n<<<<<<< a\n"));
+    }
+}

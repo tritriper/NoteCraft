@@ -7,6 +7,8 @@
 //! nothing outside its own block (file-format.md §1: unchanged blocks keep their source text).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod frontmatter;
+
 use std::ops::Range;
 
 use pulldown_cmark::{BlockQuoteKind, Event, Options, Parser, Tag};

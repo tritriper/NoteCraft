@@ -16,6 +16,7 @@ mod files;
 mod history;
 mod journal;
 mod lock;
+mod pages;
 mod registry;
 mod roots;
 mod schema;

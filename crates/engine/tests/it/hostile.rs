@@ -31,6 +31,10 @@ const SKIPPED: [&str; 2] = ["test.hold", "test.panics"];
 
 const DEPTH: usize = 10_000;
 
+/// A live page and a trashed page with ids, in the sample workspace (US-L1-01).
+const SAMPLE_PAGE: &str = "01KB0A1B2C3D4E5F6G7H8J9KMP";
+const SAMPLE_TRASHED: &str = "01KB0A1B2C3D4E5F6G7H8J9KMQ";
+
 fn deep_array() -> Value {
     let mut v = json!(0);
     for _ in 0..DEPTH {
@@ -152,6 +156,8 @@ fn generic_values() -> Vec<Value> {
 /// A valid value for a schema.
 fn valid_value(schema: &Value, path_base: &str) -> Value {
     match schema["type"].as_str() {
+        // An id parameter (`pattern`): the sample's live page, so the sweep reaches the handlers.
+        Some("string") if schema["pattern"].is_string() => json!(SAMPLE_PAGE),
         Some("string") => match schema["enum"].as_array().and_then(|e| e.first()) {
             Some(first) => first.clone(),
             None => json!(path_base),
@@ -298,7 +304,18 @@ fn sample() -> Sample {
     std::fs::create_dir_all(&project).unwrap();
     let mut s = Session::new(registry());
     s.run("workspace.create", &json!({ "path": project.to_str().unwrap() })).unwrap();
-    write_ok(&mut s, &[("pages/a.md", "---\ntitle: A\n---\nhello\n"), ("pages/b.md", "---\ntrashed: true\n---\n"), ("pages/db/rows/r.md", "row\n")]);
+    let live = format!("---\nid: {SAMPLE_PAGE}\ntitle: Live\norder: V\n---\nhello\n");
+    let trashed = format!("---\nid: {SAMPLE_TRASHED}\ntitle: Gone\norder: l\ntrashed: 2026-12-01T00:00:00Z\n---\n");
+    write_ok(
+        &mut s,
+        &[
+            ("pages/a.md", "---\ntitle: A\n---\nhello\n"),
+            ("pages/b.md", "---\ntrashed: true\n---\n"),
+            ("pages/db/rows/r.md", "row\n"),
+            ("pages/live-xxxxxxx1.md", &live),
+            ("pages/gone-xxxxxxx2.md", &trashed),
+        ],
+    );
     drop(s);
     Sample { _dir: dir, root, project }
 }

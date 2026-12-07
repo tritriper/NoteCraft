@@ -40,6 +40,15 @@ pub struct RunArgs {
     pub write_root: Option<PathBuf>,
 }
 
+/// `run --script FILE --workspace DIR` (commands.md 9.1.1).
+#[derive(Debug, PartialEq, Eq)]
+pub struct ScriptArgs {
+    pub script: PathBuf,
+    pub workspace: String,
+    pub read_root: Option<PathBuf>,
+    pub write_root: Option<PathBuf>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct McpArgs {
     pub read_root: PathBuf,
@@ -64,6 +73,7 @@ pub enum Parsed {
         query: Option<String>,
     },
     Run(RunArgs),
+    Script(ScriptArgs),
     Mcp(McpArgs),
     App,
 }
@@ -76,6 +86,7 @@ With no command, notecraft opens the desktop window (same as `notecraft app`).
 Commands:
   commands [--json] [--query TEXT]   List the commands and their parameters
   run <id> --workspace DIR [...]     Run one command and print its result as JSON
+  run --script FILE --workspace DIR  Run the commands of a script in order, stopping at the first failure
   app                                Open the desktop window
   --control PORT [--automation-write-root DIR]
                                      Open the desktop window with the control channel on 127.0.0.1:PORT
@@ -115,11 +126,19 @@ whose id or label contains TEXT, ignoring case.
 pub const RUN_HELP: &str = "\
 Usage: notecraft run <id> --workspace DIR [--params JSON | --params-file FILE]
                      [--automation-read-root DIR] [--automation-write-root DIR]
+       notecraft run --script FILE --workspace DIR [--automation-read-root DIR] [--automation-write-root DIR]
 
 Runs one command and prints its result as one JSON value. --workspace is required; it is the project folder
 (or its notecraft/ folder); without the root options the run reads and writes only there.
 Params are at most 16 MiB; without them the command gets {}. For workspace.create and
 workspace.open, params.path defaults to --workspace and must name the same folder if given.
+
+--script runs {\"commands\": [{\"command\": ID, \"params\": {...}}, ...]} in order, each step as its own
+command (its own transaction and undo step). Every step is checked first (the command exists, is
+not a workspace.create, open or close, and its params fit the schema); a problem there is exit 2
+and nothing runs. Success prints {\"results\": [...]}. A step that fails ends the run with exit 1:
+stdout is {\"results\": [the earlier results], \"failedStep\": N} (N counts from 1) and stderr is the
+error object with details.step and details.command. Earlier steps stay done.
 ";
 
 pub const MCP_HELP: &str = "\
@@ -326,8 +345,17 @@ fn parse_run(args: &[OsString]) -> Result<Parsed, Usage> {
         Err(Stop::Help) => return Ok(Parsed::Help(Topic::Run)),
         Err(Stop::Usage(u)) => return Err(u),
     };
-    if c.value("--script").is_some() {
-        return Err(Usage::new("`run --script` is not available yet"));
+    if let Some(script) = c.value("--script") {
+        if !c.positionals.is_empty() || c.value("--params").is_some() || c.value("--params-file").is_some() {
+            return Err(Usage::new("--script cannot be combined with a command id, --params or --params-file"));
+        }
+        let Some(workspace) = c.text("--workspace")? else { return Err(Usage::new("run needs --workspace DIR")) };
+        return Ok(Parsed::Script(ScriptArgs {
+            script: PathBuf::from(script),
+            workspace,
+            read_root: c.value("--automation-read-root").map(PathBuf::from),
+            write_root: c.value("--automation-write-root").map(PathBuf::from),
+        }));
     }
     if let Some(extra) = c.positionals.get(1) {
         return Err(Usage::new(format!("unexpected argument {}", describe(extra))));

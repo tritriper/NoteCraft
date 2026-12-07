@@ -89,10 +89,8 @@ fn at_l0_11_a_two_processes_creating_pages_in_one_workspace_lose_nothing() {
     b.join().unwrap();
     let all = pages(&p);
     assert_eq!(all.len(), 2 * EACH, "a page was lost");
-    let orders: BTreeSet<String> = all
-        .iter()
-        .map(|(_, t)| t.lines().find_map(|l| l.strip_prefix("order: ")).expect("every page has an order key").to_string())
-        .collect();
+    let orders: BTreeSet<String> =
+        all.iter().map(|(_, t)| t.lines().find_map(|l| l.strip_prefix("order: ")).expect("every page has an order key").to_string()).collect();
     assert_eq!(orders.len(), 2 * EACH, "every process saw the other's pages: keys are distinct");
     for who in ["a", "b"] {
         for i in 0..EACH {
@@ -106,7 +104,7 @@ fn at_l0_11_a_two_processes_creating_pages_in_one_workspace_lose_nothing() {
 fn at_l1_01_g_a_script_stops_at_the_first_failing_step_and_keeps_the_earlier_ones() {
     let s = Scratch::new();
     let p = workspace(&s, "proj");
-    let missing = "01JDX3Q5A0Z9V8K3F9X2AB";
+    let missing = "01JDX3Q5A0Z9V8K3F9X2AB0000";
     let script = script_file(
         &s,
         "s.json",

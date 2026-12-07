@@ -55,7 +55,7 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-CMD-13", mode: "all", lot: "L0", summary: "Surface parity test", commands: &[] },
     Row { feature: "F-CMD-14", mode: "P", lot: "L0", summary: "Markdown parser prototype and round-trip corpus", commands: &[] },
     Row { feature: "F-PG-01", mode: "P", lot: "L1", summary: "Create a page (empty or from Markdown)", commands: &["page.create"] },
-    Row { feature: "F-PG-02", mode: "P", lot: "L1", summary: "Rename a page (file renamed, links follow)", commands: &["page.rename"] },
+    Row { feature: "F-PG-02", mode: "P", lot: "L1", summary: "Rename a page (title only; the file name stays)", commands: &["page.rename"] },
     Row {
         feature: "F-PG-03",
         mode: "P",
