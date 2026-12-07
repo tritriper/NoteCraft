@@ -28,3 +28,9 @@ them in and widens the front matter subset.
 - `store::Manifest` gains `id_text`; `md` gains `read_entries`, `fence_state`, `Entry`, `Value`, `FenceState`; `Document::parse` reports more `Other` blocks; `engine` gains `adopted_id`, the `Adopted` kind of a page, and `notices` on `workspace.open`; `cli` prints a warning line per notice. `engine` depends on `unicode-normalization` (already used by `model`; MIT OR Apache-2.0).
 - ADR 0014 #2 and the "not a page" parts of #5 are superseded by decisions 3 to 6 here.
 - Left for later: listing and rescan (US-L1-02), watcher and conflicts (US-L1-13), merge of two clones (US-L1-17), page-less folder nodes (US-L1-17), block commands (US-L1-03 and following). The scan runs on every page command and on open, as before ADR 0014 #7.
+
+## Review follow-up (US-L1-11)
+
+- A front matter with more than `MAX_KEYS` keys cannot be parsed within the limits (SPEC §5.1.11): `fence_state` reports it like an oversized block, so it is unreadable (row 5), not `read_only`/`oversized`. A list over `MAX_LIST` items stays a raw value and does not make the block unreadable.
+- `workspace.open` adds a last notice `notices_truncated` (with `count`, the number dropped) when more than 200 notices exist, and a `scan_incomplete` notice when the scan limit stops the scan.
+- `Document::replace_block` writes a replacement's line endings as CRLF inside a CRLF block.
