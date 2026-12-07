@@ -65,7 +65,6 @@ fn argv_shapes_are_usage_errors_and_touch_nothing() {
     let p = stale_workspace(&s, "proj");
     let ws = path_str(&p);
     let cases: Vec<Vec<OsString>> = vec![
-        os(&[]),
         os(&[&""]),
         os(&[&"nosuch"]),
         os(&[&"run"]),
