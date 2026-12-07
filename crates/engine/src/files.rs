@@ -1,0 +1,116 @@
+//! The file-system port the session commits through (ADR 0003 #8).
+
+use std::fmt;
+
+/// An I/O failure on one workspace path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileError {
+    pub path: String,
+    pub message: String,
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+impl std::error::Error for FileError {}
+
+/// Workspace files. Paths are workspace-relative and `/`-separated. The implementation decides
+/// what a path may name and must refuse hostile ones.
+pub trait Files {
+    /// The bytes of a file, or `None` when it does not exist.
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError>;
+    /// Creates or replaces a file.
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError>;
+    /// Removes a file; removing an absent file is not an error.
+    fn remove(&mut self, path: &str) -> Result<(), FileError>;
+    /// Writes `bytes` to a new temporary file beside `path` and returns the temporary's path;
+    /// `path` itself is not touched (ADR 0008 #5). The default writes a sibling with `write`.
+    fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {
+        let temp = temp_beside(path);
+        self.write(&temp, bytes)?;
+        Ok(temp)
+    }
+    /// Renames the file `from` over `to`. The default copies and removes, which is not atomic.
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        let bytes = self.read(from)?.ok_or_else(|| FileError { path: clipped(from), message: "no such file".to_string() })?;
+        self.write(to, &bytes)?;
+        self.remove(from)
+    }
+    /// The workspace paths of the journals (`.local/journal/<txid>.json`), in name order, at
+    /// most 1,000. The default has none.
+    fn journals(&self) -> Result<Vec<String>, FileError> {
+        Ok(Vec::new())
+    }
+    /// Whether multi-file commits through this port keep an intent journal under
+    /// `.local/journal/` (ADR 0008 #5). Default `false`: rolled back in memory, not crash-safe.
+    fn journaled(&self) -> bool {
+        false
+    }
+}
+
+/// `<folder>/.<name>.<pid>-<n>.craft_tmp`: a sibling temporary name for the default `stage`.
+fn temp_beside(path: &str) -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (folder, name) = path.rsplit_once('/').map_or(("", path), |(f, n)| (f, n));
+    let temp = format!(".{name}.{}-{n}.craft_tmp", std::process::id());
+    if folder.is_empty() { temp } else { format!("{folder}/{temp}") }
+}
+
+/// `Files` over an open store workspace (ADR 0005 #2). Every path goes through `RelPath::parse`
+/// and the store's confinement; a refused path becomes a `FileError`.
+pub(crate) struct DiskFiles(pub(crate) notecraft_store::Workspace);
+
+fn clipped(path: &str) -> String {
+    path.chars().take(200).collect()
+}
+
+fn file_error(path: &str, e: &notecraft_store::StoreError) -> FileError {
+    use notecraft_store::StoreError;
+    let message = match e {
+        StoreError::InvalidPath { error, .. } => error.to_string(),
+        StoreError::Io { message, .. } => message.clone(),
+        StoreError::ReadOnly { .. } => "the workspace is read-only".to_string(),
+        other => other.to_string(),
+    };
+    FileError { path: clipped(path), message }
+}
+
+fn rel(path: &str) -> Result<notecraft_store::RelPath, FileError> {
+    notecraft_store::RelPath::parse(path).map_err(|e| FileError { path: clipped(path), message: e.to_string() })
+}
+
+impl Files for DiskFiles {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+        self.0.read(&rel(path)?).map_err(|e| file_error(path, &e))
+    }
+
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+        self.0.write(&rel(path)?, bytes).map_err(|e| file_error(path, &e))
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.0.remove(&rel(path)?).map_err(|e| file_error(path, &e))
+    }
+
+    fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {
+        let temp = self.0.stage(&rel(path)?, bytes).map_err(|e| file_error(path, &e))?;
+        Ok(temp.as_str().to_string())
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+        self.0.rename(&rel(from)?, &rel(to)?).map_err(|e| file_error(to, &e))
+    }
+
+    fn journals(&self) -> Result<Vec<String>, FileError> {
+        let list = self.0.journals().map_err(|e| file_error(notecraft_store::JOURNAL_DIR, &e))?;
+        Ok(list.iter().map(|p| p.as_str().to_string()).collect())
+    }
+
+    fn journaled(&self) -> bool {
+        true
+    }
+}

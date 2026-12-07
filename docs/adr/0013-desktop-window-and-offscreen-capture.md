@@ -1,0 +1,60 @@
+# ADR 0013: Desktop window and off-screen capture
+
+Status: accepted (US-L0-07). Reversible.
+
+## Decisions
+
+1. **Start.** `notecraft app` opens the window. `notecraft` with no argument stays a usage error (exit 2,
+   now naming `app`): the earlier acceptance test of US-L0-05 pins that, and a window must never open
+   by accident from a script. A start that fails (no display, no usable graphics) exits 1 with one
+   error object (`details.reason: window_start`) naming what to check; a panic inside the graphics driver
+   is caught and reported the same way. `run` and `mcp` need neither.
+2. **Toolkit.** egui and eframe 0.37 (wgpu, accesskit, x11, wayland), from the suite's egui fork at the
+   commit craft-libs `110d4a7` uses (`[patch.crates-io]`, with the fork's winit), so `craft-theme`'s colour
+   types and egui's are one type. Only `ui-egui` and the `cli` app crate may reach them (`UI_ALLOWED` in
+   `xtask/src/layers.rs`); `cargo xtask wasm` does not build either.
+3. **Commands.** `ui.openWorkspace`, `ui.createWorkspace` and `ui.screenshot` are `CommandSpec`s registered by
+   `register_commands` into the window's registry; buttons dispatch by id (rule 14). Through a headless session
+   they stay disabled (`reason: headless`, ADR 0009 #9), so the builtin registry and the parity catalog do not
+   change: F-UI-01 is covered only in the window's registry (a test says so).
+4. **Open / Create are placeholders.** No folder picker (`rfd`) yet; both commands answer `unsupported`
+   (`not_available_yet`) and the window says so in a polite live region (rule 15).
+5. **Off-screen capture without a GPU.** `capture::render` runs the UI for three frames on a bare
+   `egui::Context` and draws egui's triangles with a small CPU rasteriser (nearest-texel sampling, premultiplied
+   blending like egui's default), then `craft-png` encodes. This works in CI and over SSH, and does not depend on
+   a software Vulkan driver the way a wgpu screenshot would. Limits: 8192 per side, 3840x2160 pixels, scale 0.25-8.
+   `ui.screenshot` writes only below the window's write root: relative path, plain components, folder
+   canonicalised inside the root; without a root it is refused.
+6. **Theme.** Colours come from `craft-theme` tokens (suite default theme, light or dark) mapped to egui visuals;
+   controls also get an edge so colour is not the only signal.
+7. **Accessibility.** Buttons are plain egui buttons: role Button, name equal to the visible label, Tab moves
+   egui focus, Enter activates. Tests read the accesskit tree through `egui_kittest`.
+
+## Addendum: the control channel (US-L0-09)
+
+8. **Start.** `notecraft --control PORT [--automation-write-root DIR]` opens the window (as `app`) and listens on
+   `127.0.0.1:PORT`, loopback only. The port is bound before the window opens: a port in use exits 1 with
+   `details.reason: control_start` and `details.port`, the message names the port, no window opens and no other port
+   is tried (craft-libs' `bind_with_fallback` is deliberately not used). Port 0 is a usage error on the command line
+   (tests use it through `ControlConfig`). `ui.screenshot` writes only below `--automation-write-root`.
+9. **Token.** craft-libs `craft-control` (rev 110d4a7, no `agents` feature): `new_token` (32 random bytes, hex),
+   `App::write_token_file` (`<PORT>.token`, user-only permissions) in `NOTECRAFT_CONTROL_DIR`, else
+   `notecraft/control` in the user's data folder, and `tokens_match` (constant time). The file is removed when the
+   app ends. craft-libs' `Hub` is not used: its wire (a token in every request, string errors) differs from the
+   NoteCraft spec (commands.md §9.2), so only its token pieces are reused.
+10. **Wire.** JSON lines. The first line must be `{"id", "method": "auth", "params": {"token"}}`; anything else (a
+    wrong token, a command, bad JSON, an empty line) is answered `{"ok": false, "error": {"code": "unauthorized",
+    "message": "authentication required", ...}}` and the connection is closed, with no hint of which part was wrong.
+    Then `{"id", "method", "params"}` gives `{"id", "ok": true, "result"}` or `{"id", "ok": false, "error": {code,
+    message, details}}` (the engine's error object). Lines are limited to 1 MiB, 16 connections, 5 s to authenticate.
+    `unauthorized` is a channel-level code outside commands.md §1.1's list.
+11. **Dispatch.** Server threads only read lines and queue a request; the window thread (`ControlHost::poll`, every
+    frame and every 50 ms) owns the `Session` and the `NotecraftApp` and answers. `ui.*` ids run in the window, the
+    rest in the session, so the channel and the window write through one session: writes are serialised and none is
+    lost (AT-L0-11-a through the app's engine). The session waits at most 200 ms for another process's workspace lock
+    (`UI_LOCK_WAIT`), then answers `disabled`/`locked`, so the window never freezes on the lock. Methods: `engine.execute`
+    (`command`, `params`), `engine.commands`, `ui.screenshot`, `ui.inspect` (the accessibility tree as JSON), any other
+    name as a command id. `workspace.inspect`, `ui.click`, `ui.key`, `ui.text` answer `disabled` with
+    `details.reason: "notImplemented"` until US-L1-29 (rule 15).
+12. **Limits.** The channel is not confined to automation roots (it is the person's own session, behind a token only
+    they can read); `ui.screenshot` without `path` is refused by the command's schema (spec: `path?`).

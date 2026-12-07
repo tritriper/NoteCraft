@@ -1,0 +1,561 @@
+//! The editing session: `run` is the one entry point for every command.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
+
+use notecraft_model::{GenError, IdGen};
+use notecraft_store::{LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
+use serde_json::{Map, Value, json};
+
+use crate::ctx::{Ctx, Staged, no_workspace};
+use crate::error::{CmdError, CmdResult, ErrorCode};
+use crate::files::{DiskFiles, Files};
+use crate::history::{Change, History, Step};
+use crate::journal::{Planned, Tx, recover};
+use crate::lock::{LOCK_WAIT, Process, lock_error, me};
+use crate::registry::{Handler, Registry};
+use crate::roots::{Roots, outside};
+use crate::workspace::{self, Opened};
+
+/// A registry, the workspace files (optional), the open workspace, the automation roots, the id
+/// generator and the undo history.
+pub struct Session {
+    registry: Registry,
+    files: Option<Box<dyn Files>>,
+    history: History,
+    ids: IdGen,
+    workspace: Option<notecraft_store::Workspace>,
+    roots: Option<Roots>,
+    /// Whether the open workspace lies inside the write root (always true without roots).
+    writable: bool,
+    /// A compensation or a journal removal left something: the next command recovers first
+    /// (ADR 0008 #13).
+    recovery_pending: bool,
+    /// A recovery left targets alone: the session refuses changes until it is reopened
+    /// (ADR 0008 #12).
+    recovery_blocked: bool,
+    /// What this session last read or wrote, by path: the digest of the bytes, `None` for an
+    /// absent file. The hash check of a commit compares it with the file under the lock
+    /// (ADR 0008 #4).
+    seen: RefCell<HashMap<String, Option<String>>>,
+    /// How long a mutating command waits for another writer (ADR 0007 #8).
+    lock_wait: Duration,
+    /// Which kind of process this is, for the lock record (ADR 0008 #9).
+    process: Process,
+    /// While a batch runs: the steps its commands made, held back from the history (`batch`).
+    collecting: Option<Vec<Step>>,
+}
+
+impl Session {
+    /// A session without files: commands that must write are `disabled` (`no_workspace`).
+    pub fn new(registry: Registry) -> Session {
+        Session {
+            registry,
+            files: None,
+            history: History::default(),
+            ids: IdGen::new(),
+            workspace: None,
+            roots: None,
+            writable: true,
+            recovery_pending: false,
+            recovery_blocked: false,
+            seen: RefCell::new(HashMap::new()),
+            lock_wait: LOCK_WAIT,
+            process: Process::default(),
+            collecting: None,
+        }
+    }
+
+    pub fn with_files(registry: Registry, files: Box<dyn Files>) -> Session {
+        Session { files: Some(files), ..Session::new(registry) }
+    }
+
+    /// Confines `workspace.create` and `workspace.open` (CLI and MCP; `None` removes the limit).
+    pub fn set_roots(&mut self, roots: Option<Roots>) {
+        self.roots = roots;
+    }
+
+    /// How long a mutating command or a read-write open waits for another writer.
+    pub fn set_lock_wait(&mut self, wait: Duration) {
+        self.lock_wait = wait;
+    }
+
+    /// Names this process in the lock record: `App` (the default), `Cli` or `Mcp`.
+    pub fn set_process(&mut self, process: Process) {
+        self.process = process;
+    }
+
+    pub(crate) fn process(&self) -> Process {
+        self.process
+    }
+
+    /// Makes the open workspace read-only for `reason`, files included (a lock the file system
+    /// cannot give, ADR 0008 #10). The history stays.
+    fn go_read_only(&mut self, reason: ReadOnlyReason) {
+        if let Some(ws) = self.workspace.take() {
+            let ws = ws.with_read_only(reason);
+            self.files = Some(Box::new(DiskFiles(ws.clone())));
+            self.workspace = Some(ws);
+        }
+    }
+
+    /// Whether a workspace was opened or created (not set by `with_files`).
+    pub fn is_open(&self) -> bool {
+        self.workspace.is_some()
+    }
+
+    /// Whether the open workspace refuses changes.
+    pub fn read_only(&self) -> bool {
+        self.recovery_blocked || self.workspace.as_ref().is_some_and(|w| w.read_only().is_some())
+    }
+
+    /// Remembers what a read found at `path` (ADR 0008 #4).
+    pub(crate) fn note_seen(&self, path: &str, bytes: Option<&[u8]>) {
+        self.seen.borrow_mut().insert(path.to_string(), bytes.map(digest));
+    }
+
+    pub(crate) fn workspace(&self) -> Option<&notecraft_store::Workspace> {
+        self.workspace.as_ref()
+    }
+
+    pub(crate) fn roots(&self) -> Option<&Roots> {
+        self.roots.as_ref()
+    }
+
+    pub(crate) fn ids_mut(&mut self) -> &mut IdGen {
+        &mut self.ids
+    }
+
+    /// Swaps in the new workspace state with one assignment each, and clears the history.
+    pub(crate) fn install(&mut self, opened: Option<Opened>) {
+        match opened {
+            Some(o) => {
+                self.files = Some(Box::new(DiskFiles(o.workspace.clone())));
+                self.workspace = Some(o.workspace);
+                self.writable = o.writable;
+            }
+            None => {
+                self.files = None;
+                self.workspace = None;
+                self.writable = true;
+            }
+        }
+        self.history = History::default();
+        self.recovery_pending = false;
+        self.recovery_blocked = false;
+        self.seen.borrow_mut().clear();
+    }
+
+    /// The gate for commands that change files: read-only first, then the write root.
+    fn write_gate(&self) -> Result<(), CmdError> {
+        if self.recovery_blocked {
+            return Err(recovery_blocked(&[]));
+        }
+        let Some(ws) = &self.workspace else { return Ok(()) };
+        if let Some(reason) = ws.read_only() {
+            let label = match reason {
+                ReadOnlyReason::Requested => "opened read-only",
+                ReadOnlyReason::NewerFormat => "newer format",
+                ReadOnlyReason::Recovery => "recovery needed",
+                ReadOnlyReason::NoLock => "no file locks",
+            };
+            return Err(CmdError::new(ErrorCode::ReadOnly, format!("the workspace is read-only ({label})")).with_detail("reason", reason.as_str()));
+        }
+        if !self.writable {
+            return Err(outside(ws.dir()));
+        }
+        Ok(())
+    }
+
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.history.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.history.redo.is_empty()
+    }
+
+    pub(crate) fn files(&self) -> Option<&dyn Files> {
+        self.files.as_deref()
+    }
+
+    /// Runs a command: lookup, validate, enabled, handler, commit, record.
+    pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
+        let Some(spec) = self.registry.get(id).copied() else {
+            // `ui.*` commands live in the app window (ADR 0009 #9): headless they are disabled, not unknown.
+            if id.split_once('.').is_some_and(|(area, _)| area == "ui") {
+                return Err(CmdError::new(ErrorCode::Disabled, format!("{} is not available without the app window", clipped(id)))
+                    .with_detail("reason", "headless"));
+            }
+            return Err(CmdError::new(ErrorCode::UnknownCommand, format!("unknown command {:?}", clipped(id))).with_detail("id", clipped(id)));
+        };
+        spec.params.validate(params)?;
+        if spec.mutates {
+            self.write_gate()?;
+        }
+        let enabled = catch_unwind(AssertUnwindSafe(|| (spec.enabled)(self))).map_err(|_| CmdError::internal())?;
+        if let Some(reason) = enabled {
+            return Err(CmdError::disabled(id, reason));
+        }
+        match spec.run {
+            Handler::Apply(handler) => {
+                // Held until the step is recorded (ADR 0007 #1); released on any return or panic.
+                let _guard = if spec.mutates { self.locked()? } else { None };
+                let empty = Map::new();
+                let map = params.as_object().unwrap_or(&empty);
+                let outcome = catch_unwind(AssertUnwindSafe(|| {
+                    let mut ctx = Ctx::new(self);
+                    let value = handler(&mut ctx, map)?;
+                    Ok::<_, CmdError>((value, ctx.into_staged()))
+                }));
+                let (value, staged) = match outcome {
+                    Ok(r) => r?,
+                    Err(_) => return Err(CmdError::internal()),
+                };
+                let changes = self.commit(id, staged)?;
+                self.record(Step { command: id.to_string(), changes });
+                Ok(value)
+            }
+            Handler::Undo => self.travel(true),
+            Handler::Redo => self.travel(false),
+            Handler::Lifecycle(which) => {
+                let empty = Map::new();
+                let map = params.as_object().unwrap_or(&empty);
+                catch_unwind(AssertUnwindSafe(|| workspace::run(self, which, map))).unwrap_or_else(|_| Err(CmdError::internal()))
+            }
+        }
+    }
+
+    /// Records a step: in the history, or with the running batch.
+    fn record(&mut self, step: Step) {
+        match &mut self.collecting {
+            Some(steps) if !step.changes.is_empty() => steps.push(step),
+            Some(_) => {}
+            None => self.history.push(step),
+        }
+    }
+
+    /// Runs `commands` in order as one undo step: all of them or none. Every command is checked
+    /// first (it exists, takes its parameters, is a command that edits files: not undo, redo or a
+    /// workspace lifecycle command), so a refusal runs nothing. When one fails at run time the
+    /// steps before it are taken back. The error names the command (`index`, `command`) and, when
+    /// something had run, whether it was taken back (`rolledBack`). Each command takes the write
+    /// lock for itself, so another writer may change files between two of them; the take-back then
+    /// reports `conflict` rather than overwrite.
+    pub fn batch(&mut self, commands: &[(String, Value)]) -> Result<Vec<Value>, CmdError> {
+        let at = |i: usize, id: &str, e: CmdError| e.with_detail("index", i as u64).with_detail("command", clipped(id));
+        for (i, (id, params)) in commands.iter().enumerate() {
+            let Some(spec) = self.registry.get(id).copied() else {
+                let e = self.run(id, params).err().unwrap_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"));
+                return Err(at(i, id, e));
+            };
+            if !matches!(spec.run, Handler::Apply(_)) {
+                let e = CmdError::invalid(None, format!("{} cannot run inside a batch", clipped(id)));
+                return Err(at(i, id, e));
+            }
+            spec.params.validate(params).map_err(|e| at(i, id, e))?;
+        }
+        self.collecting = Some(Vec::new());
+        let mut results = Vec::new();
+        let mut failed = None;
+        for (i, (id, params)) in commands.iter().enumerate() {
+            match self.run(id, params) {
+                Ok(v) => results.push(v),
+                Err(e) => {
+                    failed = Some((i, e));
+                    break;
+                }
+            }
+        }
+        let steps = self.collecting.take().unwrap_or_default();
+        let changes = merge(&steps);
+        if let Some((i, e)) = failed {
+            let mut e = at(i, &commands[i].0, e);
+            if !changes.is_empty() {
+                let undone = self.take_back(&changes);
+                e = e.with_detail("rolledBack", undone.is_ok());
+                if let Err(why) = undone {
+                    e = e.with_detail("rollbackError", why.message);
+                }
+            }
+            return Err(e);
+        }
+        self.history.push(Step { command: "batch".to_string(), changes });
+        Ok(results)
+    }
+
+    /// Writes every file of `changes` back to what it held before the batch.
+    fn take_back(&mut self, changes: &[Change]) -> Result<(), CmdError> {
+        let _guard = self.locked()?;
+        let ops: Vec<Staged> = changes.iter().rev().map(|c| (c.path.clone(), c.before.clone())).collect();
+        self.commit("batch", ops).map(|_| ())
+    }
+
+    /// Takes the write lock for command `id` (none when no workspace is open), then recovers
+    /// under it, and sweeps when the previous holder died without releasing (ADR 0007 #6, #7).
+    fn locked(&mut self) -> Result<Option<WriteLock>, CmdError> {
+        let taken = match &self.workspace {
+            Some(ws) => ws.lock(&me(self.process), self.lock_wait).map(Some),
+            None => Ok(None),
+        };
+        let guard = match taken {
+            Ok(g) => g,
+            Err(e) => {
+                if e == LockError::Unsupported {
+                    self.go_read_only(ReadOnlyReason::NoLock);
+                }
+                return Err(lock_error(e));
+            }
+        };
+        self.recover_pending(guard.is_some())?;
+        if let (Some(g), Some(ws)) = (&guard, &self.workspace)
+            && g.stale().is_some()
+        {
+            workspace::sweep(self.roots(), ws);
+        }
+        Ok(guard)
+    }
+
+    /// Replays the journals (ADR 0008 #6) when a compensation or a journal removal left one
+    /// (`recovery_pending`), and under the lock (`locked`) whenever there is one (ADR 0007 #7).
+    /// A target it must leave alone makes the session read-only with reason `recovery`.
+    fn recover_pending(&mut self, locked: bool) -> Result<(), CmdError> {
+        if !self.recovery_pending && !locked {
+            return Ok(());
+        }
+        let files: &mut dyn Files = self.files.as_deref_mut().ok_or_else(no_workspace)?;
+        let found = catch_unwind(AssertUnwindSafe(|| recover(&mut *files))).map_err(|_| CmdError::internal())?;
+        if found.journals > 0 {
+            // The files changed under the session: what it read before is stale.
+            self.seen.borrow_mut().clear();
+        }
+        if found.failed.is_empty() {
+            self.recovery_pending = false;
+            return Ok(());
+        }
+        self.recovery_blocked = true;
+        self.go_read_only(ReadOnlyReason::Recovery);
+        Err(recovery_blocked(&found.failed))
+    }
+
+    /// Undo (`undo` true) or redo the newest step, if every file still holds what it left.
+    fn travel(&mut self, undo: bool) -> CmdResult {
+        let _guard = self.locked()?;
+        let files = self.files.as_deref().ok_or_else(no_workspace)?;
+        let stack = if undo { &self.history.undo } else { &self.history.redo };
+        let step = stack.back().ok_or_else(|| {
+            if undo { CmdError::disabled("edit.undo", "nothing_to_undo") } else { CmdError::disabled("edit.redo", "nothing_to_redo") }
+        })?;
+        let expected = |c: &Change| if undo { c.after.clone() } else { c.before.clone() };
+        let target = |c: &Change| if undo { c.before.clone() } else { c.after.clone() };
+        for c in &step.changes {
+            let now = safe_read(files, &c.path)?;
+            self.note_seen(&c.path, now.as_deref());
+            if now != expected(c) {
+                return Err(CmdError::new(
+                    ErrorCode::Conflict,
+                    format!("{} changed since the command ran; nothing was {}", c.path, if undo { "undone" } else { "redone" }),
+                )
+                .with_detail("path", c.path.as_str()));
+            }
+        }
+        let ops: Vec<Staged> = if undo {
+            step.changes.iter().rev().map(|c| (c.path.clone(), target(c))).collect()
+        } else {
+            step.changes.iter().map(|c| (c.path.clone(), target(c))).collect()
+        };
+        let command = step.command.clone();
+        self.commit(if undo { "edit.undo" } else { "edit.redo" }, ops)?;
+        if undo {
+            self.history.undone();
+            Ok(json!({ "undone": command }))
+        } else {
+            self.history.redone();
+            Ok(json!({ "redone": command }))
+        }
+    }
+
+    /// Commits the staged changes (ADR 0003, 0008). The reserved-path check, the write gate and a
+    /// pending recovery come first; then the plan reads every target, checks it against what the
+    /// session last saw (`conflict`) and drops identical bytes. One change is one atomic write.
+    /// Two or more through a journaled port are a journaled transaction (stage, journal, apply,
+    /// remove the journal); a failure after the journal is written is compensated. Other ports
+    /// restore the files already touched in reverse order. Returns the changes actually made.
+    fn commit(&mut self, command: &str, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
+        if let Some((path, _)) = ops.iter().find(|(p, _)| is_reserved(p)) {
+            return Err(CmdError::new(ErrorCode::Io, "the cache and local folders are reserved and cannot be changed by a command")
+                .with_detail("reason", "reserved")
+                .with_detail("path", clipped(path)));
+        }
+        if ops.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.write_gate()?;
+        self.recover_pending(false)?;
+        let files: &mut dyn Files = self.files.as_deref_mut().ok_or_else(no_workspace)?;
+        let seen = &self.seen;
+        let plan = catch_unwind(AssertUnwindSafe(|| make_plan(&*files, seen, ops))).map_err(|_| CmdError::internal())??;
+        if plan.is_empty() {
+            return Ok(Vec::new());
+        }
+        if plan.len() >= 2 && files.journaled() {
+            let txid = self.ids.generate().map_err(id_error)?.to_string();
+            let mut tx = Tx::new(txid, command, plan);
+            let error = match catch_unwind(AssertUnwindSafe(|| tx.run(&mut *files))) {
+                Ok(Ok(cleared)) => {
+                    if !cleared {
+                        // Every target holds its after bytes; the next command removes the journal.
+                        self.recovery_pending = true;
+                    }
+                    return Ok(self.committed(tx.plan));
+                }
+                Ok(Err(e)) => e,
+                Err(_) => CmdError::internal(),
+            };
+            let ids = &mut self.ids;
+            let (error, pending) =
+                catch_unwind(AssertUnwindSafe(|| tx.fail(&mut *files, ids, error))).unwrap_or_else(|_| (CmdError::internal(), true));
+            if pending {
+                self.recovery_pending = true;
+            }
+            return Err(error);
+        }
+        let mut done: Vec<Staged> = Vec::new();
+        match catch_unwind(AssertUnwindSafe(|| apply_direct(&mut *files, &plan, &mut done))) {
+            Ok(Ok(())) => Ok(self.committed(plan)),
+            outcome => {
+                let error = match outcome {
+                    Ok(Err(e)) => e,
+                    _ => CmdError::internal(),
+                };
+                let unrestored = rollback(&mut *files, done);
+                if unrestored.is_empty() {
+                    Err(error)
+                } else {
+                    let mut e = error;
+                    e.message = format!("{}; could not restore: {}", e.message, unrestored.join(", "));
+                    Err(e.with_detail("unrestored", json!(unrestored)))
+                }
+            }
+        }
+    }
+
+    /// The changes of a plan that is on disk now; what the session knows of them is their after
+    /// bytes.
+    fn committed(&mut self, plan: Vec<Planned>) -> Vec<Change> {
+        let mut seen = self.seen.borrow_mut();
+        plan.into_iter()
+            .map(|p| {
+                seen.insert(p.path.clone(), p.after.as_deref().map(digest));
+                Change { path: p.path, before: p.before, after: p.after }
+            })
+            .collect()
+    }
+}
+
+fn id_error(e: GenError) -> CmdError {
+    CmdError::new(ErrorCode::Io, format!("no transaction id: {e}")).with_detail("reason", "id")
+}
+
+/// The refusal of a session whose recovery left targets alone (ADR 0008 #12).
+fn recovery_blocked(paths: &[String]) -> CmdError {
+    let mut e = CmdError::new(
+        ErrorCode::ReadOnly,
+        "the workspace is read-only (recovery needed): an interrupted change could not be completed; put the files back or remove the journal in .local/journal, then reopen",
+    )
+    .with_detail("reason", ReadOnlyReason::Recovery.as_str());
+    if !paths.is_empty() {
+        e = e.with_detail("paths", json!(paths));
+    }
+    e
+}
+
+/// Reads every target, checks it against what the session last saw and keeps the changes whose
+/// bytes differ. Nothing is recorded as seen when a target is in conflict.
+fn make_plan(files: &dyn Files, seen: &RefCell<HashMap<String, Option<String>>>, ops: Vec<Staged>) -> Result<Vec<Planned>, CmdError> {
+    let mut read = Vec::with_capacity(ops.len());
+    for (path, after) in ops {
+        let before = files.read(&path)?;
+        let now = before.as_deref().map(digest);
+        if seen.borrow().get(&path).is_some_and(|was| *was != now) {
+            return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since it was read; nothing was written", clipped(&path)))
+                .with_detail("path", clipped(&path))
+                .with_detail("reason", "changed"));
+        }
+        read.push((path, before, after, now));
+    }
+    let mut seen = seen.borrow_mut();
+    let mut plan = Vec::with_capacity(read.len());
+    for (path, before, after, now) in read {
+        seen.insert(path.clone(), now);
+        if before != after {
+            plan.push(Planned { path, before, after });
+        }
+    }
+    Ok(plan)
+}
+
+/// Writes and removes in order; `done` collects what was touched, for the rollback.
+fn apply_direct(files: &mut dyn Files, plan: &[Planned], done: &mut Vec<Staged>) -> Result<(), CmdError> {
+    for p in plan {
+        // Noted first, so a write that fails half-way is restored too.
+        done.push((p.path.clone(), p.before.clone()));
+        match &p.after {
+            Some(bytes) => files.write(&p.path, bytes)?,
+            None => files.remove(&p.path)?,
+        }
+    }
+    Ok(())
+}
+
+/// One change per file: the bytes before the first step and after the last.
+fn merge(steps: &[Step]) -> Vec<Change> {
+    let mut out: Vec<Change> = Vec::new();
+    for c in steps.iter().flat_map(|s| s.changes.iter()) {
+        match out.iter_mut().find(|o| o.path == c.path) {
+            Some(o) => o.after = c.after.clone(),
+            None => out.push(c.clone()),
+        }
+    }
+    out.retain(|c| c.before != c.after);
+    out
+}
+
+fn clipped(path: &str) -> String {
+    path.chars().take(200).collect()
+}
+
+/// `Files::read` behind the panic backstop.
+fn safe_read(files: &dyn Files, path: &str) -> Result<Option<Vec<u8>>, CmdError> {
+    match catch_unwind(AssertUnwindSafe(|| files.read(path))) {
+        Ok(r) => Ok(r?),
+        Err(_) => Err(CmdError::internal()),
+    }
+}
+
+/// Restores the touched files in reverse; returns the paths that could not be restored.
+fn rollback(files: &mut dyn Files, journal: Vec<Staged>) -> Vec<String> {
+    let mut unrestored = Vec::new();
+    for (path, before) in journal.into_iter().rev() {
+        let done = catch_unwind(AssertUnwindSafe(|| {
+            // A file that already holds its old bytes (the failed write left it alone) is not touched.
+            if files.read(&path).is_ok_and(|now| now == before) {
+                return Ok(());
+            }
+            match &before {
+                Some(bytes) => files.write(&path, bytes),
+                None => files.remove(&path),
+            }
+        }));
+        if !matches!(done, Ok(Ok(()))) {
+            unrestored.push(path);
+        }
+    }
+    unrestored
+}

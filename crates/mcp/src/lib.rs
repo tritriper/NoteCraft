@@ -1,5 +1,213 @@
-//! NoteCraft MCP server (layer L5): exposes every command of the engine's registry as a Model
-//! Context Protocol tool, so an agent can do what a user does.
+//! NoteCraft MCP server (layer L5): exposes the engine's commands to an agent as Model Context
+//! Protocol tools over stdio, confined to the automation roots.
 //!
-//! Scaffold (US-L0-01): no behaviour yet.
+//! Three tools: `list_commands` (the registry with each command's parameters schema), `execute`
+//! (one command by id) and `batch` (several commands as one undo step, all or nothing). A command
+//! error is a tool result with `isError: true` and the error object in `structuredContent`; only
+//! a malformed request or an unknown tool is a JSON-RPC error. The protocol machinery (framing,
+//! the 1 MiB line limit, lifecycle, argument checks) is craft-libs `craft-mcp-server`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+use std::io::{BufRead, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use craft_mcp_server::{Effect, Info, Options, Server, Tools, object, string, text_result, tool};
+use notecraft_engine::{CmdError, ErrorCode, Process, Registry, Roots, Session};
+use serde_json::{Map, Value, json};
+
+/// Longest request line the server reads, in bytes.
+pub const MAX_REQUEST: usize = 1024 * 1024;
+/// Most commands in one `batch`.
+pub const MAX_BATCH: usize = 1000;
+/// Longest string kept in an error object: a hostile path or id cannot make a reply huge.
+const MAX_STRING: usize = 1000;
+
+/// What a server runs with.
+pub struct ServeConfig {
+    pub registry: Registry,
+    /// How long a command waits for another writer.
+    pub lock_wait: Duration,
+    /// Commands read only below this folder.
+    pub read_root: PathBuf,
+    /// Commands write only below this folder.
+    pub write_root: PathBuf,
+    /// A project folder (below the read root) opened before serving; none: the agent opens one.
+    pub workspace: Option<String>,
+}
+
+/// Why the server did not run to the end of its input.
+#[derive(Debug)]
+pub enum ServeError {
+    /// The roots or the workspace were refused; nothing was served.
+    Setup(CmdError),
+    /// The connection failed.
+    Io(std::io::Error),
+}
+
+/// Serves MCP on `input` and `output` until `input` closes. Never panics on hostile input.
+pub fn serve(config: ServeConfig, input: impl BufRead, output: impl Write) -> Result<(), ServeError> {
+    let roots = Roots::new(&config.read_root, &config.write_root).map_err(ServeError::Setup)?;
+    let mut session = Session::new(config.registry);
+    session.set_roots(Some(roots));
+    session.set_process(Process::Mcp);
+    session.set_lock_wait(config.lock_wait);
+    if let Some(path) = &config.workspace {
+        session.run("workspace.open", &json!({ "path": path })).map_err(ServeError::Setup)?;
+    }
+    let info = Info { name: "notecraft", title: "NoteCraft", version: env!("CARGO_PKG_VERSION"), max_line: MAX_REQUEST };
+    let mut server = Server::new(info, EngineTools { session }).with_options(Options { strict_request_ids: true, ..Options::default() });
+    server.serve(input, output).map_err(ServeError::Io)
+}
+
+struct EngineTools {
+    session: Session,
+}
+
+const INSTRUCTIONS: &str = "NoteCraft: pages, databases and tasks in a folder. list_commands shows every command with its \
+parameters; execute runs one; batch runs several as one undo step (all or nothing). Without a workspace, run \
+workspace.create or workspace.open first. Paths must lie inside the automation roots.";
+
+impl Tools for EngineTools {
+    fn instructions(&self) -> String {
+        INSTRUCTIONS.to_string()
+    }
+
+    fn list(&mut self) -> Vec<Value> {
+        let step = object(
+            json!({
+                "command": string("The command id, such as workspace.info"),
+                "params": { "type": "object", "description": "The command's parameters (see list_commands)" },
+            }),
+            &["command"],
+        );
+        vec![
+            tool(
+                "list_commands",
+                "List commands",
+                "Every registered command: id, label, location, parameters schema and whether it changes the workspace.",
+                object(json!({ "query": string("Keep the commands whose id or label contains this text, ignoring case") }), &[]),
+                Effect::ReadOnly,
+            ),
+            tool(
+                "execute",
+                "Run a command",
+                "Runs one command by id. A failure is a result with isError and the error object.",
+                object(
+                    json!({
+                        "command": string("The command id, such as workspace.info"),
+                        "params": { "type": "object", "description": "The command's parameters (see list_commands)" },
+                    }),
+                    &["command"],
+                ),
+                Effect::Files,
+            ),
+            tool(
+                "batch",
+                "Run commands as one step",
+                "Runs the commands in order as one undo step: all or none. At the first failure the earlier ones are taken back \
+                 and the error names the command that failed (details.index).",
+                object(
+                    json!({ "commands": { "type": "array", "description": "The commands, in order (at most 1000)", "items": step } }),
+                    &["commands"],
+                ),
+                Effect::Files,
+            ),
+        ]
+    }
+
+    fn call(&mut self, name: &str, args: &Value) -> Value {
+        let session = &mut self.session;
+        match catch_unwind(AssertUnwindSafe(|| dispatch(session, name, args))) {
+            Ok(Ok(value)) => ok(&value, summary(name, args)),
+            Ok(Err(error)) => failure(&error),
+            Err(_) => failure(&CmdError::internal()),
+        }
+    }
+}
+
+fn summary(name: &str, args: &Value) -> String {
+    match name {
+        "execute" => format!("ok: {}", clip(args.get("command").and_then(Value::as_str).unwrap_or(""))),
+        "batch" => "ok: batch".to_string(),
+        _ => "ok".to_string(),
+    }
+}
+
+fn clip(text: &str) -> String {
+    text.chars().take(200).collect()
+}
+
+fn dispatch(session: &mut Session, name: &str, args: &Value) -> Result<Value, CmdError> {
+    match name {
+        "list_commands" => {
+            let needle = args.get("query").and_then(Value::as_str).map(str::to_lowercase).unwrap_or_default();
+            let commands: Vec<Value> = session
+                .registry()
+                .list()
+                .iter()
+                .filter(|c| needle.is_empty() || c.id.to_lowercase().contains(&needle) || c.label.to_lowercase().contains(&needle))
+                .map(|c| c.to_json())
+                .collect();
+            Ok(json!({ "commands": commands }))
+        }
+        "execute" => {
+            let (id, params) = command_of(args, None)?;
+            session.run(&id, &params)
+        }
+        "batch" => {
+            let items =
+                args.get("commands").and_then(Value::as_array).ok_or_else(|| CmdError::invalid(Some("commands"), "commands must be a list"))?;
+            if items.len() > MAX_BATCH {
+                return Err(CmdError::invalid(Some("commands"), format!("a batch has at most {MAX_BATCH} commands")));
+            }
+            let commands = items.iter().enumerate().map(|(i, item)| command_of(item, Some(i))).collect::<Result<Vec<_>, _>>()?;
+            Ok(json!({ "results": session.batch(&commands)? }))
+        }
+        _ => Err(CmdError::new(ErrorCode::UnknownCommand, "unknown tool")),
+    }
+}
+
+/// The command id and parameters of an `execute` call or one `batch` item.
+fn command_of(item: &Value, index: Option<usize>) -> Result<(String, Value), CmdError> {
+    let at = |e: CmdError| match index {
+        Some(i) => e.with_detail("index", i as u64),
+        None => e,
+    };
+    let Some(id) = item.get("command").and_then(Value::as_str) else {
+        return Err(at(CmdError::invalid(Some("command"), "command must be a command id")));
+    };
+    let params = match item.get("params") {
+        None | Some(Value::Null) => Value::Object(Map::new()),
+        Some(p) => p.clone(),
+    };
+    Ok((id.to_string(), params))
+}
+
+/// A successful tool result: the value as `structuredContent` (an object) and a short text.
+fn ok(value: &Value, text: String) -> Value {
+    let structured = if value.is_object() { value.clone() } else { json!({ "result": value }) };
+    let mut result = text_result(text, false);
+    result["structuredContent"] = structured;
+    result
+}
+
+/// A command error: `isError`, `"<code>: <message>"` and the error object.
+fn failure(error: &CmdError) -> Value {
+    let mut object = error.to_json();
+    clip_strings(&mut object);
+    let text = format!("{}: {}", error.code.as_str(), clip(&error.message));
+    let mut result = text_result(text, true);
+    result["structuredContent"] = object;
+    result
+}
+
+fn clip_strings(value: &mut Value) {
+    match value {
+        Value::String(s) if s.chars().count() > MAX_STRING => *s = s.chars().take(MAX_STRING).collect(),
+        Value::Array(items) => items.iter_mut().for_each(clip_strings),
+        Value::Object(map) => map.values_mut().for_each(clip_strings),
+        _ => {}
+    }
+}

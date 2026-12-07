@@ -12,3 +12,4 @@ workspace = true
 
 [dependencies]
 notecraft-model = { workspace = true }
+pulldown-cmark = { workspace = true }

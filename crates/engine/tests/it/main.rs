@@ -1,0 +1,15 @@
+//! Acceptance tests of US-L0-02 (session, undo/redo, command registry), US-L0-03 (workspace) US-L0-10 (transactions) and US-L0-11 (workspace lock): one integration binary.
+
+mod batch;
+mod catalog;
+mod crash;
+mod failures;
+mod hostile;
+mod lock;
+mod params;
+mod registry;
+mod support;
+mod transactions;
+mod undo;
+mod workspace;
+mod workspace_gate12;

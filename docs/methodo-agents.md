@@ -1,7 +1,8 @@
 > Committed copy of the team methodology (2026-11-27). In this repository the spec lives at
 > `plan/spec/` (a gitignored local copy of the spec repository), so the agent files in
 > [`.claude/agents/`](../.claude/agents/) use `plan/spec/…` where the annex says `spec/…`, and
-> report spec ambiguities to the orchestrator instead of editing the spec.
+> report spec ambiguities to the orchestrator instead of editing the spec. Branches follow
+> ADR 0002: `dev` plays the role of `develop` and story branches are `feat/lx-nn-slug`.
 
 # NoteCraft — méthodo de développement par sous-agents
 
@@ -258,7 +259,9 @@ You check one branch diff against the clean-room wall. You never modify code.
 
 Fail the audit if the diff contains any of:
 - a third-party product brand in identifiers, file names, UI strings or docs;
-- any term from docs/cleanroom-denylist.txt (case-insensitive);
+- any term from docs/cleanroom-denylist.txt (case-insensitive, whole words; outside that
+  file; a hit on the first term alone, also an ordinary word, is checked by
+  hand);
 - text copied from the reference product beyond feature names;
 - an asset file without a row in ATTRIBUTION.md, or a bundled proprietary font;
 - code copied from GPL/LGPL/AGPL projects (flag suspicious large verbatim blocks).
