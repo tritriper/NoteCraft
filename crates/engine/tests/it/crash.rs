@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use notecraft_engine::{CmdResult, CommandSpec, Ctx, Field, FileError, Files, Handler, Kind, ParamsSchema, Session};
+use notecraft_engine::{CmdResult, CommandSpec, Ctx, DirEntry, Field, FileError, Files, Handler, Kind, ParamsSchema, Session};
 use notecraft_store::{JOURNAL_DIR, digest};
 use serde_json::{Map, Value, json};
 
@@ -171,6 +171,12 @@ impl Files for CrashFiles {
     fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
         let root = self.inner.0.clone();
         self.mutate(Op::Rename, to, |_| rename_on_disk(&root, from, to))
+    }
+    fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        if self.ctl.crashed() {
+            return Err(crash_error(folder));
+        }
+        self.inner.list(folder)
     }
     fn journals(&self) -> Result<Vec<String>, FileError> {
         if self.ctl.crashed() {

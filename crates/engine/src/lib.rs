@@ -24,7 +24,7 @@ mod workspace;
 
 pub use ctx::Ctx;
 pub use error::{CmdError, CmdResult, ErrorCode};
-pub use files::{FileError, Files};
+pub use files::{DirEntry, EntryKind, FileError, Files};
 pub use history::UNDO_LIMIT;
 pub use lock::{LOCK_WAIT, Process};
 pub use registry::{CommandInfo, CommandSpec, Handler, Lifecycle, Registry};

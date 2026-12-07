@@ -7,6 +7,8 @@ mod crash;
 mod failures;
 mod hostile;
 mod lock;
+mod pages;
+mod pages_crash;
 mod params;
 mod registry;
 mod support;

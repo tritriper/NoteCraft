@@ -5,4 +5,5 @@ mod cli;
 mod hostile;
 mod lock;
 mod mcp;
+mod pages;
 mod support;

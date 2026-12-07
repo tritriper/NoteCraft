@@ -498,3 +498,25 @@ fn at_l0_13_a_cli_commands_and_mcp_list_commands_agree_on_ids_and_schemas() {
     assert!(cli.len() > 1, "the fixture commands are listed");
     assert_eq!(cli, mcp, "fixture registry: same ids, same params schemas and flags");
 }
+
+// AT-L1-01-f (the MCP half; the CLI half is in pages.rs; the window listing moves to US-L1-24, G2-12)
+#[test]
+fn at_l1_01_f_mcp_execute_page_create_writes_the_file_and_returns_the_page_id() {
+    let s = Scratch::new();
+    let root = s.dir("root");
+    let p = root.join("proj");
+    std::fs::create_dir_all(&p).unwrap();
+    notecraft_engine::Session::new(notecraft_engine::Registry::builtin()).run("workspace.create", &json!({ "path": path_str(&p) })).unwrap();
+    let mut c = Client::binary(&root, Some(&p));
+    let r = c.execute("page.create", json!({ "title": "Via MCP" }));
+    assert!(!is_error(&r), "{r}");
+    let id = structured(&r)["page"].as_str().unwrap();
+    assert!(is_crockford_id(id), "{r}");
+    let path = p.join("notecraft").join(structured(&r)["path"].as_str().unwrap());
+    let text = std::fs::read_to_string(path).unwrap();
+    assert!(text.contains(&format!("id: {id}")) && text.contains("title: Via MCP"));
+    // A command error is a tool result with the error object.
+    let bad = c.execute("page.restore", json!({ "page": id }));
+    assert!(is_error(&bad));
+    assert_eq!(structured(&bad)["code"], json!("not_found"));
+}

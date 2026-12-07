@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use notecraft_engine::{CmdError, CmdResult, CommandSpec, Ctx, ErrorCode, Field, FileError, Files, Handler, Kind, ParamsSchema, Registry, Session};
+use notecraft_engine::{
+    CmdError, CmdResult, CommandSpec, Ctx, DirEntry, EntryKind, ErrorCode, Field, FileError, Files, Handler, Kind, ParamsSchema, Registry, Session,
+};
 use serde_json::{Map, Value, json};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -84,6 +86,29 @@ impl Files for DirFiles {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(file_error(path, &e)),
         }
+    }
+    fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        let rd = match std::fs::read_dir(self.0.join(folder)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(file_error(folder, &e)),
+        };
+        let mut out = Vec::new();
+        for e in rd {
+            let e = e.map_err(|e| file_error(folder, &e))?;
+            let Ok(name) = e.file_name().into_string() else { continue };
+            let t = e.file_type().map_err(|e| file_error(folder, &e))?;
+            let kind = if t.is_file() {
+                EntryKind::File
+            } else if t.is_dir() {
+                EntryKind::Dir
+            } else {
+                EntryKind::Other
+            };
+            out.push(DirEntry { name, kind });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
     }
 }
 

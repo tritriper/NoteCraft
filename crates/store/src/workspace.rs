@@ -24,6 +24,14 @@ const GITATTRIBUTES: &str = "*.md text eol=lf\n*.json text eol=lf\n";
 /// Folders `create` makes. Git keeps no empty folders, so `open` tolerates any of them missing.
 const FOLDERS: [&str; 2] = ["pages", "attachments"];
 
+/// What a folder entry is (`Workspace::list`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Other,
+}
+
 /// How to open a workspace.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpenMode {
@@ -220,6 +228,51 @@ impl Workspace {
             Err(e) if is_absent(&e) => Ok(None),
             Err(e) => Err(io_error(&full, &e)),
         }
+    }
+
+    /// The first `max` bytes of a regular file, or `None` when it does not exist.
+    pub fn read_head(&self, path: &RelPath, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
+        let full = self.confined(path)?;
+        match fs::metadata(&full) {
+            Ok(m) if m.is_file() => {
+                let mut bytes = Vec::new();
+                let file = fs::File::open(&full).map_err(|e| io_error(&full, &e))?;
+                file.take(u64::try_from(max).unwrap_or(u64::MAX)).read_to_end(&mut bytes).map_err(|e| io_error(&full, &e))?;
+                Ok(Some(bytes))
+            }
+            Ok(_) => Err(StoreError::Io { path: path.as_str().to_string(), message: "not a regular file".to_string() }),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_error(&full, &e)),
+        }
+    }
+
+    /// The entries of a folder, in name order: files, folders, and everything else (links,
+    /// devices) as `Other`; links are never followed. An absent folder is empty. Names that are
+    /// not UTF-8 are left out. At most 100,000 entries, else an error.
+    pub fn list(&self, folder: &RelPath) -> Result<Vec<(String, EntryKind)>, StoreError> {
+        const MAX_ENTRIES: usize = 100_000;
+        let full = self.confined(folder)?;
+        let rd = match fs::read_dir(&full) {
+            Ok(rd) => rd,
+            Err(e) if is_absent(&e) => return Ok(Vec::new()),
+            Err(e) => return Err(io_error(&full, &e)),
+        };
+        let mut out = Vec::new();
+        for entry in rd {
+            let entry = entry.map_err(|e| io_error(&full, &e))?;
+            if out.len() >= MAX_ENTRIES {
+                return Err(StoreError::Io { path: clip(folder.as_str()), message: "too many entries in a folder".to_string() });
+            }
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            let kind = match entry.file_type() {
+                Ok(t) if t.is_file() => EntryKind::File,
+                Ok(t) if t.is_dir() => EntryKind::Dir,
+                _ => EntryKind::Other,
+            };
+            out.push((name, kind));
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(out)
     }
 
     /// Creates or replaces a file atomically, creating the parent folders it needs.
