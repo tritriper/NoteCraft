@@ -1,6 +1,6 @@
-//! US-L1-02: minimal rewrite of inline link destinations (file-format §4.6). Only the bytes of a
-//! destination change; images, autolinks, code, reference definitions and the front matter are
-//! left alone.
+//! US-L1-02: minimal rewrite of link destinations (file-format §4.6, gate 2.2). Only the bytes of
+//! a destination change: inline links, inline images and reference definitions are offered;
+//! autolinks, code and the front matter are left alone.
 
 use notecraft_md::links::{TooManyLinks, rewrite_link_destinations};
 
@@ -35,11 +35,22 @@ fn links_in_every_block_are_seen_and_other_forms_are_not() {
 - item [in list](l.md)\n\
 > quote [in quote](q.md)\n\n\
 | h |\n|---|\n| [in table](t.md) |\n\n\
-Empty [](e.md) and nested [a [b] c](n.md) and <u.md> and ![img](i.png) and [ref][r].\n\n\
+Empty [](e.md) and nested [a [b] c](n.md) and <u.md> and ![img](i.png) and ![](ie.png) and [ref][r].\n\n\
 ```\n[in code](c.md)\n```\n\n\
 `[span](s.md)` and [angle](<sp ace.md>) and [paren](p(1).md) and [http](https://x.org/a.md).\n\n\
 [r]: d.md\n";
-    assert_eq!(seen(text), vec!["l.md", "q.md", "t.md", "e.md", "n.md", "sp ace.md", "p(1).md", "https://x.org/a.md"]);
+    assert_eq!(seen(text), vec!["l.md", "q.md", "t.md", "e.md", "n.md", "i.png", "ie.png", "sp ace.md", "p(1).md", "https://x.org/a.md", "d.md"]);
+}
+
+#[test]
+fn images_and_reference_definitions_change_only_their_destination_bytes() {
+    let text = "![alt *x*](a.png \"cap\") and [![in link](b.png)](c.md) and ![ref img][r] and ![](empty.png)\n\n[r]: <d e.png> 'title'\n[s]:\n   f.md#frag\n\n```\n[t]: code.md\n```\n";
+    assert_eq!(seen(text), vec!["a.png", "b.png", "c.md", "empty.png", "d e.png", "f.md#frag"]);
+    let out = rewrite_link_destinations(text, 100, &mut |d| Some(format!("z/{d}"))).unwrap().unwrap();
+    assert_eq!(
+        out,
+        "![alt *x*](z/a.png \"cap\") and [![in link](z/b.png)](z/c.md) and ![ref img][r] and ![](z/empty.png)\n\n[r]: <z/d e.png> 'title'\n[s]:\n   z/f.md#frag\n\n```\n[t]: code.md\n```\n"
+    );
 }
 
 #[test]
@@ -87,8 +98,8 @@ fn destinations_lists_what_the_rewrite_would_offer_and_what_it_leaves_alone() {
     let found = notecraft_md::links::destinations(text, 100).unwrap();
     let offered: Vec<&str> = found.iter().filter(|d| d.offered).map(|d| d.dest.as_str()).collect();
     let left: Vec<&str> = found.iter().filter(|d| !d.offered).map(|d| d.dest.as_str()).collect();
-    assert_eq!(offered, ["a.md"]);
-    assert!(left.contains(&"img.png") && left.contains(&"d.md") && left.contains(&"a&b.md"), "{left:?}");
+    assert_eq!(offered, ["a.md", "img.png", "d.md"], "inline links, images and definitions");
+    assert_eq!(left, ["a&b.md"], "a destination read differently from its bytes");
     assert!(!left.contains(&"c.md"), "code is not a link");
     assert_eq!(notecraft_md::links::destinations(&"[a](a.md) ".repeat(11), 10), Err(TooManyLinks));
 }

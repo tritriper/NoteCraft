@@ -111,7 +111,7 @@ fn at_l1_11_b_open_and_close_leave_every_file_outside_cache_and_local_unchanged(
     }
     // A stray file of another kind and a front matter that cannot be read.
     w.put("pages/notes.txt", b"not markdown\n");
-    w.put("pages/broken.md", b"---\ntitle: never closed\n\nbody\n");
+    w.put("pages/broken.md", b"---\ntitle: bad\nstray line\n---\nbody\n");
     let before = w.tree_hash();
     assert!(before.len() > HAND_FILES.len(), "the tree holds the fixtures: {before:?}");
 
@@ -231,7 +231,7 @@ fn adopted_names_do_not_get_in_the_way_of_new_pages() {
 #[test]
 fn unreadable_front_matter_is_kept_listed_and_reported() {
     let mut w = W::new();
-    let unclosed = "---\ntitle: never closed\n\nbody\n";
+    let unclosed = "---\ntitle: bad\nstray line\n---\nbody\n";
     let oversized = format!("---\n{}---\nbody\n", "k: v\n".repeat(20_000));
     w.put("pages/unclosed.md", unclosed.as_bytes());
     w.put("pages/big.md", oversized.as_bytes());
@@ -244,7 +244,10 @@ fn unreadable_front_matter_is_kept_listed_and_reported() {
     assert_eq!(paths, ["pages/big.md", "pages/unclosed.md"]);
     for n in notices {
         assert_eq!(n["code"], json!("front_matter_unreadable"));
-        assert_eq!(n["message"], json!("The metadata of this page could not be read"));
+        let (path, message) = (n["path"].as_str().unwrap(), n["message"].as_str().unwrap());
+        let reason = if path == "pages/big.md" { "oversized" } else { "unreadable" };
+        assert!(message.starts_with("The metadata of this page could not be read"), "{message}");
+        assert!(message.contains(reason) && message.contains(path), "the reason and the path are in the message: {message}");
     }
 
     let (id, big) = (w.id_of("unclosed.md"), w.id_of("big.md"));
@@ -259,8 +262,9 @@ fn unreadable_front_matter_is_kept_listed_and_reported() {
                 assert_eq!(e.code.as_str(), "not_found", "not in the trash, so nothing to restore");
                 continue;
             }
-            assert_eq!(e.code.as_str(), "invalid_params", "{cmd}");
-            assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("front_matter_unreadable"), "{cmd}");
+            assert_eq!(e.code.as_str(), "read_only", "{cmd}");
+            let want = if *page == big { "oversized" } else { "unreadable" };
+            assert_eq!(e.details.get("reason").and_then(Value::as_str), Some(want), "{cmd}");
         }
     }
     // It is a page like another: a child can be created below it, and nothing is rewritten.
@@ -277,7 +281,7 @@ fn unreadable_front_matter_is_kept_listed_and_reported() {
 
 // SPEC 5.1.11: a front matter over the key limit cannot be parsed within limits
 #[test]
-fn a_front_matter_over_the_key_limit_is_unreadable_not_oversized() {
+fn a_front_matter_over_the_key_limit_is_oversized() {
     let mut w = W::new();
     let many = format!("---\n{}---\nbody\n", (0..1_500).map(|i| format!("k{i}: v\n")).collect::<String>());
     assert!(many.len() < 64 * 1024);
@@ -286,22 +290,25 @@ fn a_front_matter_over_the_key_limit_is_unreadable_not_oversized() {
     let notices = opened["notices"].as_array().expect("notices on open");
     assert!(notices.iter().any(|n| n["code"] == json!("front_matter_unreadable") && n["path"] == json!("pages/many.md")), "{opened}");
     let e = w.err("page.rename", json!({ "page": w.id_of("many.md"), "title": "New" }));
-    assert_eq!(e.code.as_str(), "invalid_params");
-    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("front_matter_unreadable"));
+    assert_eq!(e.code.as_str(), "read_only");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("oversized"));
     assert_eq!(w.text("pages/many.md"), many);
 }
 
-// ADR 0015 #4: an invalid id value is replaced on the first write, other keys stay
+// file-format §4.0 (gate 2.1, replaces ADR 0015 #4): an invalid id is never replaced silently
 #[test]
-fn an_invalid_id_value_is_replaced_by_the_derived_id_on_first_write() {
+fn an_invalid_id_value_makes_the_front_matter_unreadable_and_is_never_replaced() {
     let mut w = W::new();
-    w.put("pages/odd.md", b"---\nid: not-an-id\ntags: [a, b]\n---\nbody\n");
-    w.reopen();
+    let text = "---\nid: not-an-id\ntags: [a, b]\n---\nbody\n";
+    w.put("pages/odd.md", text.as_bytes());
+    let opened = w.reopen();
+    let notices = opened["notices"].as_array().expect("notices on open");
+    assert!(notices.iter().any(|n| n["code"] == json!("front_matter_unreadable") && n["path"] == json!("pages/odd.md")), "{opened}");
     let id = w.id_of("odd.md");
-    w.ok("page.trash", json!({ "page": id }));
-    let text = w.text("pages/odd.md");
-    assert!(text.contains(&format!("id: {id}\n")) && !text.contains("not-an-id"), "{text:?}");
-    assert!(text.contains("tags: [a, b]\n") && text.ends_with("---\nbody\n"), "{text:?}");
+    let e = w.err("page.trash", json!({ "page": id }));
+    assert_eq!(e.code.as_str(), "read_only");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("unreadable"));
+    assert_eq!(w.text("pages/odd.md"), text, "the file is never rewritten");
 }
 
 // Rule 15: dropped notices are counted
@@ -309,7 +316,7 @@ fn an_invalid_id_value_is_replaced_by_the_derived_id_on_first_write() {
 fn notices_over_the_cap_end_with_a_count_of_the_dropped() {
     let mut w = W::new();
     for i in 0..230 {
-        w.put(&format!("pages/u{i:03}.md"), b"---\nnever closed\n");
+        w.put(&format!("pages/u{i:03}.md"), b"---\ntitle: bad\nstray line\n---\n");
     }
     let opened = w.reopen();
     let notices = opened["notices"].as_array().expect("notices");

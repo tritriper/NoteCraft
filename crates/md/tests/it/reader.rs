@@ -68,9 +68,44 @@ fn the_fence_state_tells_unreadable_from_absent() {
     assert_eq!(frontmatter::fence_state("--- not a fence\nx\n"), FenceState::Absent);
     assert_eq!(frontmatter::fence_state("---\nid: x\n---\nbody"), FenceState::Closed);
     assert_eq!(frontmatter::fence_state("\u{feff}---\r\nid: x\r\n---\r\n"), FenceState::Closed);
-    assert_eq!(frontmatter::fence_state("---\nid: x\nnever closed\n"), FenceState::Unclosed);
-    assert_eq!(frontmatter::fence_state("---\n"), FenceState::Unclosed);
+    assert_eq!(frontmatter::fence_state("---\nid: x\nstray text\n---\nbody"), FenceState::Unreadable, "not YAML");
     assert_eq!(frontmatter::fence_state(&format!("---\n{}---\n", "k: v\n".repeat(20_000))), FenceState::TooLarge);
+}
+
+// file-format §4.0 (gate 2.1): no guessing. A first `---` is front matter only with a closing line
+// and a YAML mapping (or nothing) between; otherwise it is a divider in the body.
+#[test]
+fn a_first_divider_is_body_unless_a_closed_mapping_follows() {
+    for body in [
+        "---\n\nHello\n",
+        "---\nid: x\nnever closed\n",
+        "---\n",
+        "---\nIntro\n---\nrest\n",
+        "---\n- a\n- b\n---\n",
+        "---\nSee https://example.org/x\n---\n",
+    ] {
+        assert_eq!(frontmatter::fence_state(body), FenceState::Absent, "{body:?}");
+        assert_eq!(frontmatter::read_meta(body), Err(FrontMatterError::Missing), "{body:?}");
+        assert_eq!(frontmatter::split_front_matter(body), (None, body), "the text stays whole: {body:?}");
+    }
+    assert_eq!(frontmatter::fence_state("---\n---\nbody"), FenceState::Closed, "empty is a mapping");
+    assert_eq!(frontmatter::fence_state("---\n# only a comment\n---\n"), FenceState::Closed);
+    assert_eq!(frontmatter::fence_state("---\nid: x\n...\nbody"), FenceState::Closed, "`...` closes");
+    assert_eq!(frontmatter::fence_state("---\nitems:\n- a\n- b\n---\n"), FenceState::Closed, "a flush list belongs to its key");
+    // A mapping with a line that is not YAML, or a list before a key, is unreadable.
+    for bad in ["---\ntitle: x\nstray\n---\n", "---\n- a\ntitle: x\n---\n", "---\n  indented\ntitle: x\n---\n"] {
+        assert_eq!(frontmatter::fence_state(bad), FenceState::Unreadable, "{bad:?}");
+        assert_eq!(frontmatter::read_meta(bad), Err(FrontMatterError::Unreadable), "{bad:?}");
+        assert_eq!(frontmatter::split_front_matter(bad), (None, bad), "{bad:?}");
+    }
+}
+
+#[test]
+fn an_oversized_block_without_a_closing_line_in_the_first_64_kib_is_too_large_only_when_it_looks_like_a_mapping() {
+    let mapping = format!("---\n{}", "k: v\n".repeat(20_000));
+    assert_eq!(frontmatter::fence_state(&mapping), FenceState::TooLarge);
+    let prose = format!("---\n{}", "Some prose, not a mapping.\n".repeat(5_000));
+    assert_eq!(frontmatter::fence_state(&prose), FenceState::Absent, "a divider followed by a long body");
 }
 
 /// Hostile front matter: nothing panics and nothing hangs, whatever the bytes.
@@ -93,5 +128,20 @@ fn hostile_front_matter_never_panics() {
     }
     for text in ["---\n- \n---\n", "---\n:\n---\n", "---\n\"\n---\n", "---\nk: [\n---\n", "---\nk: ['\n---\n", "---\nk: \"\\\n---\n"] {
         let _ = frontmatter::read_entries(text);
+    }
+}
+
+// file-format §4.1: `false`, `null`, `~` and an empty value are not in the trash; anything else is.
+#[test]
+fn only_false_null_and_empty_trashed_values_mean_not_trashed() {
+    let trashed = |v: &str| {
+        let m = frontmatter::read_meta(&format!("---\nid: x\ntrashed:{v}\n---\n")).expect("front matter");
+        m.trashed.as_deref().is_some_and(frontmatter::is_trashed_value)
+    };
+    for not in ["", " false", " False", " null", " ~", " # nothing yet", " ''"] {
+        assert!(!trashed(not), "{not:?}");
+    }
+    for yes in [" 2026-12-01T00:00:00Z", " true", " yes", " 0", " [a]", " |\n  text", "\n  - a"] {
+        assert!(trashed(yes), "{yes:?}");
     }
 }

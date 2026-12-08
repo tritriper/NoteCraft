@@ -14,7 +14,7 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::DiskFiles;
 use crate::journal::recover;
 use crate::lock::me;
-use crate::pages::{Adopted, Tree, scan_source};
+use crate::pages::{Tree, scan_source};
 use crate::registry::Lifecycle;
 use crate::roots::{Roots, confine};
 use crate::session::Session;
@@ -209,8 +209,11 @@ fn notices_of(scan: Result<Tree, CmdError>) -> Vec<Value> {
     let mut all: Vec<Value> = tree
         .pages
         .iter()
-        .filter(|p| p.adopted == Some(Adopted::Unreadable))
-        .map(|p| json!({ "code": "front_matter_unreadable", "message": "The metadata of this page could not be read", "path": p.path }))
+        .filter_map(|p| {
+            let reason = p.unreadable()?;
+            let message = format!("The metadata of this page could not be read ({reason}): {}", p.path);
+            Some(json!({ "code": "front_matter_unreadable", "message": message, "path": p.path }))
+        })
         .collect();
     if all.len() > NOTICES_MAX {
         let dropped = all.len() - NOTICES_MAX;

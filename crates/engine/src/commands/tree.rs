@@ -158,7 +158,8 @@ impl Plan {
 /// the page at that exact path.
 enum Target<'a> {
     Page(&'a Page),
-    Unknown,
+    /// Not a page: the path as written.
+    Unknown(String),
     /// More than one page claims the short id and none is at the path: not touched.
     Ambiguous,
 }
@@ -187,13 +188,16 @@ impl<'a> Resolver<'a> {
     }
 
     fn find(&self, path: &str) -> Target<'a> {
+        if !path.ends_with(".md") {
+            return Target::Unknown(path.to_string());
+        }
         if let Some(candidates) = self.by_token.get(&token_of(path)) {
             return match candidates.as_slice() {
                 [one] => Target::Page(one),
                 many => many.iter().find(|p| p.path == path).map_or(Target::Ambiguous, |p| Target::Page(p)),
             };
         }
-        self.by_path.get(path).map_or(Target::Unknown, |p| Target::Page(p))
+        self.by_path.get(path).map_or_else(|| Target::Unknown(path.to_string()), |p| Target::Page(p))
     }
 }
 
@@ -210,10 +214,13 @@ fn token_of(path: &str) -> String {
 fn retarget(raw: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Option<String> {
     let Dest { path, encoded, fragment } = linkpath::parse(raw)?;
     let named = linkpath::join(linkpath::folder_of(from_old), &path)?;
+    if !linkpath::is_workspace_file(&named) {
+        return None;
+    }
     let target_old = match resolver.find(&named) {
         Target::Ambiguous => return None,
         Target::Page(page) => page.path.clone(),
-        Target::Unknown => named,
+        Target::Unknown(path) => path,
     };
     let target_new = plan.map(&target_old);
     if from_old == from_new && target_new.is_none() {
@@ -240,15 +247,20 @@ fn too_deep() -> CmdError {
 }
 
 /// How many links of `text` (written in the file that sits at `from_old` now and at `from_new`
-/// after the move) the rewrite leaves alone and the move breaks: images, reference definitions,
-/// links to files that are not Markdown or that carry a query, whose target moves while the file
-/// does not, or the other way round.
+/// after the move) the rewrite leaves alone and the move breaks: links, images and definitions to
+/// files that are neither a Markdown item nor under `attachments/`, or that carry a query, or that
+/// the parser reads differently from their bytes, whose target moves while the file does not, or
+/// the other way round.
 fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Result<usize, CmdError> {
     let found = destinations(text, LINKS_MAX).map_err(|_| link_limit(from_old))?;
     let file_moves = from_old != from_new;
     let mut count = 0usize;
     for d in found {
-        if d.offered && linkpath::parse(&d.dest).is_some() {
+        let rewritten = d.offered
+            && linkpath::parse(&d.dest)
+                .and_then(|p| linkpath::join(linkpath::folder_of(from_old), &p.path))
+                .is_some_and(|n| linkpath::is_workspace_file(&n));
+        if rewritten {
             continue;
         }
         let Some(path) = linkpath::plain_path(&d.dest) else { continue };
@@ -256,7 +268,7 @@ fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolv
         let target = match resolver.find(&named) {
             Target::Ambiguous => continue,
             Target::Page(page) => page.path.clone(),
-            Target::Unknown => named,
+            Target::Unknown(path) => path,
         };
         let broken = if plan.map(&target).is_some() { !file_moves } else { file_moves && ctx.peek(&target, 1)?.is_some() };
         if broken {
@@ -269,7 +281,7 @@ fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolv
 fn notice(path: &str, count: usize) -> Value {
     json!({
         "code": "links_not_rewritten",
-        "message": "Some links in this page (images, reference links, links with a query or to files that are not pages) were not updated and may no longer work",
+        "message": "Some links in this page (links with a query or to files that are not pages or attachments) were not updated and may no longer work",
         "path": path,
         "count": count,
     })
@@ -301,6 +313,8 @@ fn files_below(ctx: &Ctx<'_>, dir: &str) -> Result<Vec<String>, CmdError> {
                         return Err(too_many());
                     }
                 }
+                // A folder whose name starts with `.` belongs to other tools: it stays (file-format §9.2).
+                EntryKind::Dir if e.name.starts_with('.') => {}
                 EntryKind::Dir if depth < DEPTH_MAX => stack.push((path, depth + 1)),
                 EntryKind::Dir => return Err(CmdError::new(ErrorCode::Io, "the folder is nested too deeply").with_detail("reason", "scan_limit")),
                 EntryKind::Other => {}
@@ -345,7 +359,7 @@ fn stay_page(ctx: &mut Ctx<'_>, q: &Page, st: &mut Stay<'_, '_>) -> Result<(), C
         return Ok(());
     }
     let (text, _) = read_text(ctx, q).map_err(|e| if e.code == ErrorCode::Conflict { conflicted(&q.path) } else { e })?;
-    if matches!(q.adopted, Some(Adopted::Unreadable)) {
+    if matches!(q.adopted, Some(Adopted::Unreadable(_))) {
         return Err(unreadable(q));
     }
     if let Some(changed) = rewrite(&text, &q.path, &q.path, st.resolver, st.plan)? {
@@ -460,7 +474,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let known = resolver.by_path.get(old.as_str()).copied();
         let is_root = *old == page.path;
         if let (true, false, Some(q)) = (moving, is_root, known)
-            && q.adopted == Some(Adopted::Unreadable)
+            && q.unreadable().is_some()
         {
             // Its id follows its path, which changes: it cannot be rewritten, so it cannot move.
             return Err(unreadable(q));

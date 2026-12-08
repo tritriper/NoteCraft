@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
-use notecraft_md::frontmatter::{self, FenceState, MAX_BYTES, Meta};
+use notecraft_md::frontmatter::{self, FenceState, MAX_BYTES, Meta, Value as Yaml};
 use notecraft_model::{Id, order};
 use serde_json::{Value, json};
 
@@ -30,8 +30,10 @@ pub(crate) enum Adopted {
     NoFrontMatter,
     /// A readable front matter without a usable `id`: the id is derived, the keys are kept.
     NoId,
-    /// A front matter that cannot be parsed within the limits: kept raw and never rewritten.
-    Unreadable,
+    /// A front matter that cannot be used, kept as it is and never rewritten (file-format §4.0):
+    /// the reason is `oversized` (over 64 KiB or 1,000 keys) or `unreadable` (not YAML, or an `id`
+    /// that is not a valid id).
+    Unreadable(&'static str),
 }
 
 /// A page found on disk.
@@ -58,8 +60,17 @@ impl Page {
         self.path.strip_suffix(".md").unwrap_or(&self.path)
     }
 
+    /// In the trash: `trashed` has a value other than `false`, `null`, `~` or empty (file-format §4.1).
     pub fn is_trashed(&self) -> bool {
-        self.meta.trashed.is_some()
+        self.meta.trashed.as_deref().is_some_and(frontmatter::is_trashed_value)
+    }
+
+    /// Why the front matter cannot be used, when it cannot.
+    pub fn unreadable(&self) -> Option<&'static str> {
+        match self.adopted {
+            Some(Adopted::Unreadable(reason)) => Some(reason),
+            _ => None,
+        }
     }
 
     /// The page's order key when it is usable (a key that is not counts as absent, G2-65).
@@ -137,13 +148,20 @@ fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>) -> Option
     match frontmatter::fence_state(&text) {
         FenceState::Closed => {
             let meta = frontmatter::read_meta(&text).ok()?;
-            match meta.id.as_deref().and_then(|i| Id::parse(i).ok()) {
-                Some(id) => Some((id, meta, None)),
+            let entries = frontmatter::read_entries(&text).ok()?;
+            let id_key = entries.iter().find(|e| e.key == "id").map(|e| &e.value);
+            match id_key {
+                // An `id` that is not a valid id is never replaced: the page is unreadable.
+                Some(value) => match value {
+                    Yaml::Scalar(s) if Id::parse(s).is_ok() => Id::parse(s).ok().map(|id| (id, meta, None)),
+                    _ => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable("unreadable")))),
+                },
                 None => Some((derived()?, by_stem(meta), Some(Adopted::NoId))),
             }
         }
         FenceState::Absent => Some((derived()?, by_stem(Meta::default()), Some(Adopted::NoFrontMatter))),
-        FenceState::Unclosed | FenceState::TooLarge => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable))),
+        FenceState::TooLarge => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable("oversized")))),
+        FenceState::Unreadable => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable("unreadable")))),
     }
 }
 
