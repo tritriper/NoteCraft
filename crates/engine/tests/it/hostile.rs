@@ -454,3 +454,44 @@ fn at_l0_08_c_a_newly_registered_command_is_swept_without_changing_the_sweep() {
     assert!(report.visited.contains("zzdummy.added"));
     assert_eq!(report.visited.len(), registry.list().len());
 }
+
+/// A page file of the deep sample: `n` is the tail of its id and part of its name.
+fn deep_page(folder: &str, n: usize) -> (String, String) {
+    let text = format!("---\nid: 01KB0A1B2C3D4E5F6G7H{n:06}\ntitle: N{n}\norder: a\n---\nx\n");
+    (format!("{folder}/n{n}.md"), text)
+}
+
+// US-L1-02 review R1: a move that would put pages below the depth the scan reads is an `io` error
+// with nothing written, not a tree that can no longer be listed.
+#[test]
+fn a_move_below_the_scan_depth_is_refused_before_anything_is_written() {
+    let dir = TempDir::new();
+    let project = dir.path().join("deep");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut s = Session::new(registry());
+    s.run("workspace.create", &json!({ "path": project.to_str().unwrap() })).unwrap();
+    let mut files: Vec<(String, String)> = Vec::new();
+    let mut chain = |first: usize, count: usize, start: &str| {
+        let mut folder = start.to_string();
+        for n in first..first + count {
+            let (path, text) = deep_page(&folder, n);
+            folder = path.strip_suffix(".md").unwrap_or(&path).to_string();
+            files.push((path, text));
+        }
+    };
+    chain(1, 60, "pages");
+    chain(100, 9, "pages");
+    for (path, text) in &files {
+        let at = project.join("notecraft").join(path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+    let before = hash_tree(&project);
+    let e = s
+        .run("page.move", &json!({ "page": "01KB0A1B2C3D4E5F6G7H000100", "parent": "01KB0A1B2C3D4E5F6G7H000060" }))
+        .expect_err("a subtree 8 deep does not fit below a chain 60 deep");
+    assert_eq!(e.code.as_str(), "io");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("scan_limit"));
+    assert!(changed(&before, &hash_tree(&project)).is_empty(), "nothing was written");
+    assert!(s.run("page.list", &json!({})).is_ok(), "the tree can still be listed");
+}

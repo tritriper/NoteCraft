@@ -38,6 +38,8 @@ pub enum Kind {
     Bool,
     /// An item id: 26 Crockford base32 characters, read by `Id::parse` (any case).
     Id,
+    /// An item id or `null` (`null` means something, like the root: absent is a different thing).
+    IdOrNull,
     Enum(&'static [&'static str]),
     Array {
         items: &'static Kind,
@@ -161,6 +163,11 @@ fn validate_value(kind: &Kind, v: &Value, path: &str) -> Result<(), CmdError> {
                 return Err(CmdError::invalid(Some(path), format!("{path}: not an id (26 characters of 0-9 and A-Z without I, L, O, U)")));
             }
         }
+        Kind::IdOrNull => {
+            if !v.is_null() {
+                validate_value(&Kind::Id, v, path)?;
+            }
+        }
         Kind::Enum(options) => {
             let s = v.as_str().ok_or_else(|| wrong(path, "a string", v))?;
             if !options.contains(&s) {
@@ -209,6 +216,7 @@ fn kind_schema(kind: &Kind) -> Value {
         Kind::Text { max_bytes } => json!({ "type": "string", "maxLength": (*max_bytes).min(MAX_TEXT_BYTES) }),
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Id => json!({ "type": "string", "minLength": Id::LEN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
+        Kind::IdOrNull => json!({ "type": ["string", "null"], "minLength": Id::LEN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
         Kind::Enum(options) => json!({ "type": "string", "enum": options }),
         Kind::Array { items, max_items } => {
             json!({ "type": "array", "items": kind_schema(items), "maxItems": (*max_items).min(MAX_ARRAY_ITEMS) })
@@ -289,6 +297,20 @@ mod tests {
         let j = ID_SCHEMA.to_json_schema();
         let pattern = j["properties"]["page"]["pattern"].as_str().unwrap_or("");
         assert!(pattern.starts_with("^[0-7]") && pattern.ends_with("{25}$"));
+    }
+
+    static NULLABLE: [Field; 1] = [Field { name: "parent", kind: Kind::IdOrNull, required: false, description: "an id, or null" }];
+
+    #[test]
+    fn an_id_or_null_accepts_null_but_nothing_else_that_is_not_an_id() {
+        let schema = ParamsSchema(&NULLABLE);
+        assert!(schema.validate(&json!({ "parent": null })).is_ok());
+        assert!(schema.validate(&json!({ "parent": "01JDX3Q5A0Z9V8K3F9X2AB0000" })).is_ok());
+        assert!(schema.validate(&json!({})).is_ok());
+        for bad in [json!(""), json!(5), json!("x".repeat(26)), json!([])] {
+            assert!(schema.validate(&json!({ "parent": bad })).is_err(), "{bad}");
+        }
+        assert_eq!(schema.to_json_schema()["properties"]["parent"]["type"], json!(["string", "null"]));
     }
 
     #[test]

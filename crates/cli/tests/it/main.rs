@@ -8,3 +8,4 @@ mod mcp;
 mod notices;
 mod pages;
 mod support;
+mod tree;

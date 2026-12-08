@@ -319,6 +319,11 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-V2-03", mode: "all", lot: "L5", summary: "Desktop app connected to a server workspace (V2)", commands: &[] },
 ];
 
+/// Rows whose command exists but whose story has not landed: they never count as covered. F-PG-10
+/// (order keys after merges) names `page.move`, which US-L1-02 registered; the merge behaviour is
+/// US-L1-19.
+const NOT_YET: &[&str] = &["F-PG-10"];
+
 /// Whether `id` is a window command (`ui.*`), run by the UI crate and not by a headless session.
 pub fn is_ui_command(id: &str) -> bool {
     id.split_once('.').is_some_and(|(area, _)| area == "ui")
@@ -344,7 +349,11 @@ pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<C
     ROWS.iter()
         .map(|r| {
             let usable = |c: &str| if is_ui_command(c) { ui_enabled(c) } else { headless.get(c).is_some() };
-            Coverage { feature: r.feature, covered: !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)), ui_only: is_ui_only(r) }
+            Coverage {
+                feature: r.feature,
+                covered: !NOT_YET.contains(&r.feature) && !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)),
+                ui_only: is_ui_only(r),
+            }
         })
         .collect()
 }
@@ -352,7 +361,9 @@ pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<C
 /// For each row, whether every command it names is registered in a headless registry; rows naming
 /// `ui.*` ids stay missing here (the CLI = MCP surface covers headless commands only).
 pub fn covered(registry: &Registry) -> Vec<(&'static str, bool)> {
-    ROWS.iter().map(|r| (r.feature, !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some()))).collect()
+    ROWS.iter()
+        .map(|r| (r.feature, !NOT_YET.contains(&r.feature) && !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some())))
+        .collect()
 }
 
 #[cfg(test)]
@@ -366,6 +377,15 @@ mod tests {
         assert!(c.contains(&("F-WS-01", true)));
         assert!(c.contains(&("F-WS-02", true)));
         assert!(c.contains(&("F-CMD-11", true)));
+    }
+
+    #[test]
+    fn a_row_whose_story_has_not_landed_is_not_covered_though_its_command_is_registered() {
+        let registry = Registry::builtin();
+        assert!(registry.get("page.move").is_some());
+        assert!(covered(&registry).contains(&("F-PG-04", true)));
+        assert!(covered(&registry).contains(&("F-PG-10", false)), "order keys after merges is US-L1-19");
+        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-PG-10" && !c.covered));
     }
 
     #[test]

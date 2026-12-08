@@ -58,18 +58,18 @@ fn enabled(s: &Session) -> Option<&'static str> {
     if s.has_files() { None } else { Some("no_workspace") }
 }
 
-fn invalid(field: &str, message: &str) -> CmdError {
+pub(super) fn invalid(field: &str, message: &str) -> CmdError {
     CmdError::invalid(Some(field), format!("{field}: {message}"))
 }
 
-fn id_param(p: &Map<String, Value>, name: &str) -> Result<Option<Id>, CmdError> {
+pub(super) fn id_param(p: &Map<String, Value>, name: &str) -> Result<Option<Id>, CmdError> {
     match p.get(name).and_then(Value::as_str) {
         Some(s) => Id::parse(s).map(Some).map_err(|_| invalid(name, "not an id")),
         None => Ok(None),
     }
 }
 
-fn required_id(p: &Map<String, Value>, name: &str) -> Result<Id, CmdError> {
+pub(super) fn required_id(p: &Map<String, Value>, name: &str) -> Result<Id, CmdError> {
     id_param(p, name)?.ok_or_else(|| invalid(name, "required"))
 }
 
@@ -89,7 +89,7 @@ fn usable_title(t: &str) -> bool {
     t.chars().count() <= TITLE_MAX && !t.chars().any(char::is_control)
 }
 
-fn rev_of(bytes: &[u8]) -> String {
+pub(super) fn rev_of(bytes: &[u8]) -> String {
     digest(bytes).chars().take(10).collect()
 }
 
@@ -97,14 +97,14 @@ fn timestamp(ms: u64) -> Result<String, CmdError> {
     format_created(ms).ok_or_else(|| CmdError::new(ErrorCode::Io, "the clock is outside the years 0 to 9999").with_detail("reason", "clock"))
 }
 
-fn unsupported_order() -> CmdError {
+pub(super) fn unsupported_order() -> CmdError {
     CmdError::new(ErrorCode::Unsupported, "the order keys of the siblings leave no room at that place; nothing was written")
         .with_detail("reason", "order_keys_unusable")
 }
 
 /// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
 /// front matter that is not oversized.
-fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
+pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
     let bytes = ctx.read(&page.path)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
         CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
@@ -133,7 +133,7 @@ fn front_matter_error(page: &Page, e: frontmatter::FrontMatterError) -> CmdError
 }
 
 /// `invalid_params`: the page's front matter cannot be read, so no command rewrites it.
-fn unreadable(page: &Page) -> CmdError {
+pub(super) fn unreadable(page: &Page) -> CmdError {
     CmdError::new(ErrorCode::InvalidParams, format!("{}: the metadata of this page could not be read; it is kept as it is", page.path))
         .with_detail("field", "page")
         .with_detail("reason", "front_matter_unreadable")
@@ -164,14 +164,19 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
     frontmatter::set_key(&out, key, value).map_err(fail)
 }
 
-/// Stages `key` on `page` and returns the new revision. An adopted file gets its front matter
-/// with this write; one whose front matter cannot be read is refused.
-fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, value: Option<&str>) -> Result<String, CmdError> {
-    let new = match page.adopted {
-        None => frontmatter::set_key(text, key, value).map_err(|e| front_matter_error(page, e))?,
-        Some(Adopted::Unreadable) => return Err(unreadable(page)),
-        Some(kind) => first_write(ctx, page, text, kind, key, value)?,
-    };
+/// The text of `page` with `key` set (`None` removes it), and nothing else changed. An adopted file
+/// gets its front matter with this write; one whose front matter cannot be read is refused.
+pub(super) fn keyed_text(ctx: &Ctx<'_>, page: &Page, text: &str, key: &str, value: Option<&str>) -> Result<String, CmdError> {
+    match page.adopted {
+        None => frontmatter::set_key(text, key, value).map_err(|e| front_matter_error(page, e)),
+        Some(Adopted::Unreadable) => Err(unreadable(page)),
+        Some(kind) => first_write(ctx, page, text, kind, key, value),
+    }
+}
+
+/// Stages `key` on `page` and returns the new revision (see [`keyed_text`]).
+pub(super) fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, value: Option<&str>) -> Result<String, CmdError> {
+    let new = keyed_text(ctx, page, text, key, value)?;
     if new != text {
         ctx.write(&page.path, new.as_bytes());
     }
