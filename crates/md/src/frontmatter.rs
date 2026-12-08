@@ -17,10 +17,14 @@ pub const SYSTEM_KEYS: [&str; 6] = ["id", "title", "order", "icon", "created", "
 /// Why a file's front matter cannot be used.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrontMatterError {
-    /// The file does not start with a `---` line, or the closing fence is missing.
+    /// The file has no front matter (file-format §4.0): it does not start with a `---` line, no
+    /// closing line comes within the first 64 KiB, or what lies between is YAML that is not a
+    /// mapping. The text is body.
     Missing,
-    /// The closing fence is further than 64 KiB from the start.
+    /// A front matter that is over 64 KiB (or over 1,000 keys): kept as it is, never rewritten.
     TooLarge,
+    /// Between the fences is a mapping with a line that is not YAML: kept as it is, never rewritten.
+    Unreadable,
 }
 
 impl std::fmt::Display for FrontMatterError {
@@ -28,6 +32,7 @@ impl std::fmt::Display for FrontMatterError {
         match self {
             FrontMatterError::Missing => f.write_str("the file has no front matter"),
             FrontMatterError::TooLarge => f.write_str("the front matter is larger than 64 KiB"),
+            FrontMatterError::Unreadable => f.write_str("the front matter is not readable"),
         }
     }
 }
@@ -77,6 +82,41 @@ fn split_line(s: &str) -> (&str, &str) {
     }
 }
 
+/// What the lines between two fences are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// Nothing, or comments only, or a mapping.
+    Mapping,
+    /// YAML that is not a mapping (a paragraph, a list): not front matter.
+    NotMapping,
+    /// A mapping with a line that is neither a key, a continuation, a comment nor blank.
+    Invalid,
+}
+
+/// Classifies the lines between two fences within the subset this reader understands.
+fn shape(lines: &[Line<'_>]) -> Shape {
+    let (mut keys, mut stray, mut content) = (false, false, false);
+    for line in lines {
+        let t = line.text;
+        let body = t.trim();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        content = true;
+        if key_of(t).is_some() {
+            keys = true;
+        } else if !keys || !continues(t) {
+            // Before the first key anything is stray; after it, only a continuation is not.
+            stray = true;
+        }
+    }
+    match (keys, stray, content) {
+        (true, false, _) | (false, _, false) => Shape::Mapping,
+        (true, true, _) => Shape::Invalid,
+        (false, _, true) => Shape::NotMapping,
+    }
+}
+
 fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
     let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
     let rest = text.get(bom..).unwrap_or("");
@@ -89,18 +129,30 @@ fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
     let mut lines = Vec::new();
     let mut starts = Vec::new();
     loop {
-        if at - bom > MAX_BYTES {
-            return Err(FrontMatterError::TooLarge);
-        }
-        let Some(tail) = text.get(at..).filter(|t| !t.is_empty()) else { return Err(FrontMatterError::Missing) };
+        let tail = text.get(at..).filter(|t| !t.is_empty());
+        let Some(tail) = tail.filter(|_| at - bom <= MAX_BYTES) else {
+            // No closing line in the first 64 KiB: not front matter, unless those 64 KiB read
+            // like a mapping, which makes it an oversized one.
+            let oversized = tail_is_beyond(text, at, bom) && shape(&lines) == Shape::Mapping;
+            return Err(if oversized { FrontMatterError::TooLarge } else { FrontMatterError::Missing });
+        };
         let (line, line_eol) = split_line(tail);
         if line.trim_end() == "---" || line.trim_end() == "..." {
-            return Ok(Parsed { lines, starts, first, close: at, eol });
+            return match shape(&lines) {
+                Shape::Mapping => Ok(Parsed { lines, starts, first, close: at, eol }),
+                Shape::NotMapping => Err(FrontMatterError::Missing),
+                Shape::Invalid => Err(FrontMatterError::Unreadable),
+            };
         }
         starts.push(at);
         lines.push(Line { text: line, eol: line_eol });
         at += line.len() + line_eol.len();
     }
+}
+
+/// Whether the scan stopped because it passed 64 KiB, not because the text ended.
+fn tail_is_beyond(text: &str, at: usize, bom: usize) -> bool {
+    at - bom > MAX_BYTES && text.get(at..).is_some_and(|t| !t.is_empty())
 }
 
 /// The key of a top-level `key: value` line (plain or quoted key), if it is one.
@@ -173,6 +225,10 @@ fn parse_scalar(value: &str, strict: bool) -> Option<String> {
         let (text, rest) = read_quoted(value)?;
         let rest = rest.trim();
         return if strict && !(rest.is_empty() || rest.starts_with('#')) { None } else { Some(text) };
+    }
+    if value.starts_with('#') {
+        // Only a comment follows the colon.
+        return Some(String::new());
     }
     if value.starts_with(['|', '>', '[', '{', '&', '*', '!']) {
         return None;
@@ -262,14 +318,16 @@ pub enum FenceState {
     Absent,
     /// An opening and a closing fence within the size limit.
     Closed,
-    /// An opening fence and no closing one: the block cannot be parsed.
-    Unclosed,
     /// The closing fence is further than 64 KiB from the start, or the block has more than
     /// [`MAX_KEYS`] keys: the block cannot be parsed.
     TooLarge,
+    /// Between the fences is a mapping with a line that is not YAML: the block cannot be parsed.
+    Unreadable,
 }
 
-/// Whether `text` has a front matter, and if it does, whether it can be parsed within the limits.
+/// Whether `text` has a front matter (file-format §4.0), and if it does, whether it can be parsed
+/// within the limits. A first `---` without a closing line, or with YAML that is not a mapping
+/// after it, is `Absent`: it is a divider in the body.
 pub fn fence_state(text: &str) -> FenceState {
     match parse(text) {
         // Over the key limit, the block cannot be parsed within the limits either (SPEC 5.1.11).
@@ -278,11 +336,8 @@ pub fn fence_state(text: &str) -> FenceState {
             _ => FenceState::Closed,
         },
         Err(FrontMatterError::TooLarge) => FenceState::TooLarge,
-        Err(FrontMatterError::Missing) => {
-            let rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);
-            let (open, eol) = split_line(rest);
-            if open.trim_end() == "---" && !eol.is_empty() { FenceState::Unclosed } else { FenceState::Absent }
-        }
+        Err(FrontMatterError::Unreadable) => FenceState::Unreadable,
+        Err(FrontMatterError::Missing) => FenceState::Absent,
     }
 }
 
@@ -388,11 +443,27 @@ pub fn read_entries(text: &str) -> Result<Vec<Entry>, FrontMatterError> {
     Ok(out)
 }
 
-/// Reads the system keys. `Err(Missing)` when the file has no front matter.
+/// Whether the text of a `trashed` value puts a page in the trash (file-format §4.1): `false`,
+/// `null`, `~` and an empty value do not; any other value does.
+pub fn is_trashed_value(value: &str) -> bool {
+    let v = value.trim();
+    !(v.is_empty() || v == "~" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("null"))
+}
+
+/// Reads the system keys. `Err(Missing)` when the file has no front matter. A `trashed` value that
+/// is not a scalar (a list, a block scalar) reads as the text `(value)`: it is not an empty one.
 pub fn read_meta(text: &str) -> Result<Meta, FrontMatterError> {
     let p = parse(text)?;
     let get = |key: &str| entry(&p, key).and_then(|r| p.lines.get(r.start)).and_then(|l| scalar_text(l.text));
-    Ok(Meta { id: get("id"), title: get("title"), order: get("order"), icon: get("icon"), created: get("created"), trashed: get("trashed") })
+    let trashed = entry(&p, "trashed").and_then(|r| {
+        let first = p.lines.get(r.start)?;
+        let more = p.lines.get(r.start + 1..r.end).unwrap_or(&[]).iter().any(|l| !l.text.trim().is_empty() && !l.text.trim_start().starts_with('#'));
+        match scalar_text(first.text) {
+            Some(v) if !more => Some(v),
+            _ => Some("(value)".to_string()),
+        }
+    });
+    Ok(Meta { id: get("id"), title: get("title"), order: get("order"), icon: get("icon"), created: get("created"), trashed })
 }
 
 /// Whether the file holds Git conflict markers: a line starting `<<<<<<<` and, later, one

@@ -126,17 +126,20 @@ fn front_matter_error(page: &Page, e: frontmatter::FrontMatterError) -> CmdError
                 .with_detail("reason", "oversized")
                 .with_detail("path", page.path.as_str())
         }
-        frontmatter::FrontMatterError::Missing => CmdError::new(ErrorCode::Corrupt, format!("{}: the front matter cannot be read", page.path))
-            .with_detail("reason", "front_matter")
-            .with_detail("path", page.path.as_str()),
+        frontmatter::FrontMatterError::Missing | frontmatter::FrontMatterError::Unreadable => {
+            CmdError::new(ErrorCode::Corrupt, format!("{}: the front matter cannot be read", page.path))
+                .with_detail("reason", "front_matter")
+                .with_detail("path", page.path.as_str())
+        }
     }
 }
 
-/// `invalid_params`: the page's front matter cannot be read, so no command rewrites it.
+/// `read_only`: the page's front matter cannot be used (`details.reason`: `oversized` or
+/// `unreadable`), so no command rewrites it (file-format §4.0); it is fixed in source mode.
 pub(super) fn unreadable(page: &Page) -> CmdError {
-    CmdError::new(ErrorCode::InvalidParams, format!("{}: the metadata of this page could not be read; it is kept as it is", page.path))
-        .with_detail("field", "page")
-        .with_detail("reason", "front_matter_unreadable")
+    let reason = page.unreadable().unwrap_or("unreadable");
+    CmdError::new(ErrorCode::ReadOnly, format!("{}: the metadata of this page could not be read ({reason}); it is kept as it is", page.path))
+        .with_detail("reason", reason)
         .with_detail("path", page.path.as_str())
 }
 
@@ -169,7 +172,7 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
 pub(super) fn keyed_text(ctx: &Ctx<'_>, page: &Page, text: &str, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     match page.adopted {
         None => frontmatter::set_key(text, key, value).map_err(|e| front_matter_error(page, e)),
-        Some(Adopted::Unreadable) => Err(unreadable(page)),
+        Some(Adopted::Unreadable(_)) => Err(unreadable(page)),
         Some(kind) => first_write(ctx, page, text, kind, key, value),
     }
 }
@@ -193,6 +196,7 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
     let (parent_id, after_id) = (id_param(p, "parent")?, id_param(p, "after")?);
     let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
+    let dropped = given.is_some();
     // SPEC §5.1.13: of a front matter in `markdown` only `title` and `icon` count, and explicit
     // parameters win. A value that would not be valid as a parameter is ignored.
     let given = given.unwrap_or_default();
@@ -226,7 +230,15 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         Meta { id: Some(id.to_string()), title: Some(title), order: Some(key), icon, created: Some(timestamp(id.timestamp_ms())?), trashed: None };
     let text = frontmatter::new_page(&meta, body);
     ctx.write(&path, text.as_bytes());
-    Ok(json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path }))
+    let mut result = json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path });
+    if dropped && let Some(o) = result.as_object_mut() {
+        let notice = json!({
+            "code": "front_matter_ignored",
+            "message": "The front matter in the Markdown was not kept, except its title and icon, and the parameters you gave win",
+        });
+        o.insert("notices".to_string(), json!([notice]));
+    }
+    Ok(result)
 }
 
 fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -263,13 +275,15 @@ fn restore(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let id = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let page = tree.one(id, Some("page"))?;
-    if !page.is_trashed() {
+    if page.meta.trashed.is_none() {
         return Err(CmdError::new(ErrorCode::NotFound, format!("page {id} is not in the trash"))
             .with_detail("field", "page")
             .with_detail("reason", "not_trashed"));
     }
     let (text, _) = read_text(ctx, page)?;
-    let rev = stage_key(ctx, page, &text, "trashed", None)?;
+    // A `trashed` key with `false`, `null` or no value is already "not in the trash": nothing to
+    // write (file-format §4.1).
+    let rev = if page.is_trashed() { stage_key(ctx, page, &text, "trashed", None)? } else { rev_of(text.as_bytes()) };
     let mut restored = Vec::new();
     for ancestor in tree.ancestors(page).into_iter().filter(|a| a.is_trashed()) {
         let (text, _) = read_text(ctx, ancestor)?;
@@ -308,6 +322,8 @@ fn files_below(ctx: &Ctx<'_>, known: &HashSet<&str>, folder: &str, out: &mut Vec
             match e.kind {
                 EntryKind::File if database || known.contains(path.as_str()) => take(out, path)?,
                 EntryKind::File | EntryKind::Other => {}
+                // A folder whose name starts with `.` belongs to other tools (file-format §9.2).
+                EntryKind::Dir if e.name.starts_with('.') => {}
                 EntryKind::Dir if depth < 64 => stack.push((path, depth + 1, database)),
                 EntryKind::Dir => return Err(too_deep()),
             }

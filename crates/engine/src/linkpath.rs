@@ -39,9 +39,9 @@ pub(crate) fn decode(raw: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// Reads a destination as a relative link to a Markdown file: `None` for anything else (an
-/// absolute path, a URL with a scheme, a fragment alone, a query, a file that is not `.md`, bad
-/// percent escapes).
+/// Reads a destination as a relative link to a file: `None` for anything else (an absolute path,
+/// a URL with a scheme, a fragment alone, a query, bad percent escapes). Whether the file is one a
+/// move rewrites is [`is_workspace_file`]'s question, once the path is joined.
 pub(crate) fn parse(raw: &str) -> Option<Dest<'_>> {
     let (path, fragment) = match raw.find('#') {
         Some(at) => (raw.get(..at)?, raw.get(at..)?),
@@ -52,10 +52,16 @@ pub(crate) fn parse(raw: &str) -> Option<Dest<'_>> {
         return None;
     }
     let decoded = decode(path)?;
-    if !decoded.ends_with(".md") || decoded.chars().any(char::is_control) {
+    if decoded.chars().any(char::is_control) {
         return None;
     }
     Some(Dest { encoded: decoded != path, path: decoded, fragment })
+}
+
+/// Whether the workspace path names a file a move keeps links to (file-format §4.6): a Markdown
+/// item, or a file under `attachments/`.
+pub(crate) fn is_workspace_file(path: &str) -> bool {
+    path.ends_with(".md") || path.starts_with("attachments/")
 }
 
 /// The path part of any relative destination (a file of any kind, a query and a fragment cut off,
@@ -137,10 +143,19 @@ mod tests {
         let d = parse("a/b%20c.md#top").unwrap();
         assert_eq!((d.path.as_str(), d.encoded, d.fragment), ("a/b c.md", true, "#top"));
         assert_eq!(parse("../x.md").map(|d| d.path), Some("../x.md".to_string()));
-        for no in
-            ["", "#top", "/abs.md", "https://x.org/a.md", "mailto:a@b.md", "a.png", "a.md?x=1", "a%2.md", "a%ZZ.md", "a\\b.md", "%FF.md", "a%00.md"]
-        {
+        for no in ["", "#top", "/abs.md", "https://x.org/a.md", "mailto:a@b.md", "a.md?x=1", "a%2.md", "a%ZZ.md", "a\\b.md", "%FF.md", "a%00.md"] {
             assert!(parse(no).is_none(), "{no}");
+        }
+    }
+
+    #[test]
+    fn markdown_items_and_attachments_are_the_workspace_files() {
+        assert_eq!(parse("../attachments/p.png#x").map(|d| d.path), Some("../attachments/p.png".to_string()));
+        for yes in ["pages/a.md", "attachments/p.png", "attachments/sub/x"] {
+            assert!(is_workspace_file(yes), "{yes}");
+        }
+        for no in ["pages/a/data.csv", "pages/p.png", "other/attachments/p.png", ""] {
+            assert!(!is_workspace_file(no), "{no}");
         }
     }
 

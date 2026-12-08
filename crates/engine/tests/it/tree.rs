@@ -295,8 +295,9 @@ fn at_l1_02_a_moving_a_page_onto_another_makes_it_the_last_child_and_keeps_links
         x,
         x_before
             .replace("(a-aaaaaaa1.md#sec \"tip\")", "(b-bbbbbbb1/a-aaaaaaa1.md#sec \"tip\")")
-            .replace("(a-aaaaaaa1/kid-kkkkkkk1.md)", "(b-bbbbbbb1/a-aaaaaaa1/kid-kkkkkkk1.md)"),
-        "only the destination bytes change; the image and the link to C stay"
+            .replace("(a-aaaaaaa1/kid-kkkkkkk1.md)", "(b-bbbbbbb1/a-aaaaaaa1/kid-kkkkkkk1.md)")
+            .replace("![not rewritten](a-aaaaaaa1.md)", "![not rewritten](b-bbbbbbb1/a-aaaaaaa1.md)"),
+        "only the destination bytes change (the image too, gate 2.2); the link to C stays"
     );
     assert!(moved.contains("[C](../c-ccccccc1.md)") && moved.contains("[kid](a-aaaaaaa1/kid-kkkkkkk1.md)"), "{moved}");
     assert!(moved.contains("https://example.org/c-ccccccc1.md"), "an absolute URL is left alone");
@@ -760,11 +761,11 @@ fn a_page_with_too_many_links_blocks_a_move_only_when_it_may_link_into_the_moved
 fn a_moved_descendant_with_unreadable_front_matter_refuses_the_move() {
     let w = &mut W::new();
     let t = at_a_tree(w);
-    w.put("pages/a-aaaaaaa1/broken.md", "---\ntitle: never closed\n\nbody\n");
+    w.put("pages/a-aaaaaaa1/broken.md", "---\ntitle: bad\nstray line\n---\nbody\n");
     let before = w.tree();
     let e = w.err("page.move", json!({ "page": t.a, "parent": t.b }));
-    assert_eq!(code(&e), "invalid_params");
-    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("front_matter_unreadable"));
+    assert_eq!(code(&e), "read_only");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("unreadable"));
     assert_eq!(w.tree(), before);
 }
 
@@ -788,9 +789,8 @@ fn links_a_move_cannot_rewrite_are_reported_one_notice_per_page() {
     assert!(notices.iter().all(|n| n["code"] == json!("links_not_rewritten") && n["message"].is_string()), "{notices:?}");
     let y = of("pages/y-yyyyyyy1.md");
     assert_eq!(y.len(), 1, "one per page: {notices:?}");
-    assert_eq!(y[0]["count"], json!(4), "image, reference definition, non-Markdown file, query; not the rewritten one");
-    let x = of("pages/x-xxxxxxx1.md");
-    assert_eq!((x.len(), &x[0]["count"]), (1, &json!(1)), "the image in X: {notices:?}");
+    assert_eq!(y[0]["count"], json!(2), "a file that is not a page or an attachment, and a query; the image and the definition are rewritten");
+    assert!(of("pages/x-xxxxxxx1.md").is_empty(), "the image in X is rewritten now: {notices:?}");
     assert!(of("pages/c-ccccccc1.md").is_empty());
 
     // Nothing to report: no `notices` at all.

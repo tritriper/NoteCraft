@@ -279,7 +279,10 @@ fn execute(config: Config, run: &RunArgs) -> Outcome {
     }
     // (h) the command.
     match session.run(&run.id, &params) {
-        Ok(result) => Outcome::Done { result, warnings },
+        Ok(result) => {
+            warnings.extend(notice_lines(&result));
+            Outcome::Done { result, warnings }
+        }
         Err(e) => failed(&e),
     }
 }
@@ -309,12 +312,20 @@ fn open_warnings(opened: &Value) -> Vec<String> {
     if let Some(notice) = opened.get("notice").and_then(Value::as_str) {
         lines.push(format!("notice: {}", safe_text(notice)));
     }
-    // One line per notice (ADR 0009 amendment, G2-55): the message and the page it is about.
-    for notice in opened.get("notices").and_then(Value::as_array).into_iter().flatten() {
-        let text = |key: &str| notice.get(key).and_then(Value::as_str).map(safe_text).unwrap_or_default();
-        lines.push(format!("{} ({})", text("message"), text("path")));
-    }
+    lines.extend(notice_lines(opened));
     lines
+}
+
+/// One line per notice of a result (commands §0.9): its message, nothing else. A message that
+/// needs the page's path carries it in its text.
+fn notice_lines(result: &Value) -> Vec<String> {
+    result
+        .get("notices")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|notice| notice.get("message").and_then(Value::as_str).map(safe_text))
+        .collect()
 }
 
 /// A script after the pre-check: each step's command id and params.
@@ -381,10 +392,14 @@ fn run_script(config: &Config, script: &ScriptArgs, stdout: &mut dyn Write, stde
             return EXIT_FAILED;
         }
     };
+    let mut warnings = warnings;
     let mut results: Vec<Value> = Vec::with_capacity(steps.len());
     for (i, (id, params)) in steps.iter().enumerate() {
         match session.run(id, params) {
-            Ok(result) => results.push(result),
+            Ok(result) => {
+                warnings.extend(notice_lines(&result));
+                results.push(result);
+            }
             Err(e) => {
                 let error = e.with_detail("step", (i + 1) as u64).with_detail("command", id.as_str());
                 let code = print_text(stdout, stderr, &format!("{}\n", ascii_json(&json!({ "results": results, "failedStep": i + 1 }))));

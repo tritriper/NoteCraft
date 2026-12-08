@@ -5,6 +5,7 @@ mod batch_lock;
 mod catalog;
 mod crash;
 mod failures;
+mod gate_2_1;
 mod hostile;
 mod lock;
 mod pages;
