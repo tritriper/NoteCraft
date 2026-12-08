@@ -21,7 +21,7 @@ fn hex(b: u8) -> Option<u8> {
     }
 }
 
-fn decode(raw: &str) -> Option<String> {
+pub(crate) fn decode(raw: &str) -> Option<String> {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -56,6 +56,18 @@ pub(crate) fn parse(raw: &str) -> Option<Dest<'_>> {
         return None;
     }
     Some(Dest { encoded: decoded != path, path: decoded, fragment })
+}
+
+/// The path part of any relative destination (a file of any kind, a query and a fragment cut off,
+/// percent escapes decoded): `None` for an absolute path, a URL with a scheme or an empty path.
+pub(crate) fn plain_path(raw: &str) -> Option<String> {
+    let path = raw.split(['#', '?']).next().unwrap_or("");
+    let first = path.split('/').next().unwrap_or("");
+    if path.is_empty() || path.starts_with('/') || path.starts_with('\\') || first.contains(':') || path.contains('\\') {
+        return None;
+    }
+    let decoded = decode(path)?;
+    (!decoded.chars().any(char::is_control)).then_some(decoded)
 }
 
 /// The workspace path that `rel` names when written in a file inside `dir`; `None` when it leaves

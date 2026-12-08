@@ -18,6 +18,7 @@ mod history;
 mod journal;
 mod linkpath;
 mod lock;
+mod mentions;
 mod pages;
 mod registry;
 mod roots;

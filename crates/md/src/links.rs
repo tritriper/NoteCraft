@@ -143,3 +143,60 @@ pub fn rewrite_link_destinations(text: &str, max_links: usize, f: &mut dyn FnMut
     out.push_str(body.get(from..).unwrap_or(""));
     Ok(Some(out))
 }
+
+/// A link-like destination of a file and whether [`rewrite_link_destinations`] offers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Destination {
+    /// The destination as the parser reads it.
+    pub dest: String,
+    /// An inline link whose bytes equal what the parser reads: the rewrite offers it.
+    pub offered: bool,
+}
+
+/// Every destination a Markdown file holds that links to something: inline links, images, and the
+/// definitions of reference-style links. More than `max_links` of them is an error. Used to tell
+/// which links a rewrite leaves alone (rule 15).
+pub fn destinations(text: &str, max_links: usize) -> Result<Vec<Destination>, TooManyLinks> {
+    let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let body = text.get(bom..).unwrap_or("");
+    if !body.contains("](") && !body.contains("]:") {
+        return Ok(Vec::new());
+    }
+    let options = pulldown_cmark::Options::ENABLE_TABLES
+        | pulldown_cmark::Options::ENABLE_TASKLISTS
+        | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
+        | pulldown_cmark::Options::ENABLE_FOOTNOTES
+        | pulldown_cmark::Options::ENABLE_GFM
+        | pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
+    let mut out: Vec<Destination> = Vec::new();
+    let mut open: Option<(usize, String)> = None;
+    let mut iter = Parser::new_ext(body, options).into_offset_iter();
+    for (event, span) in iter.by_ref() {
+        match event {
+            Event::Start(Tag::Link { link_type: LinkType::Inline, dest_url, .. }) => {
+                open = Some((span.start + 1, dest_url.to_string()));
+            }
+            Event::End(TagEnd::Link) => {
+                let Some((at, parsed)) = open.take() else { continue };
+                let offered = destination(body, at).and_then(|(range, _)| body.get(range)).is_some_and(|raw| raw == parsed);
+                out.push(Destination { dest: parsed, offered });
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => out.push(Destination { dest: dest_url.to_string(), offered: false }),
+            _ => {
+                if let Some((end, _)) = open.as_mut() {
+                    *end = (*end).max(span.end);
+                }
+            }
+        }
+        if out.len() > max_links {
+            return Err(TooManyLinks);
+        }
+    }
+    for (_, def) in iter.reference_definitions().iter() {
+        out.push(Destination { dest: def.dest.to_string(), offered: false });
+        if out.len() > max_links {
+            return Err(TooManyLinks);
+        }
+    }
+    Ok(out)
+}

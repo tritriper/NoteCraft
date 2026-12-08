@@ -689,3 +689,160 @@ fn a_move_that_would_stage_more_files_than_one_transaction_holds_is_refused() {
     assert_eq!(code(&w.err("page.move", json!({ "page": hid("PPPPPPP1"), "parent": hid("TTTTTTT1") }))), "io");
     assert_eq!(w.tree().len(), before);
 }
+
+// ---- review fixes (PR #36) ----
+
+/// Hand-made pages nested `count` deep inside `folder` (each in the previous one's child folder).
+/// Returns the folder below the last one and the id of the last.
+fn nest(w: &W, folder: &str, prefix: &str, base: usize, count: usize) -> (String, String) {
+    let mut folder = folder.to_string();
+    let mut last = String::new();
+    for i in 0..count {
+        let tail = format!("{:08}", base + i);
+        let (file, text) = hand(&format!("{prefix}{i}"), &tail, &format!("{prefix}{i}"), Some("a"), "x\n");
+        w.put(&format!("{folder}/{file}"), &text);
+        folder = format!("{folder}/{}", file.strip_suffix(".md").unwrap());
+        last = hid(&tail);
+    }
+    (folder, last)
+}
+
+// R1
+#[test]
+fn a_move_whose_subtree_would_pass_the_scan_depth_is_refused_and_one_that_just_fits_is_not() {
+    let w = &mut W::new();
+    let (_, end) = nest(w, "pages", "c", 1, 60);
+    // `p` has a subtree 8 pages deep: below the 60-deep chain it would reach folder depth 68.
+    let (file, text) = hand("p", "PPPPPPP1", "P", Some("b"), "");
+    w.put(&format!("pages/{file}"), &text);
+    nest(w, "pages/p-ppppppp1", "s", 100, 8);
+    // `q` has one 4 deep: its deepest file lands at folder depth 64, the last the scan reads.
+    let (file, text) = hand("q", "QQQQQQQ1", "Q", Some("c"), "");
+    w.put(&format!("pages/{file}"), &text);
+    nest(w, "pages/q-qqqqqqq1", "t", 200, 4);
+
+    let before = w.tree();
+    let e = w.err("page.move", json!({ "page": hid("PPPPPPP1"), "parent": end }));
+    assert_eq!(code(&e), "io");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("scan_limit"));
+    assert_eq!(w.tree(), before, "nothing was written");
+
+    w.ok("page.move", json!({ "page": hid("QQQQQQQ1"), "parent": end }));
+    assert_eq!(w.list(Some(&end)), vec![hid("QQQQQQQ1")], "the tree can still be listed");
+}
+
+fn links(n: usize, dest: &str) -> String {
+    format!("[l]({dest}) ").repeat(n)
+}
+
+// R2
+#[test]
+fn a_page_with_too_many_links_blocks_a_move_only_when_it_may_link_into_the_moved_subtree() {
+    let w = &mut W::new();
+    let t = at_a_tree(w);
+    let (file, text) = hand("u", "UUUUUUU1", "Unrelated", Some("e"), &links(100_001, "https://example.org/x"));
+    w.put(&format!("pages/{file}"), &text);
+    let r = w.ok("page.move", json!({ "page": t.a, "parent": t.b }));
+    assert!(ids(&r["updatedLinks"]).contains(&t.x), "the real link was still rewritten");
+    w.ok("edit.undo", json!({}));
+
+    // The same page, naming the moved page's file: refused as before, nothing changed.
+    let (file, text) = hand("u", "UUUUUUU1", "Unrelated", Some("e"), &format!("see a-aaaaaaa1.md {}", links(100_001, "other.md")));
+    w.put(&format!("pages/{file}"), &text);
+    let before = w.tree();
+    let e = w.err("page.move", json!({ "page": t.a, "parent": t.b }));
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("link_limit"));
+    assert_eq!(w.tree(), before);
+}
+
+// R4
+#[test]
+fn a_moved_descendant_with_unreadable_front_matter_refuses_the_move() {
+    let w = &mut W::new();
+    let t = at_a_tree(w);
+    w.put("pages/a-aaaaaaa1/broken.md", "---\ntitle: never closed\n\nbody\n");
+    let before = w.tree();
+    let e = w.err("page.move", json!({ "page": t.a, "parent": t.b }));
+    assert_eq!(code(&e), "invalid_params");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("front_matter_unreadable"));
+    assert_eq!(w.tree(), before);
+}
+
+// R6
+#[test]
+fn links_a_move_cannot_rewrite_are_reported_one_notice_per_page() {
+    let w = &mut W::new();
+    let t = at_a_tree(w);
+    w.put("pages/a-aaaaaaa1/data.csv", "1,2\n");
+    let (file, text) = hand(
+        "y",
+        "YYYYYYY1",
+        "Y",
+        Some("f"),
+        "![pic](a-aaaaaaa1.md) [ref][r] [csv](a-aaaaaaa1/data.csv) [q](a-aaaaaaa1.md?x=1) [ok](a-aaaaaaa1.md) [c](c-ccccccc1.md)\n\n[r]: a-aaaaaaa1/kid-kkkkkkk1.md\n",
+    );
+    w.put(&format!("pages/{file}"), &text);
+    let r = w.ok("page.move", json!({ "page": t.a, "parent": t.b }));
+    let notices = r["notices"].as_array().expect("notices");
+    let of = |path: &str| notices.iter().filter(|n| n["path"] == json!(path)).collect::<Vec<_>>();
+    assert!(notices.iter().all(|n| n["code"] == json!("links_not_rewritten") && n["message"].is_string()), "{notices:?}");
+    let y = of("pages/y-yyyyyyy1.md");
+    assert_eq!(y.len(), 1, "one per page: {notices:?}");
+    assert_eq!(y[0]["count"], json!(4), "image, reference definition, non-Markdown file, query; not the rewritten one");
+    let x = of("pages/x-xxxxxxx1.md");
+    assert_eq!((x.len(), &x[0]["count"]), (1, &json!(1)), "the image in X: {notices:?}");
+    assert!(of("pages/c-ccccccc1.md").is_empty());
+
+    // Nothing to report: no `notices` at all.
+    let r = w.ok("page.move", json!({ "page": hid("CCCCCCC1"), "parent": t.b }));
+    assert!(r.get("notices").is_none(), "{r}");
+}
+
+// R8
+#[test]
+fn order_rewrites_count_in_the_operation_budget_before_anything_is_read() {
+    let w = &mut W::new();
+    let (file, text) = hand("p", "PPPPPPP1", "P", Some("a"), "");
+    w.put(&format!("pages/{file}"), &text);
+    for i in 0..40_000usize {
+        w.put(&format!("pages/p-ppppppp1/c{i}.md"), "x\n");
+    }
+    let (file, text) = hand("t", "TTTTTTT1", "T", Some("b"), "");
+    w.put(&format!("pages/{file}"), &text);
+    // 20,000 children of T without a key: placing P last gives every one a key of its own.
+    for i in 0..20_000usize {
+        w.put(&format!("pages/t-ttttttt1/k{i}.md"), "x\n");
+    }
+    let before = w.tree().len();
+    let e = w.err("page.move", json!({ "page": hid("PPPPPPP1"), "parent": hid("TTTTTTT1") }));
+    assert_eq!(code(&e), "io");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("too_many_order_rewrites"));
+    assert_eq!(w.tree().len(), before);
+}
+
+// R7
+#[test]
+fn loose_files_in_the_child_folder_are_capped_by_the_total_bytes_of_a_move() {
+    let w = &mut W::new();
+    let t = at_a_tree(w);
+    let blob = vec![b'x'; 9 << 20];
+    for i in 0..8 {
+        std::fs::write(w.ws.join(format!("pages/a-aaaaaaa1/blob{i}.bin")), &blob).unwrap();
+    }
+    let before = w.tree().len();
+    let e = w.err("page.move", json!({ "page": t.a, "parent": t.b }));
+    assert_eq!(code(&e), "io");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("too_large"));
+    assert_eq!(w.tree().len(), before);
+}
+
+// R10
+#[test]
+fn a_move_that_changes_nothing_reports_the_revision_of_the_whole_file() {
+    let w = &mut W::new();
+    let (file, text) = hand("bg", "BBGGBBG1", "Big", Some("a"), &"y".repeat((10 << 20) + 100));
+    w.put(&format!("pages/{file}"), &text);
+    let r = w.ok("page.move", json!({ "page": hid("BBGGBBG1") }));
+    assert_eq!(r["rev"].as_str(), Some(notecraft_store::digest(text.as_bytes())[..10].to_string().as_str()));
+    assert_eq!(r["updatedOrder"], json!([]));
+}

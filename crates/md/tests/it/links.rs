@@ -82,6 +82,18 @@ fn too_many_links_are_refused_not_truncated() {
 }
 
 #[test]
+fn destinations_lists_what_the_rewrite_would_offer_and_what_it_leaves_alone() {
+    let text = "[a](a.md) ![i](img.png) [r][ref] [e](a&amp;b.md)\n\n```\n[code](c.md)\n```\n\n[ref]: d.md\n";
+    let found = notecraft_md::links::destinations(text, 100).unwrap();
+    let offered: Vec<&str> = found.iter().filter(|d| d.offered).map(|d| d.dest.as_str()).collect();
+    let left: Vec<&str> = found.iter().filter(|d| !d.offered).map(|d| d.dest.as_str()).collect();
+    assert_eq!(offered, ["a.md"]);
+    assert!(left.contains(&"img.png") && left.contains(&"d.md") && left.contains(&"a&b.md"), "{left:?}");
+    assert!(!left.contains(&"c.md"), "code is not a link");
+    assert_eq!(notecraft_md::links::destinations(&"[a](a.md) ".repeat(11), 10), Err(TooManyLinks));
+}
+
+#[test]
 fn hostile_text_never_panics() {
     for text in ["[", "[](", "[a](", "[a](<", "[a](<b", "[a]( b", "[a](b \"", "](x.md)", "[[[[[[[[a](b.md)", "\u{feff}", "[a](\u{0}.md)", "[é](é.md)"]
     {

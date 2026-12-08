@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use notecraft_md::frontmatter;
-use notecraft_md::links::rewrite_link_destinations;
+use notecraft_md::links::{destinations, rewrite_link_destinations};
 use notecraft_model::{Id, order};
 use notecraft_store::JOURNAL_MAX_OPS;
 use serde_json::{Map, Value, json};
@@ -16,6 +16,7 @@ use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::linkpath::{self, Dest};
+use crate::mentions::Mentions;
 use crate::pages::{Adopted, Page, ROOT, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
@@ -28,12 +29,14 @@ const LINKS_MAX: usize = 100_000;
 /// The largest file a move reads or rewrites (file-format §10: the page file limit).
 const FILE_MAX: usize = 10 << 20;
 /// The most bytes one move reads.
-const MOVE_BYTES_MAX: usize = 256 << 20;
+const MOVE_BYTES_MAX: usize = 64 << 20;
 /// The most operations one move stages: a write and a removal per moved file, a write per
 /// rewritten file.
 const OPS_MAX: usize = JOURNAL_MAX_OPS - 1;
 /// The folders below a page that a move follows.
 const DEPTH_MAX: usize = 64;
+/// The most notices one move reports.
+const NOTICES_MAX: usize = 200;
 const DATABASE_FILE: &str = "database.md";
 
 static LIST_FIELDS: [Field; 3] = [
@@ -231,6 +234,47 @@ fn link_limit(path: &str) -> CmdError {
         .with_detail("path", path)
 }
 
+fn too_deep() -> CmdError {
+    CmdError::new(ErrorCode::Io, "the moved pages would sit deeper than the folder tree can be read; nothing was moved")
+        .with_detail("reason", "scan_limit")
+}
+
+/// How many links of `text` (written in the file that sits at `from_old` now and at `from_new`
+/// after the move) the rewrite leaves alone and the move breaks: images, reference definitions,
+/// links to files that are not Markdown or that carry a query, whose target moves while the file
+/// does not, or the other way round.
+fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Result<usize, CmdError> {
+    let found = destinations(text, LINKS_MAX).map_err(|_| link_limit(from_old))?;
+    let file_moves = from_old != from_new;
+    let mut count = 0usize;
+    for d in found {
+        if d.offered && linkpath::parse(&d.dest).is_some() {
+            continue;
+        }
+        let Some(path) = linkpath::plain_path(&d.dest) else { continue };
+        let Some(named) = linkpath::join(linkpath::folder_of(from_old), &path) else { continue };
+        let target = match resolver.find(&named) {
+            Target::Ambiguous => continue,
+            Target::Page(page) => page.path.clone(),
+            Target::Unknown => named,
+        };
+        let broken = if plan.map(&target).is_some() { !file_moves } else { file_moves && ctx.peek(&target, 1)?.is_some() };
+        if broken {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn notice(path: &str, count: usize) -> Value {
+    json!({
+        "code": "links_not_rewritten",
+        "message": "Some links in this page (images, reference links, links with a query or to files that are not pages) were not updated and may no longer work",
+        "path": path,
+        "count": count,
+    })
+}
+
 fn conflicted(path: &str) -> CmdError {
     CmdError::new(ErrorCode::Conflict, format!("{path} has conflict markers; a move that must rewrite its links is refused"))
         .with_detail("reason", "conflicted")
@@ -271,6 +315,48 @@ fn cycle(page: &Page, target: &Page) -> CmdError {
     CmdError::new(ErrorCode::WouldCreateCycle, format!("{} cannot move under {}: it is inside it", page.id, target.id))
         .with_detail("page", page.id.to_string())
         .with_detail("parent", target.id.to_string())
+}
+
+/// What the pages that stay need while a move looks at their links.
+struct Stay<'a, 'b> {
+    resolver: &'a Resolver<'a>,
+    plan: &'a Plan,
+    mentions: &'a Mentions,
+    ops: usize,
+    updated_links: &'b mut Vec<String>,
+    notices: &'b mut Vec<Value>,
+}
+
+/// Rewrites the links of one page that stays, and notes the ones it cannot rewrite.
+fn stay_page(ctx: &mut Ctx<'_>, q: &Page, st: &mut Stay<'_, '_>) -> Result<(), CmdError> {
+    let Some(head) = ctx.peek(&q.path, FILE_MAX + 8)? else { return Ok(()) };
+    if head.len() > FILE_MAX {
+        return Ok(());
+    }
+    let Ok(head) = String::from_utf8(head) else { return Ok(()) };
+    if !st.mentions.in_text(&head) {
+        return Ok(());
+    }
+    let n = unrewritten(ctx, &head, &q.path, &q.path, st.resolver, st.plan)?;
+    if n > 0 {
+        st.notices.push(notice(&q.path, n));
+    }
+    if rewrite(&head, &q.path, &q.path, st.resolver, st.plan)?.is_none() {
+        return Ok(());
+    }
+    let (text, _) = read_text(ctx, q).map_err(|e| if e.code == ErrorCode::Conflict { conflicted(&q.path) } else { e })?;
+    if matches!(q.adopted, Some(Adopted::Unreadable)) {
+        return Err(unreadable(q));
+    }
+    if let Some(changed) = rewrite(&text, &q.path, &q.path, st.resolver, st.plan)? {
+        st.ops += 1;
+        if st.ops > OPS_MAX {
+            return Err(too_many());
+        }
+        ctx.write(&q.path, changed.as_bytes());
+        st.updated_links.push(q.id.to_string());
+    }
+    Ok(())
 }
 
 fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -316,7 +402,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let new_path = format!("{target_dir}/{file_name}");
     let current = tree.shown_in(page.folder()).iter().position(|s| s.path == page.path);
     if new_path == page.path && current == Some(at) {
-        let bytes = ctx.peek(&page.path, FILE_MAX + 8)?.unwrap_or_default();
+        let bytes = ctx.read(&page.path)?.unwrap_or_default();
         return Ok(json!({ "page": id.to_string(), "rev": rev_of(&bytes), "path": page.path, "updatedLinks": [], "updatedOrder": [] }));
     }
     let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
@@ -339,12 +425,32 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
         files.extend(files_below(ctx, &plan.old_dir)?);
     }
+    if moving {
+        let deepest = files.iter().filter_map(|f| plan.map(f)).map(|p| p.matches('/').count().saturating_sub(1)).max().unwrap_or(0);
+        if deepest > DEPTH_MAX {
+            return Err(too_deep());
+        }
+    }
     let mut ops = if moving { files.len() * 2 } else { 1 };
     if ops > OPS_MAX {
         return Err(too_many());
     }
+    // The neighbours that get a key of their own are written too: counted before anything is read.
+    ops += placed.rewrites.len();
+    if ops > OPS_MAX {
+        return Err(
+            CmdError::new(ErrorCode::Io, "too many order keys to rewrite for one transaction").with_detail("reason", "too_many_order_rewrites")
+        );
+    }
     let resolver = Resolver::new(&tree);
     let moved: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let mut mentions = Mentions::new();
+    for f in files.iter().filter(|_| moving) {
+        let token = token_of(f);
+        let short_id = resolver.by_path.get(f.as_str()).is_some_and(|p| p.adopted.is_none()) && token.len() >= 8;
+        mentions.add(f, short_id.then_some(token));
+    }
+    let mut notices: Vec<Value> = Vec::new();
     let mut updated_links: Vec<String> = Vec::new();
     let mut bytes_read = 0usize;
     let mut root_rev = String::new();
@@ -353,6 +459,12 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let new = if moving { plan.map(old).unwrap_or_else(|| old.clone()) } else { old.clone() };
         let known = resolver.by_path.get(old.as_str()).copied();
         let is_root = *old == page.path;
+        if let (true, false, Some(q)) = (moving, is_root, known)
+            && q.adopted == Some(Adopted::Unreadable)
+        {
+            // Its id follows its path, which changes: it cannot be rewritten, so it cannot move.
+            return Err(unreadable(q));
+        }
         let (text, bytes) = match (is_root, known) {
             (true, _) => read_text(ctx, page)?,
             _ => {
@@ -376,6 +488,12 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         if let (Some(q), true) = (known, utf8) {
             let mut text = text;
             let changed = if moving { rewrite(&text, old, &new, &resolver, &plan)? } else { None };
+            if moving {
+                let n = unrewritten(ctx, &text, old, &new, &resolver, &plan)?;
+                if n > 0 {
+                    notices.push(notice(&new, n));
+                }
+            }
             if let Some(changed) = changed {
                 if frontmatter::has_conflict_markers(&text) {
                     return Err(conflicted(old));
@@ -408,30 +526,9 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Links in the pages that stay.
-    for q in tree.pages.iter().filter(|_| moving) {
-        if moved.contains(q.path.as_str()) {
-            continue;
-        }
-        let Some(head) = ctx.peek(&q.path, FILE_MAX + 8)? else { continue };
-        if head.len() > FILE_MAX {
-            continue;
-        }
-        let Ok(head) = String::from_utf8(head) else { continue };
-        if rewrite(&head, &q.path, &q.path, &resolver, &plan)?.is_none() {
-            continue;
-        }
-        let (text, _) = read_text(ctx, q).map_err(|e| if e.code == ErrorCode::Conflict { conflicted(&q.path) } else { e })?;
-        if matches!(q.adopted, Some(Adopted::Unreadable)) {
-            return Err(unreadable(q));
-        }
-        if let Some(changed) = rewrite(&text, &q.path, &q.path, &resolver, &plan)? {
-            ops += 1;
-            if ops > OPS_MAX {
-                return Err(too_many());
-            }
-            ctx.write(&q.path, changed.as_bytes());
-            updated_links.push(q.id.to_string());
-        }
+    let mut stay = Stay { resolver: &resolver, plan: &plan, mentions: &mentions, ops, updated_links: &mut updated_links, notices: &mut notices };
+    for q in tree.pages.iter().filter(|q| moving && !moved.contains(q.path.as_str())) {
+        stay_page(ctx, q, &mut stay)?;
     }
 
     // Neighbours that had to get a key of their own.
@@ -443,7 +540,21 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         updated_order.push(sibling.id.to_string());
     }
     updated_links.dedup();
-    Ok(json!({ "page": id.to_string(), "rev": root_rev, "path": new_path, "updatedLinks": updated_links, "updatedOrder": updated_order }))
+    let mut result =
+        json!({ "page": id.to_string(), "rev": root_rev, "path": new_path, "updatedLinks": updated_links, "updatedOrder": updated_order });
+    if !notices.is_empty()
+        && let Some(o) = result.as_object_mut()
+    {
+        if notices.len() > NOTICES_MAX {
+            let dropped = notices.len() - NOTICES_MAX;
+            notices.truncate(NOTICES_MAX);
+            notices.push(
+                json!({ "code": "notices_truncated", "message": "More pages have links that were not rewritten than are listed", "count": dropped }),
+            );
+        }
+        o.insert("notices".to_string(), Value::Array(notices));
+    }
+    Ok(result)
 }
 
 pub(crate) fn specs() -> [CommandSpec; 2] {
