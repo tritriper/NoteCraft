@@ -494,8 +494,9 @@ fn a_move_below_the_scan_depth_is_refused_before_anything_is_written() {
     let e = s
         .run("page.move", &json!({ "page": "01KB0A1B2C3D4E5F6G7H000100", "parent": "01KB0A1B2C3D4E5F6G7H000060" }), &notecraft_engine::Actor::app())
         .expect_err("a subtree 8 deep does not fit below a chain 60 deep");
-    assert_eq!(e.code.as_str(), "io");
-    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("scan_limit"));
+    // Gate 2.3 (file-format §10): more than 32 folders is `invalid_params`, reason `depth`.
+    assert_eq!(e.code.as_str(), "invalid_params");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("depth"));
     assert!(changed(&before, &hash_tree(&project)).is_empty(), "nothing was written");
     assert!(s.run("page.list", &json!({}), &notecraft_engine::Actor::app()).is_ok(), "the tree can still be listed");
 }

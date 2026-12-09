@@ -83,6 +83,8 @@ pub enum PathError {
     Segment,
     Char,
     Reserved,
+    /// A symbolic link inside the workspace: never followed (file-format §9.2).
+    Link,
 }
 
 impl fmt::Display for PathError {
@@ -95,6 +97,7 @@ impl fmt::Display for PathError {
             PathError::Segment => "a name in the path is empty, `.`, `..`, or ends with a dot or a space",
             PathError::Char => "the path has a control character, a colon or a NUL",
             PathError::Reserved => "a name in the path is reserved by the operating system",
+            PathError::Link => "a symbolic link is never followed",
         })
     }
 }
@@ -129,6 +132,10 @@ pub enum StoreError {
         path: String,
         message: String,
     },
+    /// The operating system refuses the path or a name in it as too long (file-format §10).
+    PathTooLong {
+        path: String,
+    },
 }
 
 impl fmt::Display for StoreError {
@@ -140,6 +147,7 @@ impl fmt::Display for StoreError {
             StoreError::InvalidPath { path, error } => write!(f, "{}: {error}", clip(path)),
             StoreError::ReadOnly { path } => write!(f, "{}: the workspace is read-only", clip(path)),
             StoreError::Io { path, message } => write!(f, "{}: {}", clip(path), clip(message)),
+            StoreError::PathTooLong { path } => write!(f, "{}: the path is too long for the file system", clip(path)),
         }
     }
 }

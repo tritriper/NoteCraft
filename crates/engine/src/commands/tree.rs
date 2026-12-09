@@ -11,13 +11,15 @@ use notecraft_model::{Id, order};
 use notecraft_store::JOURNAL_MAX_OPS;
 use serde_json::{Map, Value, json};
 
-use super::page::{id_param, invalid, keyed_text, read_text, required_id, rev_of, stage_key, unreadable, unsupported_order};
+use super::page::{
+    depth_check, folders_of_file, id_param, invalid, keyed_text, read_text, required_id, resolved, rev_of, stage_key, unreadable, unsupported_order,
+};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::linkpath::{self, Dest};
 use crate::mentions::Mentions;
-use crate::pages::{Adopted, Page, ROOT, Tree, scan};
+use crate::pages::{Adopted, Page, ROOT, Tree, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -117,10 +119,11 @@ impl<'a> Lister<'a> {
 }
 
 fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let parent = id_param(p, "parent")?;
+    let parent_ref = id_param(p, "parent")?;
     let levels = p.get("depth").and_then(Value::as_u64).map_or(1, |d| usize::try_from(d).unwrap_or(1)).clamp(1, DEPTH_MAX);
     let include_trashed = p.get("includeTrashed").and_then(Value::as_bool).unwrap_or(false);
     let tree = scan(ctx)?;
+    let parent = resolved(&tree, parent_ref.as_ref(), "parent")?;
     let folder = match parent {
         Some(id) => {
             let page = if include_trashed { tree.one(id, Some("parent"))? } else { tree.live(id, Some("parent"))? };
@@ -188,7 +191,7 @@ impl<'a> Resolver<'a> {
     }
 
     fn find(&self, path: &str) -> Target<'a> {
-        if !path.ends_with(".md") {
+        if strip_md(path).is_none() {
             return Target::Unknown(path.to_string());
         }
         if let Some(candidates) = self.by_token.get(&token_of(path)) {
@@ -204,7 +207,7 @@ impl<'a> Resolver<'a> {
 /// The last dash-separated part of a file name without `.md`, lower case.
 fn token_of(path: &str) -> String {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let stem = name.strip_suffix(".md").unwrap_or(name);
+    let stem = strip_md(name).unwrap_or(name);
     stem.rsplit('-').next().unwrap_or(stem).to_ascii_lowercase()
 }
 
@@ -214,9 +217,6 @@ fn token_of(path: &str) -> String {
 fn retarget(raw: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Option<String> {
     let Dest { path, encoded, fragment } = linkpath::parse(raw)?;
     let named = linkpath::join(linkpath::folder_of(from_old), &path)?;
-    if !linkpath::is_workspace_file(&named) {
-        return None;
-    }
     let target_old = match resolver.find(&named) {
         Target::Ambiguous => return None,
         Target::Page(page) => page.path.clone(),
@@ -241,25 +241,17 @@ fn link_limit(path: &str) -> CmdError {
         .with_detail("path", path)
 }
 
-fn too_deep() -> CmdError {
-    CmdError::new(ErrorCode::Io, "the moved pages would sit deeper than the folder tree can be read; nothing was moved")
-        .with_detail("reason", "scan_limit")
-}
-
 /// How many links of `text` (written in the file that sits at `from_old` now and at `from_new`
-/// after the move) the rewrite leaves alone and the move breaks: links, images and definitions to
-/// files that are neither a Markdown item nor under `attachments/`, or that carry a query, or that
-/// the parser reads differently from their bytes, whose target moves while the file does not, or
-/// the other way round.
+/// after the move) the rewrite leaves alone and the move breaks: links, images and definitions
+/// that carry a query, or that the parser reads differently from their bytes, whose target moves
+/// while the file does not, or the other way round. Autolinks and absolute URLs never need
+/// rewriting.
 fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Result<usize, CmdError> {
     let found = destinations(text, LINKS_MAX).map_err(|_| link_limit(from_old))?;
     let file_moves = from_old != from_new;
     let mut count = 0usize;
     for d in found {
-        let rewritten = d.offered
-            && linkpath::parse(&d.dest)
-                .and_then(|p| linkpath::join(linkpath::folder_of(from_old), &p.path))
-                .is_some_and(|n| linkpath::is_workspace_file(&n));
+        let rewritten = d.offered && linkpath::parse(&d.dest).and_then(|p| linkpath::join(linkpath::folder_of(from_old), &p.path)).is_some();
         if rewritten {
             continue;
         }
@@ -270,7 +262,8 @@ fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolv
             Target::Page(page) => page.path.clone(),
             Target::Unknown(path) => path,
         };
-        let broken = if plan.map(&target).is_some() { !file_moves } else { file_moves && ctx.peek(&target, 1)?.is_some() };
+        // A target that is not a readable file (a folder, say) is no file of the workspace: not counted.
+        let broken = if plan.map(&target).is_some() { !file_moves } else { file_moves && matches!(ctx.peek(&target, 1), Ok(Some(_))) };
         if broken {
             count += 1;
         }
@@ -281,7 +274,7 @@ fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolv
 fn notice(path: &str, count: usize) -> Value {
     json!({
         "code": "links_not_rewritten",
-        "message": "Some links in this page (links with a query or to files that are not pages or attachments) were not updated and may no longer work",
+        "message": "Some links in this page (links with a query, or written in a form that cannot be rewritten safely) were not updated and may no longer work",
         "path": path,
         "count": count,
     })
@@ -374,14 +367,20 @@ fn stay_page(ctx: &mut Ctx<'_>, q: &Page, st: &mut Stay<'_, '_>) -> Result<(), C
 }
 
 fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let id = required_id(p, "page")?;
+    let page_ref = required_id(p, "page")?;
     let parent_given = p.contains_key("parent");
-    let parent_id = if p.get("parent").is_some_and(Value::is_null) { None } else { id_param(p, "parent")? };
-    let (after_id, before_id) = (id_param(p, "after")?, id_param(p, "before")?);
-    if after_id.is_some() && before_id.is_some() {
+    let parent_ref = if p.get("parent").is_some_and(Value::is_null) { None } else { id_param(p, "parent")? };
+    let (after_ref, before_ref) = (id_param(p, "after")?, id_param(p, "before")?);
+    if after_ref.is_some() && before_ref.is_some() {
         return Err(invalid("before", "give `after` or `before`, not both"));
     }
     let tree = scan(ctx)?;
+    let id = tree.resolve(&page_ref, "page")?;
+    let (parent_id, after_id, before_id) = (
+        resolved(&tree, parent_ref.as_ref(), "parent")?,
+        resolved(&tree, after_ref.as_ref(), "after")?,
+        resolved(&tree, before_ref.as_ref(), "before")?,
+    );
     let page = tree.live(id, Some("page"))?;
     let target = parent_id.map(|pid| tree.live(pid, Some("parent"))).transpose()?;
     if let Some(t) = target
@@ -428,7 +427,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         old_page: page.path.clone(),
         new_page: new_path.clone(),
         old_dir: page.children_dir().to_string(),
-        new_dir: new_path.strip_suffix(".md").unwrap_or(&new_path).to_string(),
+        new_dir: strip_md(&new_path).unwrap_or(&new_path).to_string(),
     };
     let mut files = vec![page.path.clone()];
     if moving {
@@ -440,10 +439,9 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         files.extend(files_below(ctx, &plan.old_dir)?);
     }
     if moving {
-        let deepest = files.iter().filter_map(|f| plan.map(f)).map(|p| p.matches('/').count().saturating_sub(1)).max().unwrap_or(0);
-        if deepest > DEPTH_MAX {
-            return Err(too_deep());
-        }
+        // Every moved file counts, whatever its kind (file-format §10).
+        let deepest = files.iter().filter_map(|f| plan.map(f)).map(|p| folders_of_file(&p)).max().unwrap_or(0);
+        depth_check(deepest, "parent")?;
     }
     let mut ops = if moving { files.len() * 2 } else { 1 };
     if ops > OPS_MAX {

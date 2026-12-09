@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
-use crate::pages::{Adopted, Page, ROOT, Tree, scan};
+use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -23,6 +23,8 @@ const TITLE_MAX: usize = 1_000;
 const MARKDOWN_MAX: usize = 10 << 20;
 /// An icon: one emoji, with room for joiners and modifiers.
 const ICON_MAX: usize = 32;
+/// The most folders a file may sit in below `pages/` (file-format §10).
+pub(super) const FOLDER_DEPTH_MAX: usize = 32;
 /// The most files one delete stages.
 const DELETE_MAX_FILES: usize = JOURNAL_MAX_OPS - 1;
 
@@ -62,15 +64,36 @@ pub(super) fn invalid(field: &str, message: &str) -> CmdError {
     CmdError::invalid(Some(field), format!("{field}: {message}"))
 }
 
-pub(super) fn id_param(p: &Map<String, Value>, name: &str) -> Result<Option<Id>, CmdError> {
+/// An id parameter as given (a whole id or a short id); the page tree resolves it (`Tree::resolve`).
+pub(super) fn id_param(p: &Map<String, Value>, name: &str) -> Result<Option<IdRef>, CmdError> {
     match p.get(name).and_then(Value::as_str) {
-        Some(s) => Id::parse(s).map(Some).map_err(|_| invalid(name, "not an id")),
+        Some(s) => IdRef::parse(s).map(Some).ok_or_else(|| invalid(name, "not an id")),
         None => Ok(None),
     }
 }
 
-pub(super) fn required_id(p: &Map<String, Value>, name: &str) -> Result<Id, CmdError> {
+pub(super) fn required_id(p: &Map<String, Value>, name: &str) -> Result<IdRef, CmdError> {
     id_param(p, name)?.ok_or_else(|| invalid(name, "required"))
+}
+
+/// The id `r` names in `tree`, when the parameter was given.
+pub(super) fn resolved(tree: &Tree, r: Option<&IdRef>, field: &str) -> Result<Option<Id>, CmdError> {
+    r.map(|r| tree.resolve(r, field)).transpose()
+}
+
+/// `invalid_params` (`details.reason = "depth"`): a file would sit in more than 32 folders below
+/// `pages/` (file-format §10). `folders` is how many its folder has.
+pub(super) fn depth_check(folders: usize, field: &str) -> Result<(), CmdError> {
+    if folders > FOLDER_DEPTH_MAX {
+        return Err(invalid(field, &format!("pages nest at most {FOLDER_DEPTH_MAX} folders deep below pages/")).with_detail("reason", "depth"));
+    }
+    Ok(())
+}
+
+/// The folders between `pages/` and a file or folder at `path`: `pages/a.md` is in none,
+/// `pages/a/b.md` in one.
+pub(super) fn folders_of_file(path: &str) -> usize {
+    path.matches('/').count().saturating_sub(1)
 }
 
 fn title_param(p: &Map<String, Value>) -> Result<String, CmdError> {
@@ -194,7 +217,7 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     {
         return Err(invalid("icon", "an icon is one emoji, without spaces or control characters"));
     }
-    let (parent_id, after_id) = (id_param(p, "parent")?, id_param(p, "after")?);
+    let (parent_ref, after_ref) = (id_param(p, "parent")?, id_param(p, "after")?);
     let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
     let dropped = given.is_some();
     // SPEC §5.1.13: of a front matter in `markdown` only `title` and `icon` count, and explicit
@@ -203,6 +226,7 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
     let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| usable_icon(i)) };
     let tree = scan(ctx)?;
+    let (parent_id, after_id) = (resolved(&tree, parent_ref.as_ref(), "parent")?, resolved(&tree, after_ref.as_ref(), "after")?);
     let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
     let after = after_id.map(|id| tree.live(id, Some("after"))).transpose()?;
     let dir = match (parent, after) {
@@ -211,6 +235,8 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         (None, Some(af)) => af.folder().to_string(),
         (None, None) => ROOT.to_string(),
     };
+    // The new file sits in `dir`: one folder per `/` below `pages`.
+    depth_check(dir.matches('/').count(), "parent")?;
     let siblings = tree.in_folder(&dir);
     let key = match after {
         Some(af) => {
@@ -243,8 +269,9 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 
 fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = title_param(p)?;
-    let id = required_id(p, "page")?;
+    let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
     let page = tree.live(id, Some("page"))?;
     let (text, bytes) = read_text(ctx, page)?;
     let current = rev_of(&bytes);
@@ -262,8 +289,9 @@ fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 }
 
 fn trash(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let id = required_id(p, "page")?;
+    let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
     let page = tree.live(id, Some("page"))?;
     let (text, _) = read_text(ctx, page)?;
     let now = timestamp(ctx.now_ms()?)?;
@@ -272,8 +300,9 @@ fn trash(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 }
 
 fn restore(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let id = required_id(p, "page")?;
+    let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
     let page = tree.one(id, Some("page"))?;
     if page.meta.trashed.is_none() {
         return Err(CmdError::new(ErrorCode::NotFound, format!("page {id} is not in the trash"))
@@ -358,8 +387,9 @@ fn remove_subtrees(ctx: &mut Ctx<'_>, tree: &Tree, roots: &[&Page]) -> Result<Ve
 }
 
 fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let id = required_id(p, "page")?;
+    let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
     let found = tree.find(id);
     let page = match p.get("path").and_then(Value::as_str) {
         Some(path) => {

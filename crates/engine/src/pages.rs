@@ -23,6 +23,14 @@ const MAX_ENTRIES: usize = 1_000_000;
 /// The file that makes a folder a database (L2): its folder is not scanned as pages.
 const DATABASE_FILE: &str = "database.md";
 
+/// The name without its `.md` extension, the extension matched in any ASCII case (file-format
+/// §9.2): `None` for any other name.
+pub(crate) fn strip_md(name: &str) -> Option<&str> {
+    let at = name.len().checked_sub(3)?;
+    let (stem, ext) = (name.get(..at)?, name.get(at..)?);
+    ext.eq_ignore_ascii_case(".md").then_some(stem)
+}
+
 /// Why a page is an adopted file: a Markdown file NoteCraft did not write (ADR 0015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Adopted {
@@ -57,7 +65,7 @@ impl Page {
 
     /// The folder of this page's children: the path without `.md`.
     pub fn children_dir(&self) -> &str {
-        self.path.strip_suffix(".md").unwrap_or(&self.path)
+        strip_md(&self.path).unwrap_or(&self.path)
     }
 
     /// In the trash: `trashed` has a value other than `false`, `null`, `~` or empty (file-format §4.1).
@@ -134,7 +142,7 @@ impl Source for DiskFiles {
 fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
     let bytes = src.head(path, MAX_BYTES + 8).ok()??;
     let text = String::from_utf8_lossy(&bytes);
-    let stem = path.rsplit('/').next().and_then(|n| n.strip_suffix(".md")).unwrap_or_default();
+    let stem = path.rsplit('/').next().and_then(strip_md).unwrap_or_default();
     let derived = || {
         let rel = path.strip_prefix(ROOT).and_then(|r| r.strip_prefix('/')).unwrap_or(path);
         workspace_id.map(|w| adopted_id(w, rel))
@@ -196,7 +204,7 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
                 EntryKind::Dir if depth < MAX_DEPTH => stack.push((path, depth + 1)),
                 EntryKind::Dir => return Err(limit()),
                 EntryKind::File => {
-                    let Some(stem) = e.name.strip_suffix(".md") else { continue };
+                    let Some(stem) = strip_md(&e.name) else { continue };
                     let found = read_page(src, &path, workspace_id);
                     // An adopted file's name has no short id: it reserves none.
                     if found.as_ref().is_none_or(|(_, _, adopted)| adopted.is_none()) {
@@ -211,9 +219,13 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
         }
     }
     pages.sort_by(|a, b| a.path.cmp(&b.path));
-    let by_path: HashMap<String, usize> = pages.iter().enumerate().map(|(i, p)| (p.path.clone(), i)).collect();
+    // The page whose child folder a file sits in: the first (by path) of the files that name it.
+    let mut by_dir: HashMap<String, usize> = HashMap::new();
+    for (i, p) in pages.iter().enumerate() {
+        by_dir.entry(p.children_dir().to_string()).or_insert(i);
+    }
     for i in 0..pages.len() {
-        let parent = pages.get(i).and_then(|p| by_path.get(&format!("{}.md", p.folder())).copied());
+        let parent = pages.get(i).and_then(|p| by_dir.get(p.folder()).copied());
         if let Some(p) = pages.get_mut(i) {
             p.parent = parent;
         }
@@ -229,7 +241,53 @@ fn not_found(id: Id, field: Option<&str>) -> CmdError {
     }
 }
 
+/// The most candidates an ambiguous short id lists.
+const CANDIDATES_MAX: usize = 100;
+
+/// An id parameter as given: a whole id, or a short id of 8 to 25 characters that the page tree
+/// resolves (commands.md §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdRef {
+    Full(Id),
+    /// Lower case.
+    Short(String),
+}
+
+impl IdRef {
+    /// `None` when the text is neither an id nor a short id.
+    pub fn parse(text: &str) -> Option<IdRef> {
+        if text.len() == Id::LEN {
+            return Id::parse(text).ok().map(IdRef::Full);
+        }
+        notecraft_model::is_short_id_text(text).then(|| IdRef::Short(text.to_ascii_lowercase()))
+    }
+}
+
 impl Tree {
+    /// The id a parameter names: a whole id as it is (whether a page has it is the caller's
+    /// question), a short id by the pages whose id ends with it. `not_found` when none does,
+    /// `invalid_params` with `details.candidates` (full ids) when several do.
+    pub fn resolve(&self, r: &IdRef, field: &str) -> Result<Id, CmdError> {
+        let short = match r {
+            IdRef::Full(id) => return Ok(*id),
+            IdRef::Short(s) => s,
+        };
+        let mut found: Vec<Id> = self.pages.iter().map(|p| p.id).filter(|id| id.ends_with_short(short)).collect();
+        found.sort();
+        found.dedup();
+        match found.as_slice() {
+            [one] => Ok(*one),
+            [] => Err(CmdError::new(ErrorCode::NotFound, format!("no page has an id ending in {short}"))
+                .with_detail("field", field)
+                .with_detail("id", short.as_str())),
+            many => {
+                let candidates: Vec<Value> = many.iter().take(CANDIDATES_MAX).map(|id| json!(id.to_string())).collect();
+                Err(CmdError::invalid(Some(field), format!("{field}: {} pages have an id ending in {short}; give more of it", many.len()))
+                    .with_detail("candidates", Value::Array(candidates)))
+            }
+        }
+    }
+
     /// Every file that carries `id`.
     pub fn find(&self, id: Id) -> Vec<&Page> {
         self.pages.iter().filter(|p| p.id == id).collect()

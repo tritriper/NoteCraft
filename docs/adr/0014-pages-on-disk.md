@@ -33,7 +33,6 @@ the order-key module is owned by US-L1-02 (G2-65), but this story must already c
 ## Deferred, and what this story does not do
 
 - `page.create` with `markdown` strips a leading front-matter block from the body and keeps only its `title` and `icon` (explicit parameters win; a value that would be invalid as a parameter is ignored; `id` and every other key are dropped, SPEC §5.1.13).
-- A path over the OS limit fails with `io` (the store's `RelPath` limit of 4,096 bytes, then the OS), not with `details.reason: "pathTooLong"` (G2-19).
 - The window does not list pages yet (G2-12; US-L1-24); `ui.trash` moves there (G2-13).
 - The hand-written example id in file-format §4 has 22 characters; ids are 26 (§2.1). Tests use 26-character ids.
 
@@ -48,3 +47,10 @@ the order-key module is owned by US-L1-02 (G2-65), but this story must already c
 Decision 2 ("a page is a file whose front matter has a valid `id`") and the "stays and is never read" part of
 decision 5 are superseded by [ADR 0015](0015-lossless-markdown-and-adopted-pages.md): a Markdown file without
 an id is an adopted page with a derived id, and the front matter reader now also reads lists.
+
+## Amendment (gate 2.3, commands.md §1, file-format §9.2 and §10)
+
+- **Short ids as parameters.** Every `Kind::Id` parameter (`page`, `parent`, `after`, `before`) accepts a whole id or a short id of 8 to 25 characters of the alphabet, in any case. The page tree resolves it (`Tree::resolve`, by a scan until the index exists): the pages whose id text ends with it; none is `not_found`, more than one is `invalid_params` with `details.candidates` (full ids, at most 100). `model` has `is_short_id_text` and `Id::ends_with_short`. The listed schema says `minLength` 8.
+- **Folder depth (§10).** A file may sit in at most 32 folders below `pages/`; `page.create` (and `page.move`, ADR 0016) beyond that is `invalid_params` with `details.reason = "depth"`, nothing written. Hand-made trees deeper than 32 still list; the scan keeps its own bound of 64.
+- **`pathTooLong` (§10).** The store maps the OS's "file name too long" to `StoreError::PathTooLong` (and a `RelPath` over 4,096 bytes to the same); the engine answers `io` with `details.reason = "pathTooLong"`. The file port carries it as a fixed `FileError` message (`files::PATH_TOO_LONG`), so `FileError` keeps its two fields. A failing commit is rolled back as for any `io`.
+- **Only regular `*.md` files are pages (§9.2).** The extension is matched in any ASCII case (`.MD`, `.Md`), also for a page's child folder, for links and in the item count. A symbolic link, to a file or a folder, is `Other` in a listing and is never followed: `store::Workspace` refuses to read, write, remove, stage or rename through one (`InvalidPath`, `PathError::Link`) and lists a linked folder as empty, so no command writes, moves or deletes through a link. A link that leaves the workspace is still refused as before.

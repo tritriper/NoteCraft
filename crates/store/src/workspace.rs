@@ -82,7 +82,21 @@ fn shown(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// The operating system's "file name too long" (`ENAMETOOLONG`, `ERROR_FILENAME_EXCED_RANGE`).
+const NAME_TOO_LONG: Option<i32> = if cfg!(any(target_os = "linux", target_os = "android")) {
+    Some(36)
+} else if cfg!(any(target_vendor = "apple", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly")) {
+    Some(63)
+} else if cfg!(windows) {
+    Some(206)
+} else {
+    None
+};
+
 fn io_error(path: &Path, e: &io::Error) -> StoreError {
+    if NAME_TOO_LONG.is_some() && e.raw_os_error() == NAME_TOO_LONG {
+        return StoreError::PathTooLong { path: shown(path) };
+    }
     StoreError::Io { path: shown(path), message: clip(&e.to_string()) }
 }
 
@@ -215,6 +229,7 @@ impl Workspace {
     /// The bytes of a file, or `None` when it does not exist.
     pub fn read(&self, path: &RelPath) -> Result<Option<Vec<u8>>, StoreError> {
         let full = self.confined(path)?;
+        self.refuse_links(path)?;
         match fs::metadata(&full) {
             Ok(m) if m.is_file() => {
                 if m.len() > FILE_MAX_BYTES {
@@ -237,6 +252,7 @@ impl Workspace {
     /// The first `max` bytes of a regular file, or `None` when it does not exist.
     pub fn read_head(&self, path: &RelPath, max: usize) -> Result<Option<Vec<u8>>, StoreError> {
         let full = self.confined(path)?;
+        self.refuse_links(path)?;
         match fs::metadata(&full) {
             Ok(m) if m.is_file() => {
                 let mut bytes = Vec::new();
@@ -256,6 +272,10 @@ impl Workspace {
     pub fn list(&self, folder: &RelPath) -> Result<Vec<(String, EntryKind)>, StoreError> {
         const MAX_ENTRIES: usize = 100_000;
         let full = self.confined(folder)?;
+        // A link is never followed: a folder that is one (or lies behind one) holds nothing.
+        if self.refuse_links(folder).is_err() {
+            return Ok(Vec::new());
+        }
         let rd = match fs::read_dir(&full) {
             Ok(rd) => rd,
             Err(e) if is_absent(&e) => return Ok(Vec::new()),
@@ -283,6 +303,7 @@ impl Workspace {
     pub fn write(&self, path: &RelPath, bytes: &[u8]) -> Result<(), StoreError> {
         self.writable(path)?;
         let full = self.confined(path)?;
+        self.refuse_links(path)?;
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent).map_err(|e| io_error(parent, &e))?;
         }
@@ -293,6 +314,7 @@ impl Workspace {
     pub fn remove(&self, path: &RelPath) -> Result<(), StoreError> {
         self.writable(path)?;
         let full = self.confined(path)?;
+        self.refuse_links(path)?;
         match fs::remove_file(&full) {
             Ok(()) => {
                 // Best effort: flush the folder so the removal survives a power cut (ADR 0006 #11).
@@ -339,6 +361,7 @@ impl Workspace {
         self.writable(path)?;
         refuse_reserved(path)?;
         let full = self.confined(path)?;
+        self.refuse_links(path)?;
         refuse_link(&full, path)?;
         let (Some(parent), Some(name)) = (full.parent(), full.file_name().and_then(|n| n.to_str())) else {
             return Err(StoreError::Io { path: path.as_str().to_string(), message: "not a file path".to_string() });
@@ -380,6 +403,8 @@ impl Workspace {
         refuse_reserved(from)?;
         refuse_reserved(to)?;
         let (src, dst) = (self.confined(from)?, self.confined(to)?);
+        self.refuse_links(from)?;
+        self.refuse_links(to)?;
         refuse_link(&dst, to)?;
         match fs::symlink_metadata(&src) {
             Ok(m) if m.file_type().is_file() => {}
@@ -442,6 +467,25 @@ impl Workspace {
     /// are not followed.
     pub fn count_items(&self) -> Option<Counts> {
         count::count(&self.dir)
+    }
+
+    /// `InvalidPath` (`Link`) when `path`, or any folder above it inside the workspace, is a symbolic
+    /// link: a link is never followed, read, written, removed or renamed (file-format §9.2). Names
+    /// that do not exist yet end the walk.
+    fn refuse_links(&self, path: &RelPath) -> Result<(), StoreError> {
+        let mut at = self.dir.clone();
+        for part in path.as_str().split('/') {
+            at.push(part);
+            match fs::symlink_metadata(&at) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(StoreError::InvalidPath { path: path.as_str().to_string(), error: PathError::Link });
+                }
+                Ok(_) => {}
+                Err(e) if is_absent(&e) => return Ok(()),
+                Err(e) => return Err(io_error(&at, &e)),
+            }
+        }
+        Ok(())
     }
 
     fn writable(&self, path: &RelPath) -> Result<(), StoreError> {

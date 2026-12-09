@@ -712,20 +712,20 @@ fn nest(w: &W, folder: &str, prefix: &str, base: usize, count: usize) -> (String
 #[test]
 fn a_move_whose_subtree_would_pass_the_scan_depth_is_refused_and_one_that_just_fits_is_not() {
     let w = &mut W::new();
-    let (_, end) = nest(w, "pages", "c", 1, 60);
-    // `p` has a subtree 8 pages deep: below the 60-deep chain it would reach folder depth 68.
+    let (_, end) = nest(w, "pages", "c", 1, 30);
+    // Gate 2.3 (file-format §10): at most 32 folders. `end`'s child folder is the 30th; `p` has a subtree 8 pages deep and would reach 38.
     let (file, text) = hand("p", "PPPPPPP1", "P", Some("b"), "");
     w.put(&format!("pages/{file}"), &text);
     nest(w, "pages/p-ppppppp1", "s", 100, 8);
-    // `q` has one 4 deep: its deepest file lands at folder depth 64, the last the scan reads.
+    // `q` has one 2 deep: its deepest file lands in 32 folders, which fits.
     let (file, text) = hand("q", "QQQQQQQ1", "Q", Some("c"), "");
     w.put(&format!("pages/{file}"), &text);
-    nest(w, "pages/q-qqqqqqq1", "t", 200, 4);
+    nest(w, "pages/q-qqqqqqq1", "t", 200, 2);
 
     let before = w.tree();
     let e = w.err("page.move", json!({ "page": hid("PPPPPPP1"), "parent": end }));
-    assert_eq!(code(&e), "io");
-    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("scan_limit"));
+    assert_eq!(code(&e), "invalid_params");
+    assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("depth"));
     assert_eq!(w.tree(), before, "nothing was written");
 
     w.ok("page.move", json!({ "page": hid("QQQQQQQ1"), "parent": end }));
@@ -789,7 +789,7 @@ fn links_a_move_cannot_rewrite_are_reported_one_notice_per_page() {
     assert!(notices.iter().all(|n| n["code"] == json!("links_not_rewritten") && n["message"].is_string()), "{notices:?}");
     let y = of("pages/y-yyyyyyy1.md");
     assert_eq!(y.len(), 1, "one per page: {notices:?}");
-    assert_eq!(y[0]["count"], json!(2), "a file that is not a page or an attachment, and a query; the image and the definition are rewritten");
+    assert_eq!(y[0]["count"], json!(1), "only the query; the image, the definition and (gate 2.3) the loose file are rewritten");
     assert!(of("pages/x-xxxxxxx1.md").is_empty(), "the image in X is rewritten now: {notices:?}");
     assert!(of("pages/c-ccccccc1.md").is_empty());
 

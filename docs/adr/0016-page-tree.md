@@ -37,6 +37,15 @@ and drop and the keyboard (AT-L1-02-d) need the application shell and land with 
 - `model::order` gains `place` and `Placement`; `between` refuses keys over the limit. `md` gains `links`. `engine` gains `page.list`, `page.move`, `Kind::IdOrNull`, `Tree::shown_in` and `by_folder`, the `linkpath` helpers. F-PG-04 is covered by commands (the tree panel is not: US-L1-24).
 - Left for later: the merge behaviour of keys (US-L1-19), `workspace.rescan`, the watcher and conflict detection (US-L1-13, US-L1-17), `page.renameFile` (US-L1-30), images and attachments in links (US-L1-06), links from and to rows and databases and "a row moved out of its database" (L2), the tree panel, drag and drop, `ui.openPage`, `ui.sidebar` and the keyboard (US-L1-24, AT-L1-02-d).
 
+## Amendment (gate 2.3, file-format §4.6, §9.2 and §10)
+
+- **Row 7 (rewrite).** Every relative inline link, image and reference definition whose target is a file of the workspace is rewritten, of any kind: a `.md` item, a file under `attachments/`, or a loose file such as `budget.csv` in a page's child folder (it moves with the page, or stays). A destination that names a folder by its form (`a/`, `..`) is not a file and is left alone. The `#fragment` is kept.
+- **Row 13 (notice).** `links_not_rewritten` stays only for what a move breaks and cannot repair: a `?query` target and a destination the parser reads differently from its bytes. Autolinks and absolute URLs never need rewriting.
+- **Depth.** A move whose moved files (every kind of file) would sit in more than 32 folders below `pages/` is `invalid_params` with `details.reason = "depth"` and writes nothing; it replaces the `io` `scan_limit` check at 64 levels (the subtree walk keeps a bound of 64). A reorder, or a move that makes the files shallower, is never refused.
+- **Ids and extensions.** The `page`, `parent`, `after` and `before` parameters take short ids (ADR 0014, amended), and a page file ends in `.md` in any ASCII case; `strip_md` is the one place that says so.
+
+(The amendment of gate 2.2 follows; the newest is above.)
+
 ## Amendment (gate 2.2, file-format §4.6 and §9.2)
 
 - **Row 7 (rewrite).** Inline links, **inline images** and **reference definitions** whose target is a file of the workspace (a `.md` item, or any file under `attachments/`) are rewritten, keeping any `#fragment`, a definition's title and `<...>` brackets (`md::links::rewrite_link_destinations` offers all three; a definition's destination is found in its span and offered only when its bytes equal what the parser reads). Still not rewritten: autolinks, reference-style uses (their definition is rewritten instead), HTML, absolute paths and URLs, a `?query`, a file that is neither a `.md` item nor under `attachments/`, and a destination the parser reads differently from its bytes. The `attachments/` target is resolved as a plain path (it is not a page); the file is not required to exist.

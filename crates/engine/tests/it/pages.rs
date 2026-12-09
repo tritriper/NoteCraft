@@ -430,10 +430,12 @@ fn err_invalid_id_param_is_invalid_params() {
     for bad in [
         "",
         "abc",
-        "01JDX3Q5A0Z9V8K3F9X2A",
-        "01JDX3Q5A0Z9V8K3F9X2ABC",
+        // Gate 2.3: 8 to 25 characters are short ids now (they resolve, or are not found), so the
+        // wrong lengths are those under 8 and over 26.
+        "01JDX3Q",
+        "01JDX3Q5A0Z9V8K3F9X2AB0000C",
         "ILOU0000000000000000000000",
-        "81JDX3Q5A0Z9V8K3F9X2AB",
+        "81JDX3Q5A0Z9V8K3F9X2AB0000",
         "é1JDX3Q5A0Z9V8K3F9X2AB",
     ] {
         for (id, params) in [
@@ -455,7 +457,7 @@ fn err_invalid_id_param_is_invalid_params() {
     // The listed schema says what the check is.
     let schema = w.s.registry().list().into_iter().find(|c| c.id == "page.rename").unwrap().params;
     assert_eq!(schema["properties"]["page"]["type"], json!("string"));
-    assert_eq!(schema["properties"]["page"]["minLength"], json!(26));
+    assert_eq!(schema["properties"]["page"]["minLength"], json!(8), "a short id is 8 to 25 characters, a whole id 26");
     assert_eq!(schema["properties"]["page"]["maxLength"], json!(26));
     assert!(schema["properties"]["page"]["pattern"].is_string());
     assert_eq!(schema["properties"]["title"]["maxLength"], json!(1000));
