@@ -18,7 +18,7 @@ use crate::commands::{
     UI_TRASH,
 };
 use crate::metrics::Metrics;
-use crate::palette::Palette;
+use crate::palette::{Mode as PaletteMode, Palette};
 use crate::shell::ShellLayout;
 use crate::tree::{DEPTH, Tree};
 
@@ -48,6 +48,7 @@ pub(crate) fn tr(english: &str) -> &str {
 pub enum Focus {
     Tree,
     Page,
+    Status,
     Palette,
 }
 
@@ -420,8 +421,15 @@ impl NotecraftApp {
             }
             UI_PALETTE => {
                 self.need_workspace(id)?;
-                if self.palette.is_none() {
-                    self.palette = Some(Palette::new(self.last_focus));
+                let mode = match params.get("mode").and_then(Value::as_str) {
+                    None | Some("pages") => PaletteMode::Pages,
+                    Some("commands") => PaletteMode::Commands,
+                    Some(_) => return Err(CmdError::invalid(Some("mode"), "must be pages or commands")),
+                };
+                match self.palette.as_mut() {
+                    Some(p) if p.prompt.is_none() => p.mode = mode,
+                    Some(_) => {}
+                    None => self.palette = Some(Palette::new(self.last_focus, mode)),
                 }
                 self.focus_request = Some(Focus::Palette);
                 Ok(json!({ "open": true }))
@@ -456,7 +464,7 @@ impl NotecraftApp {
         result
     }
 
-    /// The region after (or before) the one that has focus: the tree, then the page.
+    /// The region after (or before) the one that has focus: the tree, the page, the status line.
     fn next_focus(&self, forward: bool) -> Focus {
         let mut ring = Vec::new();
         if self.sidebar_visible() {
@@ -465,6 +473,7 @@ impl NotecraftApp {
         if self.page.is_some() && self.view == View::Page {
             ring.push(Focus::Page);
         }
+        ring.push(Focus::Status);
         let at = self.last_focus.and_then(|f| ring.iter().position(|r| *r == f));
         let n = ring.len().max(1);
         let to = match (at, forward) {

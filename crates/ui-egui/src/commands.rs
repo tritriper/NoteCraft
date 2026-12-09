@@ -16,11 +16,11 @@ pub const UI_SCREENSHOT: &str = "ui.screenshot";
 pub const UI_OPEN_PAGE: &str = "ui.openPage";
 /// Shows, hides or (without `show`) toggles the sidebar.
 pub const UI_SIDEBAR: &str = "ui.sidebar";
-/// Opens the command palette and moves focus into it.
+/// Opens the palette (`mode`: `pages`, the default, or `commands`) and moves focus into it.
 pub const UI_PALETTE: &str = "ui.palette";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
-/// Moves focus to the next region (tree, page).
+/// Moves focus to the next region (tree, page, status line).
 pub const UI_FOCUS_NEXT: &str = "ui.focusNext";
 /// Moves focus to the previous region.
 pub const UI_FOCUS_PREVIOUS: &str = "ui.focusPrevious";
@@ -28,6 +28,13 @@ pub const UI_FOCUS_PREVIOUS: &str = "ui.focusPrevious";
 static OPEN_PAGE_FIELDS: [Field; 1] = [Field { name: "page", kind: Kind::Id, required: true, description: "the page (id or short id)" }];
 static SIDEBAR_FIELDS: [Field; 1] =
     [Field { name: "show", kind: Kind::Bool, required: false, description: "true shows, false hides; absent toggles" }];
+
+static PALETTE_FIELDS: [Field; 1] = [Field {
+    name: "mode",
+    kind: Kind::Enum(&["pages", "commands"]),
+    required: false,
+    description: "pages (default): open a page by title; commands: run a command",
+}];
 
 static TRASH_FIELDS: [Field; 1] =
     [Field { name: "show", kind: Kind::Bool, required: false, description: "false closes the trash view; default true" }];
@@ -78,7 +85,7 @@ fn specs() -> [CommandSpec; 10] {
         spec(UI_INSPECT, "Read the window's accessibility tree", ParamsSchema(&INSPECT_FIELDS)),
         spec(UI_OPEN_PAGE, "Open page", ParamsSchema(&OPEN_PAGE_FIELDS)),
         spec(UI_SIDEBAR, "Show or hide the sidebar", ParamsSchema(&SIDEBAR_FIELDS)),
-        CommandSpec { shortcut: Some("Mod+K"), ..spec(UI_PALETTE, "Command palette", ParamsSchema::NONE) },
+        CommandSpec { shortcut: Some("Mod+Shift+P"), ..spec(UI_PALETTE, "Command palette", ParamsSchema(&PALETTE_FIELDS)) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
         CommandSpec { shortcut: Some("Shift+F6"), ..spec(UI_FOCUS_PREVIOUS, "Focus previous region", ParamsSchema::NONE) },

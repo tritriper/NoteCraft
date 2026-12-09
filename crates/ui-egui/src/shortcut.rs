@@ -1,4 +1,4 @@
-//! Shortcuts as the registry spells them (`Mod+Shift+K`, `F6`): `Mod` is Ctrl, or Cmd on macOS.
+//! Shortcuts as the registry spells them (`Mod+Shift+P`, `F6`): `Mod` is Ctrl, or Cmd on macOS.
 
 use egui::{Key, Modifiers};
 
@@ -24,7 +24,7 @@ mod tests {
 
     #[test]
     fn registry_spellings_parse() {
-        assert_eq!(parse("Mod+K"), Some((Modifiers::COMMAND, Key::K)));
+        assert_eq!(parse("Mod+P"), Some((Modifiers::COMMAND, Key::P)));
         assert_eq!(parse("Shift+F6"), Some((Modifiers::SHIFT, Key::F6)));
         assert_eq!(parse("Mod+Shift+Z"), Some((Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)));
         assert_eq!(parse("Mod+"), None);

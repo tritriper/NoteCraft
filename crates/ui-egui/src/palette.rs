@@ -67,7 +67,15 @@ pub struct Prompt {
     pub pending: Vec<&'static str>,
 }
 
+/// What the palette lists: pages to open, or commands to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Pages,
+    Commands,
+}
+
 pub struct Palette {
+    pub mode: Mode,
     pub query: String,
     pub selected: usize,
     pub prompt: Option<Prompt>,
@@ -75,8 +83,8 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn new(return_focus: Option<Focus>) -> Palette {
-        Palette { query: String::new(), selected: 0, prompt: None, return_focus }
+    pub fn new(return_focus: Option<Focus>, mode: Mode) -> Palette {
+        Palette { mode, query: String::new(), selected: 0, prompt: None, return_focus }
     }
 }
 
@@ -131,4 +139,23 @@ pub fn entries(registry: &Registry, session: &Session, page: Option<&str>, windo
         })
         .filter(|e| e.matches(query))
         .collect()
+}
+
+/// Whether the letters of `query` appear in `title` in order, ignoring case.
+pub fn subsequence(query: &str, title: &str) -> bool {
+    let mut hay = title.chars().flat_map(char::to_lowercase);
+    query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).all(|q| hay.any(|h| h == q))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::subsequence;
+
+    #[test]
+    fn subsequence_matches_in_order_and_ignores_case() {
+        assert!(subsequence("qrdm", "Quarterly Roadmap"));
+        assert!(subsequence("", "Anything"));
+        assert!(!subsequence("mq", "Quarterly Roadmap"));
+        assert!(!subsequence("zz", "Alpha"));
+    }
 }
