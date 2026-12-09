@@ -3,6 +3,7 @@
 use notecraft_model::{Clock, Id, SystemClock};
 use notecraft_store::Actor;
 
+use crate::blocks::Typing;
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{DirEntry, EntryKind};
 use crate::session::Session;
@@ -16,11 +17,28 @@ pub struct Ctx<'a> {
     session: &'a Session,
     actor: Actor,
     staged: Vec<Staged>,
+    typing: Option<Typing>,
+    mid: Option<Staged>,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(session: &'a Session, actor: Actor) -> Ctx<'a> {
-        Ctx { session, actor, staged: Vec::new() }
+        Ctx { session, actor, staged: Vec::new(), typing: None, mid: None }
+    }
+
+    /// Marks the command's undo step as typing (it may join the previous typing step).
+    pub(crate) fn set_typing(&mut self, t: Typing) {
+        self.typing = Some(t);
+    }
+
+    /// The file's bytes in between the two undo steps of a command that makes two (a Markdown
+    /// shortcut: the typed characters, then the conversion).
+    pub(crate) fn set_mid(&mut self, path: &str, bytes: &[u8]) {
+        self.mid = Some((path.to_string(), Some(bytes.to_vec())));
+    }
+
+    pub(crate) fn take_extra(&mut self) -> (Option<Typing>, Option<Staged>) {
+        (self.typing.take(), self.mid.take())
     }
 
     /// Who made the call. A handler never writes it into an item file (SPEC 5.0.2); the change feed

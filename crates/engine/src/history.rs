@@ -53,6 +53,22 @@ impl History {
         bounded_push(&mut self.undo, step);
     }
 
+    /// Joins `step` to the newest undo step: the files keep the older step's bytes before and take
+    /// this step's bytes after. An empty step is ignored; with no older step it is pushed.
+    pub fn merge_last(&mut self, step: Step) {
+        if step.changes.is_empty() {
+            return;
+        }
+        let Some(last) = self.undo.back_mut() else { return self.push(step) };
+        self.redo.clear();
+        for c in step.changes {
+            match last.changes.iter_mut().find(|l| l.path == c.path) {
+                Some(l) => l.after = c.after,
+                None => last.changes.push(c),
+            }
+        }
+    }
+
     /// Moves the newest undo step to redo.
     pub fn undone(&mut self) {
         if let Some(s) = self.undo.pop_back() {

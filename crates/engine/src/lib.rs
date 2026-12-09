@@ -9,6 +9,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod adopted;
+mod blocks;
 pub mod catalog;
 mod commands;
 mod ctx;
