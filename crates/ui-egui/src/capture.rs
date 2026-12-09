@@ -34,6 +34,13 @@ struct Texture {
 /// Draws `app` into a `width` x `height` pixel image at `pixels_per_point`.
 pub fn render(app: &mut NotecraftApp, width: u32, height: u32, pixels_per_point: f32) -> Result<Shot, UiError> {
     check_size(width, height, pixels_per_point)?;
+    app.set_preview(true);
+    let shot = render_frames(app, width, height, pixels_per_point);
+    app.set_preview(false);
+    shot
+}
+
+fn render_frames(app: &mut NotecraftApp, width: u32, height: u32, pixels_per_point: f32) -> Result<Shot, UiError> {
     let ctx = Context::default();
     let points = vec2(width as f32 / pixels_per_point, height as f32 / pixels_per_point);
     let mut textures: HashMap<TextureId, Texture> = HashMap::new();
@@ -79,6 +86,13 @@ pub fn render(app: &mut NotecraftApp, width: u32, height: u32, pixels_per_point:
 /// `ui.inspect` returns). Runs the UI for a few frames on a bare context, like [`render`].
 pub fn inspect(app: &mut NotecraftApp, width: u32, height: u32) -> Result<Value, UiError> {
     check_size(width, height, 1.0)?;
+    app.set_preview(true);
+    let tree = inspect_frames(app, width, height);
+    app.set_preview(false);
+    tree
+}
+
+fn inspect_frames(app: &mut NotecraftApp, width: u32, height: u32) -> Result<Value, UiError> {
     let ctx = Context::default();
     ctx.enable_accesskit();
     let points = vec2(width as f32, height as f32);

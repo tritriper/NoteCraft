@@ -57,3 +57,39 @@ Status: accepted (US-L0-07). Reversible.
     `details.reason: "notImplemented"` until US-L1-29 (rule 15).
 12. **Limits.** The channel is not confined to automation roots (it is the person's own session, behind a token only
     they can read); `ui.screenshot` without `path` is refused by the command's schema (spec: `path?`).
+
+## Amendment: the application shell (US-L1-24)
+
+13. **Layout.** With a workspace open the window is a sidebar (page tree), an editor area and a status line (workspace
+    name, page count, notice count, save state, last message), plus the command palette as an overlay. Regions are
+    laid out from `Metrics` (read from `craft-theme` tokens: `size.dock.column`, `size.bar.status`, `space.gap`,
+    `space.pad`, type sizes, `stroke.focus`) with a gap between them, so none intersects another. Below
+    `narrow_below` (twice the sidebar width) the sidebar collapses to a "Show pages" toggle and, when shown, takes
+    the place of the editor. Without a workspace the empty state stays.
+14. **The app owns the session.** `NotecraftApp` holds the `Session`; `ControlHost::new` hands its session to the app.
+    `run_as` runs `ui.*` in the window and everything else in the session, reloads the tree, the open page and the
+    trash after any mutating or `workspace.*` command (so a `workspace.open` from the control channel updates the
+    window), and says an error in the status line, a polite live region. Panels only call `run_command` (rule 14).
+15. **Focus model.** The tree has one tab stop (roving focus on its cursor row), rows are `TreeItem` nodes with level,
+    expanded and selected state; arrows move, Right/Left expand, collapse or go to child/parent, Enter opens,
+    `Alt+Shift+Up/Down` reorder through `page.move`, drag onto a page runs `page.move` (last child; a drop onto the
+    page itself or its own subtree shows `NotAllowed`). The page region is a focusable read-only `Document`. `ui.focusNext`
+    (`F6`) and `ui.focusPrevious` (`Shift+F6`) move egui focus between tree and page; `ui.palette` (`Mod+K`) focuses the
+    palette's input and Escape puts focus back where it was. Shortcuts of the registry run when the command needs no
+    parameters the window cannot supply. `ui.inspect` and `ui.screenshot` re-ask the remembered focus on their fresh
+    context, so the tree they return shows what the window shows.
+16. **Palette.** Lists every registered command with its shortcut, filters by typing, runs `Ready` commands on Enter,
+    asks for string parameters one at a time, takes a `page` id from the tree's cursor, and lists any other command
+    disabled with the reason (`page.move` needs a destination picker, `page.delete` and `page.restore` live in the
+    trash view). `ui.inspect` and `ui.screenshot` are not listed (automation only).
+17. **Read-only page.** `ui.openPage` shows the title and, when the engine has `page.get`, the Markdown text, read-only
+    ("read-only until block editing arrives"). Until `page.get` exists the area says the text cannot be shown yet.
+18. **Trash.** `ui.trash` lists trashed pages with Restore and Delete forever (second click confirms) and Empty trash,
+    through `page.restore`, `page.delete`, `page.emptyTrash`; it says automatic purge (`trashRetentionDays`) is not applied.
+19. **`ui.screenshot` without `path`** returns `{mime, base64, width, height, bytes}` (at most 4 MiB of PNG, else
+    `invalid_params`); with `path` it writes below the write root as before. This closes the `path?` gap of item 12.
+20. **Coverage and review fixes.** `ui.openPage` is enabled for the parity catalog only when the registry has `page.get`
+    (the editor cannot show a body without it, rule 15), so F-UI-02 stays unchecked. The palette is a `Dialog` named
+    "Command palette"; its input gets focus back after every Enter and its entries are named by their label first.
+    Corner radii, hairlines and the palette row count come from `Metrics` (`shape.radius`, `stroke.thin`). After a
+    restore or delete in the trash view, focus goes to the next row, else the "Trash" heading.

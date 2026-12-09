@@ -12,8 +12,33 @@ pub const UI_CREATE_WORKSPACE: &str = "ui.createWorkspace";
 /// Captures the window's UI off-screen as a PNG below the write root.
 pub const UI_SCREENSHOT: &str = "ui.screenshot";
 
+/// Shows a page in the editor area.
+pub const UI_OPEN_PAGE: &str = "ui.openPage";
+/// Shows, hides or (without `show`) toggles the sidebar.
+pub const UI_SIDEBAR: &str = "ui.sidebar";
+/// Opens the command palette and moves focus into it.
+pub const UI_PALETTE: &str = "ui.palette";
+/// Shows the trash.
+pub const UI_TRASH: &str = "ui.trash";
+/// Moves focus to the next region (tree, page).
+pub const UI_FOCUS_NEXT: &str = "ui.focusNext";
+/// Moves focus to the previous region.
+pub const UI_FOCUS_PREVIOUS: &str = "ui.focusPrevious";
+
+static OPEN_PAGE_FIELDS: [Field; 1] = [Field { name: "page", kind: Kind::Id, required: true, description: "the page (id or short id)" }];
+static SIDEBAR_FIELDS: [Field; 1] =
+    [Field { name: "show", kind: Kind::Bool, required: false, description: "true shows, false hides; absent toggles" }];
+
+static TRASH_FIELDS: [Field; 1] =
+    [Field { name: "show", kind: Kind::Bool, required: false, description: "false closes the trash view; default true" }];
+
 static SCREENSHOT_FIELDS: [Field; 4] = [
-    Field { name: "path", kind: Kind::String { max_len: 4096 }, required: true, description: "PNG file, relative to the write root" },
+    Field {
+        name: "path",
+        kind: Kind::String { max_len: 4096 },
+        required: false,
+        description: "PNG file, relative to the write root; absent: the PNG is returned as base64 in the result",
+    },
     Field { name: "width", kind: Kind::Integer { min: 1, max: 8192 }, required: false, description: "pixels, default 1280" },
     Field { name: "height", kind: Kind::Integer { min: 1, max: 8192 }, required: false, description: "pixels, default 720" },
     Field { name: "pixelsPerPoint", kind: Kind::Number { min: 0.25, max: 8.0 }, required: false, description: "scale, default 1" },
@@ -35,7 +60,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 4] {
+fn specs() -> [CommandSpec; 10] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -51,6 +76,12 @@ fn specs() -> [CommandSpec; 4] {
         spec(UI_CREATE_WORKSPACE, "Create a workspace", ParamsSchema::NONE),
         spec(UI_SCREENSHOT, "Capture the window as a PNG", ParamsSchema(&SCREENSHOT_FIELDS)),
         spec(UI_INSPECT, "Read the window's accessibility tree", ParamsSchema(&INSPECT_FIELDS)),
+        spec(UI_OPEN_PAGE, "Open page", ParamsSchema(&OPEN_PAGE_FIELDS)),
+        spec(UI_SIDEBAR, "Show or hide the sidebar", ParamsSchema(&SIDEBAR_FIELDS)),
+        CommandSpec { shortcut: Some("Mod+K"), ..spec(UI_PALETTE, "Command palette", ParamsSchema::NONE) },
+        spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
+        CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
+        CommandSpec { shortcut: Some("Shift+F6"), ..spec(UI_FOCUS_PREVIOUS, "Focus previous region", ParamsSchema::NONE) },
     ]
 }
 

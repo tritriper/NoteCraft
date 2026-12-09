@@ -1,38 +1,149 @@
-//! The window's content: the empty state with its two actions. Actions are commands looked up in
-//! the registry (rule 14); colours come from the theme tokens.
+//! The window's state and the commands it runs. Panels never change a page themselves: they ask
+//! `run_as` to run a registered command by id (rule 14), and the window reloads what it shows
+//! after any command that may have changed the workspace. Colours, sizes and type come from the
+//! theme's tokens (`Metrics`).
 
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use craft_theme::{Appearance, ColorToken, Contrast, Mode, SUITE_DEFAULT, Size, TextSize, Tokens, builtins, resolve};
 use egui::{Color32, Ui};
-use notecraft_engine::{CmdError, CmdResult, ErrorCode, Registry};
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, Registry, Session};
 use serde_json::{Value, json};
 
+use crate::b64;
 use crate::capture;
-use crate::commands::{UI_CREATE_WORKSPACE, UI_INSPECT, UI_OPEN_WORKSPACE, UI_SCREENSHOT};
+use crate::commands::{
+    UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
+    UI_TRASH,
+};
+use crate::metrics::Metrics;
+use crate::palette::Palette;
+use crate::shell::ShellLayout;
+use crate::tree::{DEPTH, Tree};
 
 /// The empty state's title (the translation key is the English text).
 pub const EMPTY_STATE_TITLE: &str = "Open or create a workspace";
 
-fn tr(english: &str) -> &str {
+/// How long a command run for the window waits for another writer.
+const LOCK_WAIT: Duration = Duration::from_millis(200);
+/// Most bytes of PNG `ui.screenshot` returns inline.
+const INLINE_PNG_MAX: usize = 4 << 20;
+
+/// What the status line says of a failed command: a person's words for the codes that have them.
+fn say(e: &CmdError) -> String {
+    match e.code {
+        ErrorCode::WouldCreateCycle => tr("A page can't be moved inside itself").to_owned(),
+        _ => e.message.clone(),
+    }
+}
+
+pub(crate) fn tr(english: &str) -> &str {
     // The translation system is not wired yet (docs/gaps.md): English is the key and the text.
     english
 }
 
+/// Where keyboard focus can be sent by command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Tree,
+    Page,
+    Palette,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Page,
+    Trash,
+}
+
+/// What the window knows of the open workspace.
+pub(crate) struct WorkspaceInfo {
+    pub name: String,
+    pub read_only: bool,
+}
+
+/// The page shown in the editor area.
+pub(crate) struct OpenPage {
+    pub id: String,
+    pub title: String,
+    pub body: Body,
+}
+
+pub(crate) enum Body {
+    Text(String),
+    /// Why the text is not shown (rule 15).
+    Missing(String),
+}
+
+/// A destructive action waiting for its second click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Confirm {
+    Delete(String),
+    EmptyTrash,
+}
+
 /// The app window's state.
 pub struct NotecraftApp {
-    registry: Registry,
+    pub(crate) registry: Registry,
+    pub(crate) session: Session,
     dark: bool,
     tokens: Option<Tokens>,
-    themed: Option<bool>,
+    pub(crate) metrics: Metrics,
     last_command: Option<&'static str>,
-    status: String,
+    pub(crate) status: String,
     write_root: Option<PathBuf>,
+    pub(crate) workspace: Option<WorkspaceInfo>,
+    pub(crate) tree: Tree,
+    pub(crate) page: Option<OpenPage>,
+    pub(crate) view: View,
+    pub(crate) trash: Vec<(String, String)>,
+    /// Where focus goes in the trash view after a row left it: a row id, or `None` for the heading.
+    pub(crate) trash_focus: Option<Option<String>>,
+    pub(crate) confirm: Option<Confirm>,
+    pub(crate) sidebar_wide: bool,
+    pub(crate) sidebar_narrow: bool,
+    pub(crate) narrow: bool,
+    pub(crate) palette: Option<Palette>,
+    pub(crate) focus_request: Option<Focus>,
+    pub(crate) last_focus: Option<Focus>,
+    pub(crate) notices: usize,
+    pub(crate) layout: ShellLayout,
+    pub(crate) preview: bool,
+    pub(crate) drag: Option<String>,
 }
 
 impl NotecraftApp {
     pub fn new(registry: Registry) -> NotecraftApp {
-        let mut app = NotecraftApp { registry, dark: false, tokens: None, themed: None, last_command: None, status: String::new(), write_root: None };
+        let mut session = Session::new(registry.clone());
+        session.set_lock_wait(LOCK_WAIT);
+        let mut app = NotecraftApp {
+            registry,
+            session,
+            dark: false,
+            tokens: None,
+            metrics: Metrics::FALLBACK,
+            last_command: None,
+            status: String::new(),
+            write_root: None,
+            workspace: None,
+            tree: Tree::default(),
+            page: None,
+            view: View::Page,
+            trash: Vec::new(),
+            trash_focus: None,
+            confirm: None,
+            sidebar_wide: true,
+            sidebar_narrow: false,
+            narrow: false,
+            palette: None,
+            focus_request: None,
+            last_focus: None,
+            notices: 0,
+            layout: ShellLayout::default(),
+            preview: false,
+            drag: None,
+        };
         app.resolve_theme();
         app
     }
@@ -41,6 +152,17 @@ impl NotecraftApp {
     pub fn with_write_root(mut self, root: PathBuf) -> NotecraftApp {
         self.write_root = Some(root);
         self
+    }
+
+    /// Replaces the window's session (the control host owns the one the channel shares).
+    pub fn attach_session(&mut self, mut session: Session) {
+        session.set_lock_wait(LOCK_WAIT);
+        self.session = session;
+        self.refresh();
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
     }
 
     pub fn set_dark(&mut self, dark: bool) {
@@ -58,10 +180,10 @@ impl NotecraftApp {
             reduced_motion: false,
         };
         self.tokens = theme.map(|t| resolve(t, appearance, None).tokens);
-        self.themed = None;
+        self.metrics = self.tokens.as_ref().map_or(Metrics::FALLBACK, Metrics::from_tokens);
     }
 
-    fn colour(&self, token: ColorToken, fallback: Color32) -> Color32 {
+    pub(crate) fn colour(&self, token: ColorToken, fallback: Color32) -> Color32 {
         self.tokens.as_ref().map_or(fallback, |t| {
             let [r, g, b, a] = t.color(token).0;
             Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -78,10 +200,31 @@ impl NotecraftApp {
         self.last_command
     }
 
+    /// The measures the shell lays out with (from the theme's tokens).
+    pub fn metrics(&self) -> Metrics {
+        self.metrics
+    }
+
+    /// The regions of the last frame (empty before the first one).
+    pub fn layout(&self) -> ShellLayout {
+        self.layout
+    }
+
+    /// The title of the page shown in the editor area.
+    pub fn open_page_title(&self) -> Option<String> {
+        self.page.as_ref().map(|p| p.title.clone())
+    }
+
     /// Whether `id` is registered in this window's registry and the window runs it now. The two
     /// folder commands answer "not available yet" when run, so they are not enabled (rule 15).
     pub fn command_enabled(&self, id: &str) -> bool {
-        self.registry.get(id).is_some() && matches!(id, UI_SCREENSHOT | UI_INSPECT)
+        self.registry.get(id).is_some()
+            && match id {
+                // The editor can show a page's text only when the engine can read it (rule 15).
+                UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
+                UI_SCREENSHOT | UI_INSPECT | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                _ => false,
+            }
     }
 
     /// What the window last told the person ("" before anything happened).
@@ -89,10 +232,16 @@ impl NotecraftApp {
         &self.status
     }
 
-    fn apply_theme(&mut self, ctx: &egui::Context) {
-        if self.themed == Some(self.dark) {
+    pub(crate) fn set_preview(&mut self, on: bool) {
+        self.preview = on;
+    }
+
+    fn apply_theme(&self, ctx: &egui::Context) {
+        let key = egui::Id::unique("notecraft-theme");
+        if ctx.data(|d| d.get_temp::<bool>(key)) == Some(self.dark) {
             return;
         }
+        let m = self.metrics;
         let mut visuals = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
         visuals.panel_fill = self.background();
         visuals.window_fill = self.colour(ColorToken::SurfacePanel, visuals.window_fill);
@@ -101,23 +250,42 @@ impl NotecraftApp {
         visuals.widgets.inactive.bg_fill = visuals.widgets.inactive.weak_bg_fill;
         // A control is told apart by its edge, not by colour alone (rule 21).
         visuals.widgets.inactive.bg_stroke.color = self.colour(ColorToken::LineControlEdge, visuals.widgets.inactive.bg_stroke.color);
-        visuals.widgets.inactive.bg_stroke.width = 1.0;
+        visuals.widgets.inactive.bg_stroke.width = m.stroke_thin;
         visuals.widgets.hovered.bg_stroke.color = self.colour(ColorToken::LineFocus, visuals.widgets.hovered.bg_stroke.color);
         visuals.selection.bg_fill = self.colour(ColorToken::AccentSolid, visuals.selection.bg_fill);
         visuals.selection.stroke.color = self.colour(ColorToken::AccentBorder, visuals.selection.stroke.color);
         ctx.set_visuals(visuals);
-        self.themed = Some(self.dark);
+        ctx.global_style_mut(|s| {
+            s.spacing.item_spacing = egui::vec2(m.gap, m.gap);
+            s.spacing.button_padding = egui::vec2(m.pad, m.gap / 2.0);
+            s.spacing.interact_size.y = m.control_height;
+            s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(m.body_size));
+            s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(m.body_size));
+            s.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(m.heading_size));
+            s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(m.caption_size));
+        });
+        ctx.data_mut(|d| d.insert_temp(key, self.dark));
     }
 
-    /// Draws the empty state into `ui`.
+    /// Draws the window: the empty state without a workspace, else the shell.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.apply_theme(ui.ctx());
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
+        if self.workspace.is_none() {
+            self.empty_state(ui);
+        } else {
+            self.shell_ui(ui);
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut Ui) {
+        self.layout = ShellLayout::default();
         let mut run: Option<&'static str> = None;
+        let gap = self.metrics.gap;
         ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() / 3.0).max(8.0));
+            ui.add_space((ui.available_height() / 3.0).max(gap));
             ui.heading(tr(EMPTY_STATE_TITLE));
-            ui.add_space(12.0);
+            ui.add_space(gap * 2.0);
             if ui.button(tr("Open…")).clicked() {
                 run = Some(UI_OPEN_WORKSPACE);
             }
@@ -125,7 +293,7 @@ impl NotecraftApp {
                 run = Some(UI_CREATE_WORKSPACE);
             }
             if !self.status.is_empty() {
-                ui.add_space(12.0);
+                ui.add_space(gap * 2.0);
                 let said = ui.label(&self.status);
                 // A change of the message is announced without moving focus.
                 ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
@@ -137,42 +305,221 @@ impl NotecraftApp {
         }
     }
 
-    /// Runs a `ui.*` command by id. Only commands registered in this window's registry run.
+    /// Runs a command by id as the app: `ui.*` in the window, every other command in the session.
     pub fn run_command(&mut self, id: &str, params: &Value) -> CmdResult {
+        self.run_as(id, params, &Actor::app())
+    }
+
+    /// [`run_command`](Self::run_command) for `actor`. After a command that may have changed the
+    /// workspace the window reloads what it shows; an error is said in the status line.
+    pub fn run_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
+        if id.split_once('.').is_some_and(|(area, _)| area == "ui") {
+            return self.run_ui(id, params);
+        }
+        let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
+        let label = self.registry.get(id).map_or("", |s| s.label);
+        let result = self.session.run(id, params, actor);
+        match &result {
+            Ok(value) => {
+                if let Some(n) = value.get("notices").and_then(Value::as_array) {
+                    self.notices += n.len();
+                }
+                if mutates {
+                    self.refresh();
+                    if !id.starts_with("workspace.") {
+                        self.status = format!("{}: {}", tr(label), tr("done"));
+                    }
+                }
+            }
+            Err(e) => self.status = say(e),
+        }
+        result
+    }
+
+    /// Reloads the workspace's name, the page tree, the open page and the trash.
+    pub(crate) fn refresh(&mut self) {
+        let actor = Actor::app();
+        let Ok(info) = self.session.run("workspace.info", &json!({}), &actor) else {
+            self.workspace = None;
+            self.tree = Tree::default();
+            self.page = None;
+            self.trash.clear();
+            self.view = View::Page;
+            self.palette = None;
+            return;
+        };
+        self.workspace = Some(WorkspaceInfo {
+            name: info.get("name").and_then(Value::as_str).unwrap_or("").to_owned(),
+            read_only: info.get("readOnly").and_then(Value::as_bool).unwrap_or(false),
+        });
+        if let Ok(list) = self.session.run("page.list", &json!({ "depth": DEPTH }), &actor) {
+            self.tree.set(list.get("items").unwrap_or(&Value::Null));
+        }
+        if let Some(open) = self.page.as_ref().map(|p| p.id.clone()) {
+            match self.tree.title_of(&open).map(str::to_owned) {
+                Some(title) => {
+                    if let Some(p) = self.page.as_mut() {
+                        p.title = title;
+                    }
+                }
+                None => self.page = None,
+            }
+        }
+        self.reload_trash();
+    }
+
+    pub(crate) fn reload_trash(&mut self) {
+        let listed = self.session.run("page.list", &json!({ "depth": DEPTH, "includeTrashed": true }), &Actor::app());
+        let now = listed.map(|l| Tree::trashed(l.get("items").unwrap_or(&Value::Null))).unwrap_or_default();
+        if now != self.trash {
+            // A question about the old trash ("empty it?") does not apply to a different one.
+            self.confirm = None;
+        }
+        self.trash = now;
+    }
+
+    fn need_workspace(&self, id: &str) -> Result<(), CmdError> {
+        if self.workspace.is_some() {
+            Ok(())
+        } else {
+            Err(CmdError::new(ErrorCode::Disabled, format!("{id} needs an open workspace")).with_detail("reason", "no_workspace"))
+        }
+    }
+
+    /// Runs a `ui.*` command by id. Only commands registered in this window's registry run.
+    fn run_ui(&mut self, id: &str, params: &Value) -> CmdResult {
         let Some(spec) = self.registry.get(id).copied() else {
             return Err(CmdError::new(ErrorCode::UnknownCommand, "unknown command").with_detail("id", id.chars().take(100).collect::<String>()));
         };
         spec.params.validate(params)?;
-        match spec.id {
+        self.last_command = Some(spec.id);
+        let result = match spec.id {
             UI_OPEN_WORKSPACE | UI_CREATE_WORKSPACE => {
-                self.last_command = Some(spec.id);
                 // Folder pickers are out of scope for this story (ADR 0013); say so instead of pretending.
                 self.status = tr("Choosing a folder from the window is not available yet. Use `notecraft run workspace.open` or `workspace.create`.")
                     .to_owned();
                 Err(CmdError::new(ErrorCode::Unsupported, self.status.clone()).with_detail("reason", "not_available_yet"))
             }
-            UI_SCREENSHOT => {
-                self.last_command = Some(UI_SCREENSHOT);
-                self.screenshot(params)
-            }
+            UI_SCREENSHOT => self.screenshot(params),
             UI_INSPECT => {
-                self.last_command = Some(UI_INSPECT);
                 let int = |key: &str, default: u32| params.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(default);
                 capture::inspect(self, int("width", 1280), int("height", 720)).map_err(|e| CmdError::invalid(None, e.to_string()))
             }
+            UI_OPEN_PAGE => {
+                self.need_workspace(id)?;
+                self.open_page(params.get("page").and_then(Value::as_str).unwrap_or_default())
+            }
+            UI_SIDEBAR => {
+                self.need_workspace(id)?;
+                // What is shown now (the last frame's layout), not a remembered flag for one size.
+                let shown_now = self.layout.sidebar.is_some();
+                let show = params.get("show").and_then(Value::as_bool).unwrap_or(!shown_now);
+                self.sidebar_wide = show;
+                self.sidebar_narrow = show;
+                Ok(json!({ "show": show }))
+            }
+            UI_PALETTE => {
+                self.need_workspace(id)?;
+                if self.palette.is_none() {
+                    self.palette = Some(Palette::new(self.last_focus));
+                }
+                self.focus_request = Some(Focus::Palette);
+                Ok(json!({ "open": true }))
+            }
+            UI_TRASH => {
+                self.need_workspace(id)?;
+                let show = params.get("show").and_then(Value::as_bool).unwrap_or(true);
+                self.confirm = None;
+                if show {
+                    self.view = View::Trash;
+                    self.reload_trash();
+                } else {
+                    self.view = View::Page;
+                }
+                Ok(json!({ "show": show, "trashed": self.trash.len() }))
+            }
+            UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => {
+                self.need_workspace(id)?;
+                let forward = spec.id == UI_FOCUS_NEXT;
+                let next = self.next_focus(forward);
+                self.focus_request = Some(next);
+                Ok(json!({ "focus": format!("{next:?}").to_lowercase() }))
+            }
             _ => Err(CmdError::new(ErrorCode::Unsupported, "the window does not run this command").with_detail("id", spec.id)),
+        };
+        if let Err(e) = &result
+            && spec.id != UI_OPEN_WORKSPACE
+            && spec.id != UI_CREATE_WORKSPACE
+        {
+            self.status = e.message.clone();
         }
+        result
+    }
+
+    /// The region after (or before) the one that has focus: the tree, then the page.
+    fn next_focus(&self, forward: bool) -> Focus {
+        let mut ring = Vec::new();
+        if self.sidebar_visible() {
+            ring.push(Focus::Tree);
+        }
+        if self.page.is_some() && self.view == View::Page {
+            ring.push(Focus::Page);
+        }
+        let at = self.last_focus.and_then(|f| ring.iter().position(|r| *r == f));
+        let n = ring.len().max(1);
+        let to = match (at, forward) {
+            (None, true) => 0,
+            (None, false) => n - 1,
+            (Some(i), true) => (i + 1) % n,
+            (Some(i), false) => (i + n - 1) % n,
+        };
+        ring.get(to).copied().unwrap_or(Focus::Tree)
+    }
+
+    pub(crate) fn sidebar_visible(&self) -> bool {
+        if self.narrow { self.sidebar_narrow } else { self.sidebar_wide }
+    }
+
+    fn open_page(&mut self, query: &str) -> CmdResult {
+        let id = self.tree.resolve(query).ok_or_else(|| {
+            CmdError::new(ErrorCode::NotFound, tr("There is no such page.")).with_detail("page", query.chars().take(100).collect::<String>())
+        })?;
+        let title = self.tree.title_of(&id).unwrap_or("").to_owned();
+        let body = if self.registry.get("page.get").is_some() {
+            match self.session.run("page.get", &json!({ "page": id }), &Actor::app()) {
+                Ok(v) => Body::Text(v.get("markdown").and_then(Value::as_str).unwrap_or("").to_owned()),
+                Err(e) => Body::Missing(e.message),
+            }
+        } else {
+            Body::Missing(tr("The page text cannot be shown yet: reading a page arrives with a later version.").to_owned())
+        };
+        self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
+        self.tree.cursor = Some(id.clone());
+        self.view = View::Page;
+        self.sidebar_narrow = false;
+        Ok(json!({ "page": id, "title": title, "readOnly": true }))
     }
 
     fn screenshot(&mut self, params: &Value) -> CmdResult {
         let int = |key: &str, default: u32| params.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(default);
         let (width, height) = (int("width", 1280), int("height", 720));
         let ppp = params.get("pixelsPerPoint").and_then(Value::as_f64).map_or(1.0, |v| v as f32);
-        let rel = params.get("path").and_then(Value::as_str).unwrap_or_default();
-        let target = self.screenshot_target(rel)?;
+        let rel = params.get("path").and_then(Value::as_str);
+        let target = match rel {
+            Some(rel) => Some(self.screenshot_target(rel)?),
+            None => None,
+        };
         let png = capture::render_png(self, width, height, ppp).map_err(|e| CmdError::invalid(None, e.to_string()))?;
-        std::fs::write(&target, &png).map_err(|e| CmdError::new(ErrorCode::Io, format!("the PNG could not be written: {}", e.kind())))?;
-        Ok(json!({ "path": rel, "width": width, "height": height, "bytes": png.len() }))
+        match (target, rel) {
+            (Some(target), Some(rel)) => {
+                std::fs::write(&target, &png).map_err(|e| CmdError::new(ErrorCode::Io, format!("the PNG could not be written: {}", e.kind())))?;
+                Ok(json!({ "path": rel, "width": width, "height": height, "bytes": png.len() }))
+            }
+            _ if png.len() > INLINE_PNG_MAX => {
+                Err(CmdError::invalid(None, "the PNG is too large to return inline; ask for a smaller size or pass a path"))
+            }
+            _ => Ok(json!({ "mime": "image/png", "base64": b64::encode(&png), "width": width, "height": height, "bytes": png.len() })),
+        }
     }
 
     /// `rel` resolved below the write root: relative, no `..`, and its folder really inside the root.
