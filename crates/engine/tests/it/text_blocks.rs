@@ -358,7 +358,7 @@ fn at_l1_03_e_typing_hash_hash_space_makes_a_heading_two_and_undo_gives_the_char
     w.undo();
     let blocks = w.blocks();
     assert_eq!(blocks[1]["type"], "paragraph");
-    assert_eq!(blocks[1]["markdown"].as_str().unwrap(), "\\## ", "the typed characters are text again, escaped so other viewers show them");
+    assert_eq!(blocks[1]["markdown"].as_str().unwrap(), "## ", "the typed characters are text again; only the file holds the escape");
     assert!(w.file().contains("\n\n\\## \n\n"), "{:?}", w.file());
     w.undo();
     assert_eq!(w.text_of(1), "", "the typing before the conversion was one step too");
@@ -507,7 +507,7 @@ fn text_that_would_read_as_another_block_is_escaped_as_commonmark_and_a_leading_
     {
         w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
         assert!(w.file().contains(&format!("\n{written}\n")), "{typed:?}: {:?}", w.file());
-        assert_eq!(w.text_of(0), written);
+        assert_eq!(w.text_of(0), typed, "the model text has no escape");
     }
     // A leading space in a heading too.
     w.ok("block.insert", json!({ "page": w.page, "type": "heading", "props": { "level": 1 }, "markdown": " y" }));
@@ -586,6 +586,55 @@ fn block_ids_of_a_version_the_table_forgot_are_not_found_with_a_clear_message() 
     w.ok("block.setText", json!({ "page": w.page, "block": fresh, "markdown": "c" }));
     w.undo();
     assert_eq!(w.text_of(0), "a", "undo still works after the table forgot the ids");
+}
+
+#[test]
+fn offsets_are_those_of_the_typed_text_around_a_number_escape() {
+    for typed in ["1. x", "12) x", "- x", " x"] {
+        let n = typed.chars().count();
+        for off in 0..=n {
+            let chars: Vec<char> = typed.chars().collect();
+            let mut w = W::new("a\n");
+            let a = w.block(0);
+            let set = |w: &mut W| w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
+            set(&mut w);
+            let with = |from: usize, to: usize, mid: &str| -> String {
+                chars.iter().take(from).collect::<String>() + mid + &chars.iter().skip(to).collect::<String>()
+            };
+            w.select(&a, off as u64, off as u64);
+            w.type_text("Z");
+            assert_eq!(w.text_of(0), with(off, off, "Z"), "{typed:?} insert at {off}");
+            set(&mut w);
+            if off > 0 {
+                w.select(&a, off as u64, off as u64);
+                w.ok("text.delete", json!({ "direction": "backward" }));
+                assert_eq!(w.text_of(0), with(off - 1, off, ""), "{typed:?} backspace at {off}");
+                set(&mut w);
+            }
+            if off < n {
+                w.select(&a, off as u64, off as u64);
+                w.ok("text.delete", json!({ "direction": "forward" }));
+                assert_eq!(w.text_of(0), with(off, off + 1, ""), "{typed:?} delete at {off}");
+                set(&mut w);
+            }
+            w.select(&a, off as u64, off as u64);
+            w.ok("text.splitBlock", json!({}));
+            let (l, r) = (w.text_of(0), w.text_of(1));
+            assert_eq!((l, r), (with(off, n, ""), with(0, off, "")), "{typed:?} split at {off}");
+        }
+    }
+}
+
+#[test]
+fn a_line_inside_a_paragraph_that_would_start_a_block_is_escaped_and_reads_back() {
+    for text in ["a\n- b", "a\n# b", "a\n1. b", "a\n> b", "a\n+ b", "a\n```", "a\n===", "a\n---", "a\n 1) b", "1. a\n2. b"] {
+        let mut w = W::new("seed\n");
+        let a = w.block(0);
+        w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": text }));
+        assert_eq!(w.blocks().len(), 1, "{text:?} stays one block: {:?}", w.file());
+        assert_eq!(w.text_of(0), text, "{text:?}");
+        assert!(w.file().contains('\\') || w.file().contains("&#"), "{text:?} is escaped in the file: {:?}", w.file());
+    }
 }
 
 #[test]

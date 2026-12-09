@@ -211,11 +211,13 @@ fn count(s: &str) -> usize {
     s.chars().count()
 }
 
-/// Where a caret moves when the text it sits in was written as `held` instead of `asked`: the
-/// written form may have gained or lost a backslash at the start.
+/// Where a caret moves when the text it sits in is held as `held` instead of `asked`: only a
+/// heading's trailing `#` is held with an escape, at its end. Every other escape lives in the
+/// file only, so offsets are those of the typed text.
 fn shifted(caret: usize, asked: usize, held: &str) -> usize {
+    // Only a heading's trailing `#` is written with an escape that the model text lacks, at its end.
     let h = count(held);
-    if h >= asked { caret + (h - asked) } else { caret.saturating_sub(asked - h) }
+    if h > asked && caret >= asked { caret + (h - asked) } else { caret }
 }
 
 fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
@@ -426,7 +428,7 @@ fn spliced(chars: &[char], from: usize, to: usize, with: &[char]) -> Vec<char> {
 
 fn markdown_level(before: &[char]) -> Option<u8> {
     let s = collect(before);
-    match s.strip_prefix('\\').unwrap_or(&s) {
+    match s.as_str() {
         "#" => Some(1),
         "##" => Some(2),
         "###" => Some(3),

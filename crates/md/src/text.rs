@@ -117,10 +117,13 @@ fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
             } else if text == EMPTY_PARAGRAPH {
                 Some(TextBlock { kind: TextKind::Paragraph, text: String::new() })
             } else {
-                Some(TextBlock { kind: TextKind::Paragraph, text })
+                Some(TextBlock { kind: TextKind::Paragraph, text: unescape_lines(&text) })
             }
         }
-        BlockKind::Heading => read_heading(src),
+        BlockKind::Heading => read_heading(src).map(|mut h| {
+            h.text = unref_lead(&h.text);
+            h
+        }),
         _ => None,
     }
 }
@@ -150,16 +153,84 @@ fn lead_fixed(t: &str) -> Option<String> {
     Some(format!("{reference}{}", t.get(first.len_utf8()..)?))
 }
 
-/// The text with a CommonMark backslash escape where its first line would start another block:
-/// before the `.` or `)` of a leading number (`1\. x`), else before the first character when that
-/// is ASCII punctuation (`\- x`, `\# x`, `\> x`). A backslash before anything else is not an escape.
-fn start_escaped(t: &str) -> Option<String> {
-    let digits = t.chars().take_while(char::is_ascii_digit).count();
-    if digits > 0 {
-        let rest = t.get(digits..)?;
-        return rest.starts_with(['.', ')']).then(|| format!("{}\\{rest}", t.get(..digits).unwrap_or("")));
+/// A leading character reference (`&#32;`, `&#9;`) as the space or tab it stands for.
+fn unref_lead(t: &str) -> String {
+    if let Some(rest) = t.strip_prefix("&#32;") {
+        format!(" {rest}")
+    } else if let Some(rest) = t.strip_prefix("&#9;") {
+        format!("\t{rest}")
+    } else {
+        t.to_string()
     }
-    t.chars().next().filter(char::is_ascii_punctuation).map(|_| format!("\\{t}"))
+}
+
+/// Whether `text` (one paragraph source) is read as exactly that paragraph by this reader, before
+/// any unescaping.
+fn reads_plain(text: &str) -> bool {
+    let doc = Document::parse(&format!("{text}\n"));
+    doc.len() == 1
+        && doc.kind(0) == Some(BlockKind::Paragraph)
+        && doc.block_text(0).is_some_and(|raw| strip_ending(raw).replace("\r\n", "\n") == text)
+        && !is_special(text)
+}
+
+/// Whether line `i` of a paragraph, written as it is, would not stay a plain line of the paragraph
+/// (it starts a block, ends the paragraph, is a setext underline, or starts with a space that a
+/// viewer strips). The first line is judged alone; a later one after a plain line.
+fn needs_escape(line: &str, i: usize) -> bool {
+    if line.starts_with([' ', '\t']) {
+        return true;
+    }
+    let candidate = line.chars().next().is_some_and(|c| c.is_ascii_punctuation() || c.is_ascii_digit());
+    candidate && !if i == 0 { reads_plain(line) } else { reads_plain(&format!("x\n{line}")) }
+}
+
+/// The line with a CommonMark escape where it would start another block: a character reference
+/// for a leading space or tab (`&#32;x`), a backslash before the `.` or `)` of a leading number
+/// (`1\. x`), else before the first character when that is ASCII punctuation (`\- x`, `\# x`).
+fn escape_line(line: &str) -> Option<String> {
+    if let Some(t) = lead_fixed(line) {
+        return Some(t);
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = line.get(digits..)?;
+        return rest.starts_with(['.', ')']).then(|| format!("{}\\{rest}", line.get(..digits).unwrap_or("")));
+    }
+    line.chars().next().filter(char::is_ascii_punctuation).map(|_| format!("\\{line}"))
+}
+
+/// The inverse of `escape_line` for one line: only an escape that was needed is removed.
+fn unescape_line(line: &str, i: usize) -> String {
+    let lead = unref_lead(line);
+    if lead != line {
+        return lead;
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let plain = if digits > 0 {
+        line.get(digits..)
+            .and_then(|r| r.strip_prefix('\\'))
+            .filter(|r| r.starts_with(['.', ')']))
+            .map(|r| format!("{}{r}", line.get(..digits).unwrap_or("")))
+    } else {
+        line.strip_prefix('\\').filter(|r| r.chars().next().is_some_and(|c| c.is_ascii_punctuation())).map(str::to_string)
+    };
+    match plain {
+        Some(p) if needs_escape(&p, i) => p,
+        _ => line.to_string(),
+    }
+}
+
+fn unescape_lines(text: &str) -> String {
+    text.split('\n').enumerate().map(|(i, l)| unescape_line(l, i)).collect::<Vec<_>>().join("\n")
+}
+
+fn escape_lines(text: &str) -> Option<String> {
+    let mut out = Vec::new();
+    for (i, l) in text.split('\n').enumerate() {
+        out.push(if needs_escape(l, i) { escape_line(l)? } else { l.to_string() });
+    }
+    Some(out.join("\n"))
 }
 
 fn has_blank_line(text: &str) -> bool {
@@ -182,18 +253,19 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
             if text.contains('\n') {
                 return Err(TextError::LineBreak);
             }
-            let mut tries = vec![text.to_string()];
-            tries.extend(lead_fixed(text));
-            for t in tries.clone() {
-                if let Some(cut) = t.strip_suffix('#') {
-                    tries.push(format!("{cut}\\#"));
+            // (written, held): the model text is kept, but a trailing `#` is escaped in both.
+            let mut tries = vec![(text.to_string(), text.to_string())];
+            tries.extend(lead_fixed(text).map(|w| (w, text.to_string())));
+            for (w, h) in tries.clone() {
+                if let (Some(wc), Some(hc)) = (w.strip_suffix('#'), h.strip_suffix('#')) {
+                    tries.push((format!("{wc}\\#"), format!("{hc}\\#")));
                 }
             }
-            for t in tries {
+            for (t, held) in tries {
                 let source = if t.is_empty() { "#".repeat(usize::from(level)) } else { format!("{} {t}", "#".repeat(usize::from(level))) };
-                let want = TextBlock { kind, text: t.clone() };
+                let want = TextBlock { kind, text: held.clone() };
                 if reads_back(&source, &want) {
-                    return Ok((source, t));
+                    return Ok((source, held));
                 }
             }
             Err(TextError::Unrepresentable)
@@ -205,13 +277,13 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
             if has_blank_line(text) {
                 return Err(TextError::BlankLine);
             }
-            let mut tries = vec![text.to_string()];
-            tries.extend(lead_fixed(text));
-            tries.extend(start_escaped(text));
-            for t in tries {
-                let want = TextBlock { kind, text: t.clone() };
-                if reads_back(&t, &want) {
-                    return Ok((t.clone(), t));
+            // The escaped form first: a viewer must show the text as typed, whatever this reader accepts.
+            let mut tries: Vec<String> = escape_lines(text).into_iter().filter(|e| e != text).collect();
+            tries.push(text.to_string());
+            let want = TextBlock { kind, text: text.to_string() };
+            for source in tries {
+                if reads_back(&source, &want) {
+                    return Ok((source, text.to_string()));
                 }
             }
             Err(if is_special(text) { TextError::ReservedForm } else { TextError::Unrepresentable })

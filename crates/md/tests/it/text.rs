@@ -84,9 +84,9 @@ fn inserting_into_a_crlf_file_writes_crlf() {
 
 #[test]
 fn text_that_would_read_as_another_block_is_escaped_and_refused_when_it_cannot_read_back() {
-    assert_eq!(render_text(TextKind::Paragraph, "#"), Ok(("\\#".to_string(), "\\#".to_string())));
-    assert_eq!(render_text(TextKind::Paragraph, "## "), Ok(("\\## ".to_string(), "\\## ".to_string())));
-    assert_eq!(render_text(TextKind::Paragraph, "- item").map(|r| r.1), Ok("\\- item".to_string()));
+    assert_eq!(render_text(TextKind::Paragraph, "#"), Ok(("\\#".to_string(), "#".to_string())));
+    assert_eq!(render_text(TextKind::Paragraph, "## "), Ok(("\\## ".to_string(), "## ".to_string())));
+    assert_eq!(render_text(TextKind::Paragraph, "- item").map(|r| r.1), Ok("- item".to_string()));
     assert_eq!(render_text(TextKind::Paragraph, ""), Ok(("&nbsp;".to_string(), String::new())));
     assert_eq!(render_text(TextKind::Paragraph, "a\n\nb"), Err(TextError::BlankLine));
     assert_eq!(render_text(TextKind::Heading(2), "a\nb"), Err(TextError::LineBreak));
@@ -181,5 +181,35 @@ fn sweep_edits_at_every_position_of_every_corpus_file() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn paragraph_lines_that_would_start_a_block_get_commonmark_escapes_and_read_back_as_typed() {
+    for (text, written) in [
+        ("a\n- b", "a\n\\- b"),
+        ("a\n# b", "a\n\\# b"),
+        ("a\n1. b", "a\n1\\. b"),
+        ("a\n> b", "a\n\\> b"),
+        ("a\n===", "a\n\\==="),
+        ("12) x", "12\\) x"),
+        (" x", "&#32;x"),
+        ("a\n x", "a\n&#32;x"),
+        ("a 1. b", "a 1. b"),
+    ] {
+        let (source, held) = render_text(TextKind::Paragraph, text).unwrap();
+        assert_eq!((source.as_str(), held.as_str()), (written, text));
+        let doc = Document::parse(&format!("{source}\n"));
+        assert_eq!(doc.len(), 1, "{text:?}");
+        assert_eq!(doc.text_block(0), Some(TextBlock { kind: TextKind::Paragraph, text: text.to_string() }));
+    }
+}
+
+#[test]
+fn what_commonmark_cannot_hold_stays_unrepresentable() {
+    // A line that is itself an escape or a character reference at the start would read back
+    // changed; so would the empty-paragraph marker.
+    for text in ["\\# x", "&#32;x", "&nbsp;", "a\r\nb"] {
+        assert_eq!(render_text(TextKind::Paragraph, text), Err(TextError::Unrepresentable), "{text:?}");
     }
 }
