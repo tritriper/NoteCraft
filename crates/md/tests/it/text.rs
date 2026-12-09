@@ -1,0 +1,185 @@
+//! US-L1-03, md half: the text model of paragraphs and headings 1 to 3, and inserting, removing
+//! and replacing blocks without touching the others.
+
+use notecraft_md::{BlockKind, Document, TextBlock, TextError, TextKind, render_text};
+
+fn text_blocks(doc: &Document) -> Vec<Option<TextBlock>> {
+    (0..doc.len()).map(|i| doc.text_block(i)).collect()
+}
+
+fn p(text: &str) -> Option<TextBlock> {
+    Some(TextBlock { kind: TextKind::Paragraph, text: text.to_string() })
+}
+
+fn h(level: u8, text: &str) -> Option<TextBlock> {
+    Some(TextBlock { kind: TextKind::Heading(level), text: text.to_string() })
+}
+
+#[test]
+fn reads_atx_and_setext_headings_and_leaves_deeper_ones_raw() {
+    let doc = Document::parse("# One\n\n## Two ##\n\n###   Three  \n\nSet\next\n===\n\nSub\n---\n\n#### Four\n\n#\n\nplain\nlines\n");
+    assert_eq!(text_blocks(&doc), vec![h(1, "One"), h(2, "Two"), h(3, "Three  "), h(1, "Set ext"), h(2, "Sub"), None, h(1, ""), p("plain\nlines")]);
+    assert_eq!(doc.kind(5), Some(BlockKind::Other));
+}
+
+#[test]
+fn images_attachments_and_embedded_views_are_not_text_blocks() {
+    let doc =
+        Document::parse("![alt](../attachments/a-b.png)\n\n[f.pdf](../attachments/x-f.pdf)\n\n[Shot](s/database.md \"notecraft:view\")\n\ntext\n");
+    assert_eq!(text_blocks(&doc), vec![None, None, None, p("text")]);
+}
+
+#[test]
+fn an_edit_changes_only_its_own_block_and_keeps_crlf_setext_and_raw_html() {
+    let src = "---\r\nid: x\r\n---\r\n\r\nTitle\r\n=====\r\n\r\n\r\nkeep   this  \r\n\r\n<div>\r\n raw\r\n</div>\r\n\r\ntail\r\n";
+    let mut doc = Document::parse(src);
+    let at = (0..doc.len()).find(|&i| doc.text_block(i) == p("keep   this  ")).expect("paragraph");
+    assert_eq!(doc.set_text_block(at, TextKind::Paragraph, "changed\nin two lines"), Ok("changed\nin two lines".to_string()));
+    let out = doc.write();
+    assert_eq!(out, src.replace("keep   this  ", "changed\r\nin two lines"));
+    // Only the front matter, setext heading, html and tail blocks are byte-for-byte there.
+    for part in ["---\r\nid: x\r\n---\r\n", "Title\r\n=====\r\n\r\n\r\n", "<div>\r\n raw\r\n</div>\r\n\r\ntail\r\n"] {
+        assert!(out.contains(part), "{part:?}");
+    }
+}
+
+#[test]
+fn an_unchanged_document_is_written_as_read() {
+    for src in ["", "\n", "a\n\n\n\nb", "---\nid: x\n---\nbody", "\u{feff}# t\r\n"] {
+        assert_eq!(Document::parse(src).write(), src);
+    }
+}
+
+#[test]
+fn a_changed_heading_is_written_as_atx() {
+    let mut doc = Document::parse("Set\n===\n\nafter\n");
+    assert_eq!(doc.set_text_block(0, TextKind::Heading(2), "Set"), Ok("Set".to_string()));
+    assert_eq!(doc.write(), "## Set\n\nafter\n");
+}
+
+#[test]
+fn insert_and_remove_keep_the_other_blocks_and_one_blank_line_between_neighbours() {
+    let src = "---\nid: x\n---\n\nfirst\n\n\n\nsecond\n\nthird";
+    let mut doc = Document::parse(src);
+    assert!(!doc.insert_block(0, BlockKind::Paragraph, "x"), "not before the front matter");
+    assert!(!doc.remove_block(0), "the front matter stays");
+    assert_eq!(doc.insert_text_block(2, TextKind::Heading(1), "New"), Ok("New".to_string()));
+    assert_eq!(doc.write(), "---\nid: x\n---\n\nfirst\n\n# New\n\nsecond\n\nthird\n");
+    let mut doc = Document::parse(src);
+    assert!(doc.remove_block(2));
+    assert_eq!(doc.write(), "---\nid: x\n---\n\nfirst\n\nthird\n");
+    let mut doc = Document::parse(src);
+    assert_eq!(doc.insert_text_block(4, TextKind::Paragraph, "last"), Ok("last".to_string()));
+    assert_eq!(doc.write(), format!("{src}\n\nlast\n"));
+    assert!(!doc.insert_block(99, BlockKind::Paragraph, "x"));
+    assert!(!doc.remove_block(99));
+}
+
+#[test]
+fn inserting_into_a_crlf_file_writes_crlf() {
+    let mut doc = Document::parse("a\r\n\r\nb\r\n");
+    assert!(doc.insert_text_block(1, TextKind::Paragraph, "x\ny").is_ok());
+    assert_eq!(doc.write(), "a\r\n\r\nx\r\ny\r\n\r\nb\r\n");
+}
+
+#[test]
+fn text_that_would_read_as_another_block_is_escaped_and_refused_when_it_cannot_read_back() {
+    assert_eq!(render_text(TextKind::Paragraph, "#"), Ok(("\\#".to_string(), "\\#".to_string())));
+    assert_eq!(render_text(TextKind::Paragraph, "## "), Ok(("\\## ".to_string(), "\\## ".to_string())));
+    assert_eq!(render_text(TextKind::Paragraph, "- item").map(|r| r.1), Ok("\\- item".to_string()));
+    assert_eq!(render_text(TextKind::Paragraph, ""), Ok(("&nbsp;".to_string(), String::new())));
+    assert_eq!(render_text(TextKind::Paragraph, "a\n\nb"), Err(TextError::Unrepresentable));
+    assert_eq!(render_text(TextKind::Heading(2), "a\nb"), Err(TextError::LineBreak));
+    assert_eq!(render_text(TextKind::Heading(4), "a"), Err(TextError::Unrepresentable));
+    assert_eq!(render_text(TextKind::Heading(2), ""), Ok(("##".to_string(), String::new())));
+    // A heading keeps the space typed at its end.
+    assert_eq!(render_text(TextKind::Heading(1), "Hi ").map(|r| r.0), Ok("# Hi ".to_string()));
+    assert_eq!(render_text(TextKind::Heading(1), "C #").map(|r| r.1), Ok("C \\#".to_string()));
+}
+
+#[test]
+fn every_rendered_block_reads_back_inside_a_document() {
+    let hostile = [
+        "",
+        " ",
+        "#",
+        "# x",
+        "  - a",
+        "1. a",
+        "> q",
+        "```",
+        "---",
+        "===",
+        "a\n---",
+        "<div>",
+        "<!--",
+        "|a|b|\n|-|-|",
+        "[x]: /y",
+        "$$",
+        "![i](a.png)",
+        "\\",
+        "&nbsp;",
+        "\u{1f600}e\u{301}",
+        "a  \nb",
+        "x ",
+        "\t",
+        "    code",
+        "\u{feff}",
+        "#hash",
+        "a\u{2028}b",
+    ];
+    for text in hostile {
+        for kind in [TextKind::Paragraph, TextKind::Heading(1), TextKind::Heading(3)] {
+            let mut doc = Document::parse("keep\n\nold\n\nkeep two\n");
+            match doc.set_text_block(1, kind, text) {
+                Ok(held) => {
+                    let out = doc.write();
+                    let back = Document::parse(&out);
+                    assert_eq!(back.len(), 3, "{text:?} as {kind:?}: {out:?}");
+                    assert_eq!(back.text_block(1), Some(TextBlock { kind, text: held }), "{text:?} as {kind:?}: {out:?}");
+                    assert_eq!(back.text_block(0), p("keep"));
+                    assert_eq!(back.text_block(2), p("keep two"));
+                }
+                Err(_) => assert_eq!(doc.write(), "keep\n\nold\n\nkeep two\n", "a refused edit changes nothing"),
+            }
+        }
+    }
+}
+
+fn kept(base: &Document, out: &str, except: Option<usize>) -> Result<(), usize> {
+    for j in (0..base.len()).filter(|&j| Some(j) != except) {
+        let t = base.block_text(j).unwrap_or("").trim_end_matches(['\r', '\n']);
+        if !out.contains(t) {
+            return Err(j);
+        }
+    }
+    Ok(())
+}
+
+/// The hostile-input sweep: every corpus file (every line ending, odd blocks, cut files), every
+/// edit at every position. Nothing panics, the blocks that were not touched keep their bytes, and
+/// what a text edit wrote reads back as a text block.
+#[test]
+fn sweep_edits_at_every_position_of_every_corpus_file() {
+    for (n, src) in crate::corpus().iter().enumerate() {
+        let base = Document::parse(src);
+        for pos in 0..=base.len() {
+            let mut ins = base.clone();
+            if ins.insert_text_block(pos, TextKind::Heading(2), "new").is_ok() {
+                assert_eq!(kept(&base, &ins.write(), None), Ok(()), "file {n}: insert at {pos}");
+            }
+            let mut del = base.clone();
+            if del.remove_block(pos) {
+                assert_eq!(kept(&base, &del.write(), Some(pos)), Ok(()), "file {n}: remove {pos}");
+            }
+            for kind in [TextKind::Paragraph, TextKind::Heading(1)] {
+                let mut set = base.clone();
+                if set.text_block(pos).is_some() && set.set_text_block(pos, kind, "x y").is_ok() {
+                    let out = set.write();
+                    assert_eq!(kept(&base, &out, Some(pos)), Ok(()), "file {n}: set {pos}");
+                    assert!(out.contains("x y"), "file {n}: set {pos}");
+                }
+            }
+        }
+    }
+}

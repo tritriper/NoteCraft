@@ -5,10 +5,11 @@ use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use notecraft_model::{GenError, Id, IdGen};
+use notecraft_model::{Clock, GenError, Id, IdGen, SystemClock};
 use notecraft_store::{Actor, LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
 use serde_json::{Map, Value, json};
 
+use crate::blocks::{BlockTable, Coalesce, EditState, Selection, Typing};
 use crate::ctx::{Ctx, Staged, no_workspace};
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::{DiskFiles, Files};
@@ -46,6 +47,10 @@ pub struct Session {
     process: Process,
     /// While a batch runs: what its commands staged so far, for the later ones to read (`batch`).
     pending: Option<Pending>,
+    /// Block ids per page version, the selection and the typing step (US-L1-03; never on disk).
+    block_ids: RefCell<BlockTable>,
+    edit: RefCell<EditState>,
+    clock: RefCell<Box<dyn Clock + Send>>,
 }
 
 impl Session {
@@ -65,7 +70,35 @@ impl Session {
             lock_wait: LOCK_WAIT,
             process: Process::default(),
             pending: None,
+            block_ids: RefCell::new(BlockTable::default()),
+            edit: RefCell::new(EditState::default()),
+            clock: RefCell::new(Box::new(SystemClock)),
         }
+    }
+
+    /// Replaces the clock that times typing steps (tests move it by hand).
+    pub fn set_clock(&mut self, clock: Box<dyn Clock + Send>) {
+        self.clock = RefCell::new(clock);
+    }
+
+    pub(crate) fn clock_ms(&self) -> u64 {
+        self.clock.borrow_mut().now_ms().unwrap_or(0)
+    }
+
+    pub(crate) fn block_ids(&self) -> &RefCell<BlockTable> {
+        &self.block_ids
+    }
+
+    pub(crate) fn edit_state(&self) -> &RefCell<EditState> {
+        &self.edit
+    }
+
+    pub(crate) fn selection(&self) -> Option<Selection> {
+        self.edit.borrow().selection
+    }
+
+    pub(crate) fn undo_len(&self) -> usize {
+        self.history.undo.len()
     }
 
     pub fn with_files(registry: Registry, files: Box<dyn Files>) -> Session {
@@ -157,6 +190,7 @@ impl Session {
             }
         }
         self.history = History::default();
+        *self.edit.borrow_mut() = EditState::default();
         self.recovery_pending = false;
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
@@ -224,24 +258,17 @@ impl Session {
         if let Some(reason) = enabled {
             return Err(CmdError::disabled(id, reason));
         }
+        if spec.mutates && id != "text.insert" {
+            self.edit.borrow_mut().coalesce = None;
+        }
         match spec.run {
             Handler::Apply(handler) => {
-                // Held until the step is recorded (ADR 0007 #1); released on any return or panic.
-                let _guard = if spec.mutates { self.locked()? } else { None };
-                let empty = Map::new();
-                let map = params.as_object().unwrap_or(&empty);
-                let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let mut ctx = Ctx::new(self, actor.clone());
-                    let value = handler(&mut ctx, map)?;
-                    Ok::<_, CmdError>((value, ctx.into_staged()))
-                }));
-                let (value, staged) = match outcome {
-                    Ok(r) => r?,
-                    Err(_) => return Err(CmdError::internal()),
-                };
-                let changes = self.commit(id, actor, staged)?;
-                self.history.push(Step { command: id.to_string(), actor: actor.clone(), changes });
-                Ok(value)
+                let snapshot = self.edit.borrow().clone();
+                let result = self.apply(&spec, handler, id, params, actor);
+                if result.is_err() {
+                    *self.edit.borrow_mut() = snapshot;
+                }
+                result
             }
             Handler::Undo => self.travel(true, actor),
             Handler::Redo => self.travel(false, actor),
@@ -251,6 +278,66 @@ impl Session {
                 catch_unwind(AssertUnwindSafe(|| workspace::run(self, which, map))).unwrap_or_else(|_| Err(CmdError::internal()))
             }
         }
+    }
+
+    /// The handler of an `Apply` command: stage, commit, record the undo step.
+    fn apply(
+        &mut self,
+        spec: &crate::registry::CommandSpec,
+        handler: fn(&mut Ctx<'_>, &Map<String, Value>) -> CmdResult,
+        id: &str,
+        params: &Value,
+        actor: &Actor,
+    ) -> CmdResult {
+        // Held until the step is recorded (ADR 0007 #1); released on any return or panic.
+        let _guard = if spec.mutates { self.locked()? } else { None };
+        let empty = Map::new();
+        let map = params.as_object().unwrap_or(&empty);
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            let mut ctx = Ctx::new(self, actor.clone());
+            let value = handler(&mut ctx, map)?;
+            let extra = ctx.take_extra();
+            Ok::<_, CmdError>((value, extra, ctx.into_staged()))
+        }));
+        let (value, (typing, mid), staged) = match outcome {
+            Ok(r) => r?,
+            Err(_) => return Err(CmdError::internal()),
+        };
+        let changes = self.commit(id, actor, staged)?;
+        let step = Step { command: id.to_string(), actor: actor.clone(), changes };
+        match typing {
+            Some(t) => self.record_typing(step, t, mid),
+            None => self.history.push(step),
+        }
+        Ok(value)
+    }
+
+    /// Records a typing step: it joins the previous one when `t.merge`; a command that converted
+    /// the block makes two steps (the typed characters, then the conversion).
+    fn record_typing(&mut self, step: Step, t: Typing, mid: Option<Staged>) {
+        let merge = |h: &mut History, s: Step, merge: bool| if merge { h.merge_last(s) } else { h.push(s) };
+        if t.converted {
+            let one = match (step.changes.as_slice(), &mid) {
+                ([c], Some((path, Some(bytes)))) if c.path == *path => Some((c.clone(), bytes.clone())),
+                _ => None,
+            };
+            if let Some((c, bytes)) = one {
+                let first = Change { path: c.path.clone(), before: c.before.clone(), after: Some(bytes.clone()) };
+                let second = Change { path: c.path, before: Some(bytes), after: c.after };
+                merge(&mut self.history, Step { command: step.command.clone(), actor: step.actor.clone(), changes: vec![first] }, t.merge);
+                self.history.push(Step { command: step.command, actor: step.actor, changes: vec![second] });
+            } else {
+                self.history.push(step);
+            }
+            self.edit.borrow_mut().coalesce = None;
+            return;
+        }
+        let recorded = !step.changes.is_empty();
+        merge(&mut self.history, step, t.merge);
+        let at_ms = self.clock_ms();
+        let undo_len = self.history.undo.len();
+        self.edit.borrow_mut().coalesce =
+            recorded.then_some(Coalesce { page: t.page, block: t.block, caret: t.caret, at_ms, chars: t.chars, undo_len });
     }
 
     /// Runs `commands` in order as one undo step: all of them or none (spec D-49). Every command
@@ -279,13 +366,22 @@ impl Session {
         // Held until the step is recorded; released on any return or panic (ADR 0007 #1).
         let first = commands.first().map_or("", |c| c.0.as_str());
         let _guard = self.locked().map_err(|e| at(0, first, e))?;
+        let snapshot = self.edit.borrow().clone();
+        self.edit.borrow_mut().coalesce = None;
         self.pending = Some(Pending::default());
         let staged = self.stage_all(commands, actor);
         self.pending = None;
-        let staging = staged.map_err(|(i, e)| at(i, &commands[i].0, e))?;
+        let staging = match staged {
+            Ok(s) => s,
+            Err((i, e)) => {
+                *self.edit.borrow_mut() = snapshot;
+                return Err(at(i, &commands[i].0, e));
+            }
+        };
         let changes = match self.commit("batch", actor, staging.ops) {
             Ok(changes) => changes,
             Err(e) => {
+                *self.edit.borrow_mut() = snapshot;
                 // A commit error that names a path belongs to the last command that staged it.
                 let last = commands.len().saturating_sub(1);
                 let named = e.details.get("path").and_then(Value::as_str).and_then(|p| staging.owners.get(p).copied());

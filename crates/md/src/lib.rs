@@ -1,18 +1,22 @@
 //! NoteCraft Markdown (layer L2): reads and writes pages as Markdown with a front matter header,
 //! so a file edited by hand reads back correctly.
 //!
-//! Prototype (US-L0-14, ADR 0011): a document is its source text plus the top-level blocks found
-//! by `pulldown-cmark`, each with the byte span it occupies. Writing re-emits the source and only
-//! replaces blocks that were edited, so an untouched file is byte-identical and an edit changes
-//! nothing outside its own block (file-format.md §1: unchanged blocks keep their source text).
+//! A document is its source text plus the top-level blocks found by `pulldown-cmark`, each with
+//! the byte span it occupies (ADR 0011). Writing re-emits the source and only replaces blocks that
+//! were edited, so an untouched file is byte-identical and an edit changes nothing outside its own
+//! block (file-format.md §1: unchanged blocks keep their source text). Paragraphs and headings 1
+//! to 3 have a text model (`text` module, US-L1-03); blocks can be inserted and removed.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod frontmatter;
 pub mod links;
+mod text;
+
+pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;
 
-use pulldown_cmark::{BlockQuoteKind, Event, Options, Parser, Tag};
+use pulldown_cmark::{BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag};
 
 /// What a top-level block is, in the terms of file-format.md §4.5. Anything NoteCraft does not
 /// map is `Other` and stays verbatim (a raw block).
@@ -21,6 +25,7 @@ pub enum BlockKind {
     /// The YAML header between `---` lines at the top of the file.
     FrontMatter,
     Paragraph,
+    /// A heading of level 1 to 3, ATX or setext. Deeper headings are `Other`.
     Heading,
     /// Bulleted, numbered or to-do list, with its nested items.
     List,
@@ -45,13 +50,24 @@ pub struct Block {
     pub span: Range<usize>,
 }
 
-/// A parsed Markdown file.
+/// One block of the working sequence: an original block (by index) or a new one, with the
+/// replacement text when it was edited.
+#[derive(Debug, Clone)]
+struct Item {
+    orig: Option<usize>,
+    kind: BlockKind,
+    edit: Option<String>,
+}
+
+/// A parsed Markdown file. Positions given to the editing methods index the working sequence (the
+/// parsed blocks with the inserts, removals and replacements made since); `blocks()` stays the
+/// list as parsed.
 #[derive(Debug, Clone)]
 pub struct Document {
     source: String,
     blocks: Vec<Block>,
-    /// Replacement text per block (with the original line ending kept), `None` when untouched.
-    edits: Vec<Option<String>>,
+    items: Vec<Item>,
+    dirty: bool,
 }
 
 fn options() -> Options {
@@ -68,8 +84,8 @@ fn kind_of(tag: &Tag<'_>, text: &str) -> BlockKind {
         // Display math (`$$`) has no mapping: it stays a raw block.
         Tag::Paragraph if text.trim_start().starts_with("$$") => BlockKind::Other,
         Tag::Paragraph => BlockKind::Paragraph,
-        // Only `#` headings are mapped (file-format §4.5); a setext heading stays raw.
-        Tag::Heading { .. } if text.trim_start_matches(' ').starts_with('#') => BlockKind::Heading,
+        // Headings 1 to 3 are mapped (file-format §4.5), ATX or setext; deeper ones stay raw.
+        Tag::Heading { level: HeadingLevel::H1 | HeadingLevel::H2 | HeadingLevel::H3, .. } => BlockKind::Heading,
         Tag::Heading { .. } => BlockKind::Other,
         Tag::List(_) => BlockKind::List,
         Tag::BlockQuote(Some(
@@ -154,51 +170,150 @@ impl Document {
             }
         }
         let blocks = with_raw_gaps(source, bom, parsed);
-        let edits = vec![None; blocks.len()];
-        Self { source: source.to_owned(), blocks, edits }
+        let items = blocks.iter().enumerate().map(|(i, b)| Item { orig: Some(i), kind: b.kind, edit: None }).collect();
+        Self { source: source.to_owned(), blocks, items, dirty: false }
     }
 
-    /// The top-level blocks, in source order.
+    /// The top-level blocks as parsed, in source order.
     pub fn blocks(&self) -> &[Block] {
         &self.blocks
     }
 
-    /// The original text of block `index`.
-    pub fn block_text(&self, index: usize) -> Option<&str> {
-        self.source.get(self.blocks.get(index)?.span.clone())
+    /// How many blocks the working sequence has.
+    pub fn len(&self) -> usize {
+        self.items.len()
     }
 
-    /// Replaces the text of block `index`; the block's own trailing line ending is kept, and in a
-    /// block that uses CRLF the replacement's line endings are written as CRLF. Returns
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// The kind of the block at `pos`.
+    pub fn kind(&self, pos: usize) -> Option<BlockKind> {
+        self.items.get(pos).map(|i| i.kind)
+    }
+
+    /// The text of the block at `pos`: its replacement, else its original source.
+    pub fn block_text(&self, pos: usize) -> Option<&str> {
+        let item = self.items.get(pos)?;
+        match (&item.edit, item.orig) {
+            (Some(t), _) => Some(t),
+            (None, Some(o)) => self.source.get(self.blocks.get(o)?.span.clone()),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether every line ending of the file is CRLF.
+    fn crlf(&self) -> bool {
+        self.source.contains("\r\n") && !self.source.replace("\r\n", "").contains('\n')
+    }
+
+    /// `text` as a block's source: no trailing line breaks, `ending` as its own line ending, line
+    /// breaks inside as CRLF in a CRLF block or file.
+    fn shaped(text: &str, ending: &str, crlf: bool) -> String {
+        let body = text.trim_end_matches(['\r', '\n']).replace("\r\n", "\n");
+        let mut out = if crlf { body.replace('\n', "\r\n") } else { body };
+        out.push_str(ending);
+        out
+    }
+
+    /// Replaces the text of the block at `pos`; the block's own trailing line ending is kept, and
+    /// in a CRLF block (or file) the replacement's line endings are written as CRLF. Returns
     /// `false` when there is no such block.
-    pub fn replace_block(&mut self, index: usize, text: &str) -> bool {
-        let Some(original) = self.block_text(index) else { return false };
+    pub fn replace_block(&mut self, pos: usize, text: &str) -> bool {
+        match self.kind(pos) {
+            Some(k) => self.replace_block_as(pos, k, text),
+            None => false,
+        }
+    }
+
+    /// As `replace_block`, and the block becomes `kind`. The front matter cannot be replaced.
+    pub fn replace_block_as(&mut self, pos: usize, kind: BlockKind, text: &str) -> bool {
+        let Some(original) = self.block_text(pos) else { return false };
+        if self.kind(pos) == Some(BlockKind::FrontMatter) || kind == BlockKind::FrontMatter {
+            return false;
+        }
         let ending = ["\r\n", "\n", "\r"].into_iter().find(|e| original.ends_with(e)).unwrap_or("");
-        let body = text.trim_end_matches(['\r', '\n']);
-        let mut replacement = if original.contains("\r\n") { body.replace("\r\n", "\n").replace('\n', "\r\n") } else { body.to_owned() };
-        replacement.push_str(ending);
-        match self.edits.get_mut(index) {
-            Some(slot) => {
-                *slot = Some(replacement);
+        let crlf = original.contains("\r\n") || self.crlf();
+        let replacement = Self::shaped(text, ending, crlf);
+        match self.items.get_mut(pos) {
+            Some(item) => {
+                item.edit = Some(replacement);
+                item.kind = kind;
+                self.dirty = true;
                 true
             }
             None => false,
         }
     }
 
-    /// The file text: the source with edited blocks replaced and everything else untouched.
-    pub fn write(&self) -> String {
-        let mut out = String::with_capacity(self.source.len());
-        let mut at = 0usize;
-        for (block, edit) in self.blocks.iter().zip(&self.edits) {
-            out.push_str(self.source.get(at..block.span.start).unwrap_or(""));
-            match edit {
-                Some(text) => out.push_str(text),
-                None => out.push_str(self.source.get(block.span.clone()).unwrap_or("")),
-            }
-            at = block.span.end;
+    /// Inserts a new block of `kind` at `pos` (`pos == len()` appends). Not before the front
+    /// matter. Returns `false` when `pos` is out of range or not allowed.
+    pub fn insert_block(&mut self, pos: usize, kind: BlockKind, text: &str) -> bool {
+        if pos > self.items.len() || (pos == 0 && self.kind(0) == Some(BlockKind::FrontMatter)) || kind == BlockKind::FrontMatter {
+            return false;
         }
-        out.push_str(self.source.get(at..).unwrap_or(""));
+        let crlf = self.crlf();
+        let ending = if crlf { "\r\n" } else { "\n" };
+        let new = Item { orig: None, kind, edit: Some(Self::shaped(text, ending, crlf)) };
+        self.items.insert(pos, new);
+        self.dirty = true;
+        true
+    }
+
+    /// Removes the block at `pos`. The front matter cannot be removed.
+    pub fn remove_block(&mut self, pos: usize) -> bool {
+        if pos >= self.items.len() || self.kind(pos) == Some(BlockKind::FrontMatter) {
+            return false;
+        }
+        self.items.remove(pos);
+        self.dirty = true;
+        true
+    }
+
+    /// The file text: the source with edited blocks replaced and everything else untouched. A
+    /// document that was not changed is returned as it was read. After a change, blocks that
+    /// followed each other as read keep the text between them; any other neighbours are separated
+    /// by one blank line, and the file ends with one line ending.
+    pub fn write(&self) -> String {
+        if !self.dirty {
+            return self.source.clone();
+        }
+        let eol = if self.crlf() { "\r\n" } else { "\n" };
+        let mut out = String::with_capacity(self.source.len() + 64);
+        if let Some(first) = self.blocks.first() {
+            out.push_str(self.source.get(..first.span.start).unwrap_or(""));
+        }
+        let mut prev: Option<usize> = None;
+        for (n, item) in self.items.iter().enumerate() {
+            if n > 0 {
+                match (prev, item.orig) {
+                    (Some(p), Some(o)) if o == p + 1 => {
+                        let gap = match (self.blocks.get(p), self.blocks.get(o)) {
+                            (Some(a), Some(b)) => self.source.get(a.span.end..b.span.start).unwrap_or(""),
+                            _ => "",
+                        };
+                        out.push_str(gap);
+                    }
+                    _ => {
+                        if !out.ends_with('\n') && !out.ends_with('\r') {
+                            out.push_str(eol);
+                        }
+                        out.push_str(eol);
+                    }
+                }
+            }
+            out.push_str(self.block_text(n).unwrap_or(""));
+            prev = item.orig;
+        }
+        if let (Some(p), Some(last)) = (prev, self.blocks.last())
+            && p + 1 == self.blocks.len()
+        {
+            out.push_str(self.source.get(last.span.end..).unwrap_or(""));
+        }
+        if !out.is_empty() && !out.ends_with('\n') && !out.ends_with('\r') {
+            out.push_str(eol);
+        }
         out
     }
 }

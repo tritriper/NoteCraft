@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 10 of 143.
+Covered: 17 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,16 +31,16 @@ Covered: 10 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (4 of 48 covered)
+## L1 — Pages (10 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
 - [x] F-PG-03 — Trash, restore, permanently delete, empty trash (P)
 - [x] F-PG-04 — Page tree: nest, move, reorder; cycles refused (P)
-- [ ] F-PG-05 — Read a page with its revision (P)
+- [x] F-PG-05 — Read a page with its revision (P)
 - [ ] F-PG-06 — Page icon (emoji) (P)
 - [ ] F-PG-07 — Duplicate a page (P)
-- [ ] F-BL-01 — Paragraphs and headings 1–3 (P)
+- [x] F-BL-01 — Paragraphs and headings 1–3 (P)
 - [ ] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
 - [ ] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
 - [ ] F-BL-04 — To-dos (P)
@@ -53,10 +53,10 @@ Covered: 10 of 143.
 - [ ] F-BL-11 — File attachment (P)
 - [ ] F-BL-12 — Simple table (P)
 - [ ] F-BL-13 — Slash menu for block insertion (P)
-- [ ] F-BL-14 — Markdown shortcuts at line start (P)
+- [x] F-BL-14 — Markdown shortcuts at line start (P)
 - [ ] F-BL-15 — Reorder blocks by drag and keyboard (P)
-- [ ] F-BL-16 — Turn a block into another type (P)
-- [ ] F-BL-17 — Delete blocks (P)
+- [x] F-BL-16 — Turn a block into another type (P)
+- [x] F-BL-17 — Delete blocks (P)
 - [ ] F-LK-01 — Page links and mentions by id (P)
 - [ ] F-LK-02 — Backlinks panel (P)
 - [ ] F-LK-03 — Broken links shown and repairable (P)
@@ -66,7 +66,7 @@ Covered: 10 of 143.
 - [ ] F-GT-03 — External changes detected and reloaded (all)
 - [ ] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
 - [ ] F-AG-04 — Pages through MCP: read, write, replace a section (P)
-- [ ] F-UI-02 — Sidebar page tree and page editor (P, UI)
+- [x] F-UI-02 — Sidebar page tree and page editor (P, UI)
 - [ ] F-GT-10 — Adopt foreign Markdown files (P)
 - [ ] F-BL-20 — Lazy block ids (P)
 - [ ] F-PG-10 — Order keys after merges (P)
@@ -82,11 +82,11 @@ Covered: 10 of 143.
 - [ ] F-AG-10 — MCP notifications and control-channel events (all)
 - [ ] F-PG-11 — Rename a page's file to match its title (P)
 
-## L2 — Databases (0 of 34 covered)
+## L2 — Databases (1 of 34 covered)
 
 - [ ] F-DB-01 — Full-page database (D)
 - [ ] F-DB-02 — Inline database (embedded view block) (D)
-- [ ] F-DB-03 — A row opens as a page (properties above body) (D)
+- [x] F-DB-03 — A row opens as a page (properties above body) (D)
 - [ ] F-DB-04 — Add and edit rows (D)
 - [ ] F-DB-05 — Query a database (filter, sort, paging) (D)
 - [ ] F-PR-01 — Title and text properties (D)
