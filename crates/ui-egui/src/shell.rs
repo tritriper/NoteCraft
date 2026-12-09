@@ -8,8 +8,8 @@ use egui::{Align, Align2, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, 
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_OPEN_PAGE, UI_SIDEBAR};
-use crate::palette::{self, Invocation, Prompt};
+use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR};
+use crate::palette::{self, Invocation, Mode, Prompt};
 use crate::shortcut;
 use crate::tree::{Key as TreeKey, Row, Step};
 
@@ -35,6 +35,10 @@ fn row_id(page: &str) -> Id {
 
 fn page_id() -> Id {
     Id::unique("nc-page")
+}
+
+fn status_id() -> Id {
+    Id::unique("nc-status")
 }
 
 fn palette_input_id() -> Id {
@@ -91,24 +95,30 @@ impl NotecraftApp {
             return;
         }
         let page = self.tree.cursor.clone();
-        let mut bound: Vec<(&'static str, Modifiers, Key)> = self
+        // `Mod+Shift+P` is the registry's shortcut of `ui.palette` and opens commands mode; `Mod+P`
+        // opens pages mode (SPEC "Quick open"): the one command, two modes.
+        let mut bound: Vec<(&'static str, Modifiers, Key, Value)> = self
             .registry
             .list()
             .into_iter()
             .filter_map(|c| {
                 let (mods, key) = shortcut::parse(c.shortcut?)?;
-                Some((c.id, mods, key))
+                let params = if c.id == UI_PALETTE { json!({ "mode": "commands" }) } else { json!({}) };
+                Some((c.id, mods, key, params))
             })
             .collect();
+        if self.command_enabled(UI_PALETTE) {
+            bound.push((UI_PALETTE, Modifiers::COMMAND, Key::P, json!({ "mode": "pages" })));
+        }
         // The more specific shortcut first: `Shift+F6` before `F6`.
-        bound.sort_by_key(|(_, mods, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
-        for (id, mods, key) in bound {
+        bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
+        for (id, mods, key, params) in bound {
             let ready = self
                 .registry
                 .get(id)
                 .is_some_and(|s| matches!(palette::invocation(s, &self.session, page.as_deref(), self.command_enabled(id)), Invocation::Ready(_)));
             if ready && ui.input_mut(|i| i.consume_key(mods, key)) {
-                let _ = self.run_command(id, &json!({}));
+                let _ = self.run_command(id, &params);
                 return;
             }
         }
@@ -472,9 +482,13 @@ impl NotecraftApp {
 
     fn status_ui(&mut self, ui: &mut Ui, rect: Rect) {
         let m = self.metrics;
-        let region = ui.interact(rect, Id::unique("nc-status"), Sense::hover());
+        let region = ui.interact(rect, status_id(), Sense::focusable_noninteractive());
         region.widget_info(|| WidgetInfo::labeled(Role::Status, true, tr("Status")));
         ui.painter().rect_filled(rect, 0.0, self.colour(craft_theme::ColorToken::SurfaceChrome, ui.visuals().panel_fill));
+        if region.has_focus() {
+            let line = self.colour(craft_theme::ColorToken::LineFocus, ui.visuals().selection.stroke.color);
+            ui.painter().rect_stroke(rect, 0.0, Stroke::new(m.focus_width, line), StrokeKind::Inside);
+        }
         let mut st = ui.new_child(
             UiBuilder::new().id_salt("nc-status-row").max_rect(rect.shrink2(vec2(m.pad, 0.0))).layout(Layout::left_to_right(Align::Center)),
         );
@@ -499,12 +513,27 @@ impl NotecraftApp {
         let width = m.palette_width.min((full.width() - 2.0 * m.pad).max(m.row_height));
         let at: Pos2 = pos2(full.center().x - width / 2.0, full.min.y + m.pad * 3.0);
         let page = self.tree.cursor.clone();
-        let entries = if pal.prompt.is_none() {
+        let entries = if pal.prompt.is_none() && pal.mode == Mode::Commands {
             palette::entries(&self.registry, &self.session, page.as_deref(), &|id| self.command_enabled(id), &pal.query)
         } else {
             Vec::new()
         };
-        if pal.selected >= entries.len() {
+        // Pages mode: every live page, at any depth, whose title holds the typed letters in order.
+        let mut pages: Vec<(String, String)> = Vec::new();
+        if pal.mode == Mode::Pages {
+            fn walk(list: &[crate::tree::Node], query: &str, out: &mut Vec<(String, String)>) {
+                for n in list.iter().filter(|n| !n.trashed) {
+                    let title = shown(&n.title);
+                    if palette::subsequence(query, &title) {
+                        out.push((n.id.clone(), title));
+                    }
+                    walk(&n.children, query, out);
+                }
+            }
+            walk(&self.tree.roots, &pal.query, &mut pages);
+        }
+        let count = if pal.mode == Mode::Pages { pages.len() } else { entries.len() };
+        if pal.selected >= count {
             pal.selected = entries.iter().position(|e| e.enabled()).unwrap_or(0);
         }
         let mut run: Option<(&'static str, Value)> = None;
@@ -522,10 +551,11 @@ impl NotecraftApp {
                 .corner_radius(m.radius_surface)
                 .show(ui, |ui| {
                     ui.set_width(width - 2.0 * m.pad);
-                    let name = pal.prompt.as_ref().map_or_else(
-                        || tr("Search commands").to_owned(),
-                        |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")),
-                    );
+                    let idle = if pal.mode == Mode::Pages { tr("Search pages") } else { tr("Search commands") };
+                    let name = pal
+                        .prompt
+                        .as_ref()
+                        .map_or_else(|| idle.to_owned(), |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")));
                     if let Some(p) = &pal.prompt {
                         ui.label(tr(p.label));
                     }
@@ -535,8 +565,32 @@ impl NotecraftApp {
                     ctx.accesskit_node_builder(input.id, |n| n.set_label(name.clone()));
                     if input.changed() {
                         pal.selected = 0;
+                        // A `>` typed first turns pages mode into commands mode; it stays out of the filter.
+                        if pal.mode == Mode::Pages && pal.prompt.is_none() && pal.query.starts_with('>') {
+                            pal.mode = Mode::Commands;
+                            pal.query.remove(0);
+                            ctx.request_repaint();
+                        }
                     }
-                    let n = entries.len();
+                    // `Mod+Shift+P` and `Mod+P` switch the open palette to commands and pages mode.
+                    if pal.prompt.is_none() {
+                        let to_commands = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P));
+                        let to_pages = !to_commands && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P));
+                        let to = if to_commands {
+                            Some(Mode::Commands)
+                        } else if to_pages {
+                            Some(Mode::Pages)
+                        } else {
+                            None
+                        };
+                        if let Some(mode) = to.filter(|m| *m != pal.mode) {
+                            pal.mode = mode;
+                            pal.query.clear();
+                            pal.selected = 0;
+                            ctx.request_repaint();
+                        }
+                    }
+                    let n = count;
                     if down && n > 0 {
                         pal.selected = (pal.selected + 1) % n;
                     }
@@ -554,6 +608,14 @@ impl NotecraftApp {
                     }
                     let mut chosen: Option<usize> = if enter { Some(pal.selected) } else { None };
                     egui::ScrollArea::vertical().max_height(m.row_height * m.palette_rows as f32).show(ui, |ui| {
+                        for (i, (_, title)) in pages.iter().enumerate() {
+                            let text = if i == pal.selected { egui::RichText::new(title).strong() } else { egui::RichText::new(title) };
+                            let button =
+                                ui.add(egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)));
+                            if button.clicked() {
+                                chosen = Some(i);
+                            }
+                        }
                         for (i, e) in entries.iter().enumerate() {
                             let text =
                                 if i == pal.selected && e.enabled() { egui::RichText::new(e.text()).strong() } else { egui::RichText::new(e.text()) };
@@ -566,6 +628,9 @@ impl NotecraftApp {
                             }
                         }
                     });
+                    if let Some((id, _)) = chosen.and_then(|i| pages.get(i)) {
+                        run = Some((UI_OPEN_PAGE, json!({ "page": id })));
+                    }
                     if let Some(e) = chosen.and_then(|i| entries.get(i)).filter(|e| e.enabled()) {
                         match &e.invocation {
                             Invocation::Ready(params) => run = Some((e.id, params.clone())),
@@ -589,7 +654,8 @@ impl NotecraftApp {
                         }
                     }
                 });
-            framed.response.widget_info(|| WidgetInfo::labeled(Role::Dialog, true, tr("Command palette")));
+            let dialog = if pal.mode == Mode::Pages { tr("Open page") } else { tr("Command palette") };
+            framed.response.widget_info(|| WidgetInfo::labeled(Role::Dialog, true, dialog));
         });
         if let Some(p) = ask {
             pal.query.clear();
@@ -623,6 +689,7 @@ impl NotecraftApp {
         let id_of = |f: Focus, app: &NotecraftApp| match f {
             Focus::Tree => app.tree.cursor.as_deref().map(row_id),
             Focus::Page => Some(page_id()),
+            Focus::Status => Some(status_id()),
             Focus::Palette => Some(palette_input_id()),
         };
         let want = self.focus_request.or(if self.preview { self.last_focus } else { None });
@@ -634,7 +701,7 @@ impl NotecraftApp {
         if !self.preview {
             self.focus_request = None;
             if let Some(now) = ctx.memory(|m| m.focused()) {
-                for f in [Focus::Tree, Focus::Page, Focus::Palette] {
+                for f in [Focus::Tree, Focus::Page, Focus::Status, Focus::Palette] {
                     if id_of(f, self) == Some(now) {
                         self.last_focus = Some(f);
                     }

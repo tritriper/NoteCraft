@@ -74,8 +74,12 @@ Status: accepted (US-L0-07). Reversible.
     expanded and selected state; arrows move, Right/Left expand, collapse or go to child/parent, Enter opens,
     `Alt+Shift+Up/Down` reorder through `page.move`, drag onto a page runs `page.move` (last child; a drop onto the
     page itself or its own subtree shows `NotAllowed`). The page region is a focusable read-only `Document`. `ui.focusNext`
-    (`F6`) and `ui.focusPrevious` (`Shift+F6`) move egui focus between tree and page; `ui.palette` (`Mod+K`) focuses the
-    palette's input and Escape puts focus back where it was. Shortcuts of the registry run when the command needs no
+    (`F6`) and `ui.focusPrevious` (`Shift+F6`) move egui focus around the ring tree, page, status line (a focusable
+    `Status` node); `ui.palette` takes `mode` (`pages`, the default, or `commands`): `Mod+P` opens `pages` mode,
+    `Mod+Shift+P` (the registry shortcut) opens `commands` mode, and `Mod+K` is left to the editor's link field (SPEC
+    §5.1). In `pages` mode a first `>` or `Mod+Shift+P` switches to `commands`. Pages mode lists live page titles at any
+    depth, filtered by case-insensitive subsequence, Enter runs `ui.openPage`; no recent-items ordering yet (US-L1-10).
+    The palette focuses its input and Escape puts focus back where it was. Shortcuts of the registry run when the command needs no
     parameters the window cannot supply. `ui.inspect` and `ui.screenshot` re-ask the remembered focus on their fresh
     context, so the tree they return shows what the window shows.
 16. **Palette.** Lists every registered command with its shortcut, filters by typing, runs `Ready` commands on Enter,

@@ -1,0 +1,3 @@
+# 2026-12-09 — fix: shell shortcuts per spec gate-2.5
+
+The command palette moves from `Mod+K` to `Mod+Shift+P`; `Mod+K` is no longer bound in the shell (it belongs to the editor's link field). `ui.palette` takes `mode` (`pages` default, `commands`): `Mod+P` opens the pages palette (live page titles at any depth, subsequence match, Enter opens the page), `Mod+Shift+P` the commands palette; a first `>` in pages mode switches to commands. `F6`/`Shift+F6` now walk tree, page, status line (the status line is focusable). Not done: recent items first (US-L1-10) and the "Move to…" picker on `Mod+Shift+M`; both are in `docs/gaps.md`. See ADR 0013 item 15.

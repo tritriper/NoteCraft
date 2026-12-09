@@ -9,6 +9,9 @@ use notecraft_engine::{Actor, Registry, Session};
 use notecraft_ui_egui::{NotecraftApp, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_TRASH, register_commands};
 use serde_json::{Value, json};
 
+/// The command palette key (SPEC §5.1; `Mod+K` belongs to the editor's link field).
+pub const CMD_SHIFT: Modifiers = Modifiers { command: true, shift: true, ..Modifiers::NONE };
+
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
@@ -273,7 +276,7 @@ fn at_l1_24_a_from_the_keyboard_alone_focus_moves_tree_page_palette_and_back() {
     press(&mut h, Modifiers::NONE, Key::Enter);
     press(&mut h, Modifiers::NONE, Key::F6);
     assert!(item(&h, Role::Document, "Alpha").is_focused(), "page");
-    press(&mut h, Modifiers::COMMAND, Key::K);
+    press(&mut h, CMD_SHIFT, Key::P);
     assert!(h.get_by_role_and_label(Role::TextInput, "Search commands").is_focused(), "palette");
     press(&mut h, Modifiers::NONE, Key::Escape);
     assert!(h.query_by_role_and_label(Role::TextInput, "Search commands").is_none(), "palette closed");
@@ -300,7 +303,7 @@ fn the_palette_lists_commands_filters_by_typing_and_disables_what_it_cannot_ask_
     let s = Scratch::new("palette");
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = harness(&project);
-    press(&mut h, Modifiers::COMMAND, Key::K);
+    press(&mut h, CMD_SHIFT, Key::P);
     item(&h, Role::Button, "Open trash");
     let all = h.query_all_by_role(Role::Button).count();
     h.get_by_role_and_label(Role::TextInput, "Search commands").type_text("trash");
@@ -309,7 +312,7 @@ fn the_palette_lists_commands_filters_by_typing_and_disables_what_it_cannot_ask_
     item(&h, Role::Button, "Open trash");
     // A command whose parameters the palette cannot ask for is listed, disabled, with a reason.
     let mut h2 = harness(&project);
-    press(&mut h2, Modifiers::COMMAND, Key::K);
+    press(&mut h2, CMD_SHIFT, Key::P);
     let mv = item(&h2, Role::Button, "Move page");
     assert!(mv.accesskit_node().is_disabled());
     assert!(mv.accesskit_node().label().unwrap().contains("needs"), "{:?}", mv.accesskit_node().label());
@@ -320,7 +323,7 @@ fn enter_in_the_palette_runs_the_first_command_and_shows_its_effect() {
     let s = Scratch::new("run");
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = harness(&project);
-    press(&mut h, Modifiers::COMMAND, Key::K);
+    press(&mut h, CMD_SHIFT, Key::P);
     h.get_by_role_and_label(Role::TextInput, "Search commands").type_text("New page");
     h.run();
     press(&mut h, Modifiers::NONE, Key::Enter);
@@ -427,7 +430,7 @@ fn ui_sidebar_hides_and_shows_the_sidebar_and_ui_palette_opens_the_palette() {
     h.state_mut().run_command(UI_SIDEBAR, &json!({ "show": true })).unwrap();
     h.run();
     assert!(h.state().layout().sidebar.is_some());
-    h.state_mut().run_command(UI_PALETTE, &json!({})).unwrap();
+    h.state_mut().run_command(UI_PALETTE, &json!({ "mode": "commands" })).unwrap();
     h.run();
     assert!(h.get_by_role_and_label(Role::TextInput, "Search commands").is_focused());
     let bad = h.state_mut().run_command(UI_SIDEBAR, &json!({ "show": "yes" })).unwrap_err();

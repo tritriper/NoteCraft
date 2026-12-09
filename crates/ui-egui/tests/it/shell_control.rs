@@ -43,7 +43,7 @@ fn ui_palette_through_the_channel_shows_the_focused_palette_in_the_tree() {
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = host();
     h.handle("workspace.open", &json!({ "path": project.to_str().unwrap() })).unwrap();
-    h.handle("ui.palette", &json!({})).unwrap();
+    h.handle("ui.palette", &json!({ "mode": "commands" })).unwrap();
     let tree = h.handle("ui.inspect", &json!({})).unwrap();
     let focused = tree["nodes"].as_array().unwrap().iter().find(|n| n["focused"] == json!(true)).expect("a focused node");
     assert_eq!(focused["label"], json!("Search commands"));
@@ -67,5 +67,5 @@ fn the_shell_commands_are_listed_and_the_palette_has_its_shortcut() {
     for id in ["ui.openPage", "ui.sidebar", "ui.palette", "ui.trash"] {
         find(id);
     }
-    assert_eq!(find("ui.palette")["shortcut"], json!("Mod+K"));
+    assert_eq!(find("ui.palette")["shortcut"], json!("Mod+Shift+P"));
 }
