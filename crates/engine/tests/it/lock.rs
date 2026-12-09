@@ -34,17 +34,22 @@ fn child_process_entry() {
     let var = |k: &str| std::env::var(format!("{CHILD_ENV}_{k}")).unwrap();
     let mut s = bare_session();
     s.set_lock_wait(LONG);
-    s.run("workspace.open", &json!({ "path": var("PROJECT") })).unwrap();
+    s.run("workspace.open", &json!({ "path": var("PROJECT") }), &notecraft_engine::Actor::app()).unwrap();
     match var("JOB").as_str() {
         "hold" => {
-            s.run("test.hold", &json!({ "ready": var("READY"), "go": var("GO"), "path": var("PATH"), "text": var("TEXT") })).unwrap();
+            s.run(
+                "test.hold",
+                &json!({ "ready": var("READY"), "go": var("GO"), "path": var("PATH"), "text": var("TEXT") }),
+                &notecraft_engine::Actor::app(),
+            )
+            .unwrap();
         }
         "append" => {
             std::fs::write(var("READY"), "ready").unwrap();
             let n: usize = var("COUNT").parse().unwrap();
             let prefix = var("PREFIX");
             for i in 0..n {
-                s.run("test.appendLine", &json!({ "path": var("PATH"), "line": format!("{prefix}{i}") })).unwrap();
+                s.run("test.appendLine", &json!({ "path": var("PATH"), "line": format!("{prefix}{i}") }), &notecraft_engine::Actor::app()).unwrap();
             }
         }
         other => panic!("unknown job {other}"),
@@ -206,7 +211,7 @@ fn at_l0_11_a_a_second_process_waits_then_is_refused_while_a_command_holds_the_l
     assert_record_of(&fx.ws, child.id());
     let h0 = full_state(&fx.ws);
     let local0 = local_files(&fx.ws);
-    let e = s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")])).unwrap_err();
+    let e = s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")]), &notecraft_engine::Actor::app()).unwrap_err();
     assert_locked(&e);
     assert_eq!(holder_pid(&e), Some(u64::from(child.id())), "the holder is the other process, not us");
     assert_ne!(holder_pid(&e), Some(u64::from(std::process::id())));
@@ -217,7 +222,7 @@ fn at_l0_11_a_a_second_process_waits_then_is_refused_while_a_command_holds_the_l
 
     std::fs::write(&go, "go").unwrap();
     s.set_lock_wait(LONG);
-    s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")])).unwrap();
+    s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")]), &notecraft_engine::Actor::app()).unwrap();
     let status = child.0.wait().unwrap();
     assert!(status.success(), "the child's command succeeded: {status}");
 
@@ -239,7 +244,7 @@ fn at_l0_11_a_concurrent_read_change_writes_from_two_processes_lose_nothing() {
     );
     wait_for(&mut child, &ready);
     for i in 0..50 {
-        s.run("test.appendLine", &json!({ "path": "pages/log.md", "line": format!("p{i}") })).unwrap();
+        s.run("test.appendLine", &json!({ "path": "pages/log.md", "line": format!("p{i}") }), &notecraft_engine::Actor::app()).unwrap();
     }
     assert!(child.0.wait().unwrap().success());
 
@@ -263,12 +268,12 @@ fn two_sessions_in_one_process_are_serialised() {
 
     let guard = hold(&fx.project);
     let h0 = full_state(&fx.ws);
-    let e = b.run("test.writeFiles", &writes(&[("pages/b.md", "b")])).unwrap_err();
+    let e = b.run("test.writeFiles", &writes(&[("pages/b.md", "b")]), &notecraft_engine::Actor::app()).unwrap_err();
     assert_locked(&e);
     assert_eq!(holder_pid(&e), Some(u64::from(std::process::id())));
     assert_eq!(full_state(&fx.ws), h0);
 
-    let e = b.run("edit.undo", &json!({})).unwrap_err();
+    let e = b.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap_err();
     assert_locked(&e);
     assert!(b.can_undo(), "a refused undo leaves the history alone");
     assert_eq!(content(&fx.ws).get("pages/u.md"), Some(&b"undoable".to_vec()));
@@ -277,17 +282,17 @@ fn two_sessions_in_one_process_are_serialised() {
     drop(guard);
     b.set_lock_wait(LONG);
     write_ok(&mut b, &[("pages/b.md", "b")]);
-    b.run("edit.undo", &json!({})).unwrap();
+    b.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
 
     // Redo is a writer too.
     assert!(b.can_redo());
     b.set_lock_wait(Duration::ZERO);
     let guard = hold(&fx.project);
-    assert_locked(&b.run("edit.redo", &json!({})).unwrap_err());
+    assert_locked(&b.run("edit.redo", &json!({}), &notecraft_engine::Actor::app()).unwrap_err());
     assert!(b.can_redo(), "a refused redo leaves the history alone");
     drop(guard);
     b.set_lock_wait(LONG);
-    b.run("edit.redo", &json!({})).unwrap();
+    b.run("edit.redo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
 }
 
 #[test]
@@ -299,9 +304,10 @@ fn many_sessions_in_one_process_lose_no_update() {
             std::thread::spawn(move || {
                 let mut s = bare_session();
                 s.set_lock_wait(LONG);
-                s.run("workspace.open", &path_param(&project)).unwrap();
+                s.run("workspace.open", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
                 for i in 0..25 {
-                    s.run("test.appendLine", &json!({ "path": "pages/log.md", "line": format!("t{t}-{i}") })).unwrap();
+                    s.run("test.appendLine", &json!({ "path": "pages/log.md", "line": format!("t{t}-{i}") }), &notecraft_engine::Actor::app())
+                        .unwrap();
                 }
             })
         })
@@ -324,10 +330,11 @@ fn reads_and_read_only_opens_work_while_another_writer_holds_the_lock() {
     let guard = hold(&fx.project);
     let h0 = full_state(&fx.ws);
     assert_eq!(read_via_command(&mut s, "pages/r.md"), json!("readable"));
-    assert!(s.run("workspace.info", &json!({})).is_ok());
+    assert!(s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app()).is_ok());
     let mut ro = bare_session();
     ro.set_lock_wait(Duration::ZERO);
-    let opened = ro.run("workspace.open", &json!({ "path": fx.project.to_str().unwrap(), "readOnly": true })).unwrap();
+    let opened =
+        ro.run("workspace.open", &json!({ "path": fx.project.to_str().unwrap(), "readOnly": true }), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["readOnly"], json!(true));
     assert_eq!(opened["staleLock"], json!(false));
     assert_eq!(full_state(&fx.ws), h0, "reading wrote nothing and took no lock");
@@ -343,8 +350,8 @@ fn the_read_only_and_root_gates_come_before_the_lock() {
 
     let mut ro = bare_session();
     ro.set_lock_wait(Duration::ZERO);
-    ro.run("workspace.open", &json!({ "path": fx.project.to_str().unwrap(), "readOnly": true })).unwrap();
-    let e = ro.run("test.writeFiles", &writes(&[("pages/a.md", "x")])).unwrap_err();
+    ro.run("workspace.open", &json!({ "path": fx.project.to_str().unwrap(), "readOnly": true }), &notecraft_engine::Actor::app()).unwrap();
+    let e = ro.run("test.writeFiles", &writes(&[("pages/a.md", "x")]), &notecraft_engine::Actor::app()).unwrap_err();
     assert_eq!(code(&e), "read_only", "not `disabled`: {e:?}");
 
     let w = fx.dir.path().join("w");
@@ -352,8 +359,8 @@ fn the_read_only_and_root_gates_come_before_the_lock() {
     let mut outside = bare_session();
     outside.set_lock_wait(Duration::ZERO);
     outside.set_roots(Some(Roots::new(fx.dir.path(), &w).unwrap()));
-    outside.run("workspace.open", &path_param(&fx.project)).unwrap();
-    let e = outside.run("test.writeFiles", &writes(&[("pages/a.md", "x")])).unwrap_err();
+    outside.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
+    let e = outside.run("test.writeFiles", &writes(&[("pages/a.md", "x")]), &notecraft_engine::Actor::app()).unwrap_err();
     assert_eq!(code(&e), "outside_roots", "{e:?}");
 
     assert_eq!(full_state(&fx.ws), h0, "neither session created or changed a lock file");
@@ -380,7 +387,7 @@ fn a_read_write_open_never_recovers_while_another_process_holds_the_lock() {
     let h0 = full_state(&fx.ws);
     let local0 = local_files(&fx.ws);
     let content0 = content(&fx.ws);
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["readOnly"], json!(false), "the open succeeds read-write");
     assert!(no_recovery(&opened), "nothing was recovered without the lock: {opened}");
     assert_eq!(opened["staleLock"], json!(false));
@@ -388,10 +395,14 @@ fn a_read_write_open_never_recovers_while_another_process_holds_the_lock() {
     assert_eq!(local_files(&fx.ws), local0);
     assert_eq!(content(&fx.ws), content0);
     assert!(!journal_files(&fx.ws).is_empty());
-    assert_eq!(s.run("workspace.info", &json!({})).unwrap()["path"], opened["path"], "the previous workspace is replaced");
+    assert_eq!(
+        s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app()).unwrap()["path"],
+        opened["path"],
+        "the previous workspace is replaced"
+    );
 
     // While the other holder is there, a write is refused (and writes nothing).
-    let e = s.run("test.writeFiles", &writes(&[("pages/blocked.md", "x")])).unwrap_err();
+    let e = s.run("test.writeFiles", &writes(&[("pages/blocked.md", "x")]), &notecraft_engine::Actor::app()).unwrap_err();
     assert_locked(&e);
     assert_eq!(full_state(&fx.ws), h0);
 
@@ -415,13 +426,13 @@ fn a_read_write_open_sweeps_leftovers_only_once_it_holds_the_lock() {
     s.set_lock_wait(Duration::ZERO);
 
     let guard = hold(&fx.project);
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["readOnly"], json!(false), "a busy lock does not refuse the open");
     assert!(leftover.exists(), "an open without the lock sweeps nothing: another holder may be writing it");
 
     drop(guard);
     s.set_lock_wait(LONG);
-    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert!(!leftover.exists(), "the open that holds the lock sweeps the leftover");
 }
 
@@ -455,7 +466,7 @@ fn at_l0_11_b_a_lock_left_by_a_killed_process_is_detected_and_cleared_on_open() 
 
     let mut s = bare_session();
     s.set_lock_wait(LONG);
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["staleLock"], json!(true), "the dead holder is reported");
     assert!(!record_left(&fx.ws), "the stale lock is cleared");
 
@@ -483,7 +494,7 @@ fn a_stale_lock_with_a_journal_is_replayed_under_the_lock() {
 
     let mut s = bare_session();
     s.set_lock_wait(LONG);
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["staleLock"], json!(true));
     assert_eq!(opened["recovery"]["failed"], json!([]));
     assert!(opened["recovery"]["replayed"].as_u64().is_some_and(|n| n > 0), "{opened}");
@@ -501,7 +512,7 @@ fn a_stale_record_naming_a_live_pid_is_still_stale() {
     assert_eq!(Holder::parse(planted.as_bytes()).pid, Some(std::process::id()), "the planted record names this live process");
     let mut s = bare_session();
     s.set_lock_wait(Duration::ZERO);
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["staleLock"], json!(true), "liveness is the OS lock, never the pid");
 }
 
@@ -536,7 +547,7 @@ fn a_released_lock_leaves_no_record_and_a_clean_open_writes_nothing() {
 
     let (mut s, opened) = reopen(&fx);
     assert_eq!(opened["staleLock"], json!(false), "a clean open has nothing stale");
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(tree(&fx.ws), before, "open and close change nothing, mtimes included");
 
     let mut s = session_waiting(&fx, LONG);
@@ -550,17 +561,17 @@ fn a_released_lock_leaves_no_record_and_a_clean_open_writes_nothing() {
     check("success");
     let mut failing = writes(&[("pages/two.md", "2")]);
     failing["failAfterStaging"] = json!(true);
-    assert!(s.run("test.writeFiles", &failing).is_err());
+    assert!(s.run("test.writeFiles", &failing, &notecraft_engine::Actor::app()).is_err());
     check("failure");
-    let _ = s.run("test.panics", &json!({}));
+    let _ = s.run("test.panics", &json!({}), &notecraft_engine::Actor::app());
     check("panic");
-    let _ = s.run("edit.undo", &json!({}));
+    let _ = s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app());
     check("undo");
 
     // The panic released the lock for good: another writer can take it.
     drop(hold(&fx.project));
-    s.run("workspace.close", &json!({})).unwrap();
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["staleLock"], json!(false));
     check("reopen");
 }
@@ -572,7 +583,7 @@ fn what_else_lives_in_cache_and_local_survives_a_command_and_an_open() {
     fx.dir.put("proj/notecraft/.local/other", "also mine");
     let mut s = session_waiting(&fx, LONG);
     write_ok(&mut s, &[("pages/one.md", "1")]);
-    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(std::fs::read(fx.ws.join(".cache/other")).unwrap(), b"mine");
     assert_eq!(std::fs::read(fx.ws.join(".local/other")).unwrap(), b"also mine");
     assert!(!record_left(&fx.ws));
@@ -836,12 +847,14 @@ fn hostile_lock_paths_give_io_or_success_and_never_touch_user_files() {
             let h0 = full_state(&fx.ws);
             let mut fresh = bare_session();
             fresh.set_lock_wait(LONG);
-            let opened = fresh.run("workspace.open", &path_param(&fx.project)).unwrap_or_else(|e| panic!("{label}: the open failed: {e:?}"));
+            let opened = fresh
+                .run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app())
+                .unwrap_or_else(|e| panic!("{label}: the open failed: {e:?}"));
             if io {
                 assert_eq!(opened["readOnly"], json!(true), "{label}");
                 assert_eq!(opened["readOnlyReason"], json!("noLock"), "{label}");
                 assert_eq!(full_state(&fx.ws), h0, "{label}: a read-only open writes nothing");
-                let refused = fresh.run("test.writeFiles", &writes(&[("pages/y.md", "y")])).unwrap_err();
+                let refused = fresh.run("test.writeFiles", &writes(&[("pages/y.md", "y")]), &notecraft_engine::Actor::app()).unwrap_err();
                 assert_eq!(code(&refused), "read_only", "{label}");
                 assert_eq!(detail(&refused, "reason"), Some("noLock"), "{label}");
                 assert_eq!(full_state(&fx.ws), h0, "{label}: a refused command writes nothing");
@@ -852,7 +865,14 @@ fn hostile_lock_paths_give_io_or_success_and_never_touch_user_files() {
 
             // A command in a session that was open before still gives `io` where the lock is unusable.
             let h1 = full_state(&fx.ws);
-            let written = check_result(label, "write", s.run("test.writeFiles", &writes(&[("pages/x.md", "x")])), io, &fx.ws, &h1);
+            let written = check_result(
+                label,
+                "write",
+                s.run("test.writeFiles", &writes(&[("pages/x.md", "x")]), &notecraft_engine::Actor::app()),
+                io,
+                &fx.ws,
+                &h1,
+            );
             assert_eq!(written.is_some(), !io, "{label}");
 
             let after = content(&fx.ws);
@@ -900,7 +920,7 @@ fn at_l0_11_c_a_holder_for_more_than_the_wait_gives_disabled_locked_with_its_hol
     let state = full_state(&fx.ws);
     let local = local_files(&fx.ws);
     let started = Instant::now();
-    let e = s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")])).unwrap_err();
+    let e = s.run("test.writeFiles", &writes(&[("pages/parent.md", "from the parent")]), &notecraft_engine::Actor::app()).unwrap_err();
     let waited = started.elapsed();
     assert!(waited >= LOCK_WAIT, "the command waited for the holder first: {waited:?}");
     assert!(waited < LONG, "and did not hang: {waited:?}");
@@ -921,19 +941,21 @@ fn at_l0_11_d_no_lock_opens_read_only_no_lock() {
     fn assert_no_lock_workspace(fx: &Fixture, label: &str) {
         let before = tree(&fx.ws);
         let mut s = bare_session();
-        let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap_or_else(|e| panic!("{label}: the open failed: {e:?}"));
+        let opened = s
+            .run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app())
+            .unwrap_or_else(|e| panic!("{label}: the open failed: {e:?}"));
         assert_eq!(opened["readOnly"], json!(true), "{label}");
         assert_eq!(opened["readOnlyReason"], json!("noLock"), "{label}");
         assert!(s.read_only(), "{label}");
         for (id, params) in
             [("test.writeFiles", writes(&[("pages/a.md", "x"), ("pages/b.md", "y")])), ("edit.undo", json!({})), ("edit.redo", json!({}))]
         {
-            let e = s.run(id, &params).unwrap_err();
+            let e = s.run(id, &params, &notecraft_engine::Actor::app()).unwrap_err();
             assert_eq!(code(&e), "read_only", "{label} {id}");
             assert_eq!(detail(&e, "reason"), Some("noLock"), "{label} {id}");
             assert!(!e.message.contains('_'), "{label} {id}: the message is words, not a token: {}", e.message);
         }
-        assert!(s.run("workspace.info", &json!({})).is_ok(), "{label}: reads work");
+        assert!(s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app()).is_ok(), "{label}: reads work");
         assert_eq!(tree(&fx.ws), before, "{label}: nothing was written");
     }
 
@@ -977,7 +999,7 @@ fn a_busy_lock_at_open_neither_waits_nor_recovers() {
     s.set_lock_wait(LONG);
 
     let started = Instant::now();
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert!(started.elapsed() < LONG / 2, "the open did not wait for the lock: {:?}", started.elapsed());
     assert_eq!(opened["readOnly"], json!(false));
     assert!(opened.get("readOnlyReason").is_none());
@@ -993,9 +1015,9 @@ fn a_stale_lock_is_reported_once() {
     let fx = move_fixture();
     plant_stale(&fx.ws, DEAD);
     let mut s = bare_session();
-    let first = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let first = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(first["staleLock"], json!(true));
     assert!(!record_left(&fx.ws), "the stale record is cleared");
-    let second = bare_session().run("workspace.open", &path_param(&fx.project)).unwrap();
+    let second = bare_session().run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(second["staleLock"], json!(false));
 }

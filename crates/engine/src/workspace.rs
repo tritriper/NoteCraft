@@ -298,12 +298,12 @@ mod tests {
         let manifest = "{\"format\": \"notecraft-workspace2\", \"id\": \"01JDX3PA00TQ4W8E2R6Y0ZK1MN\", \"name\": \"n\"}";
         let _ = std::fs::write(ws.join("workspace.json"), manifest);
         let mut session = Session::new(Registry::builtin());
-        let opened = session.run("workspace.open", &json!({ "path": dir.to_string_lossy() }));
+        let opened = session.run("workspace.open", &json!({ "path": dir.to_string_lossy() }), &crate::Actor::app());
         assert_eq!(opened.as_ref().map(|v| v["readOnlyReason"].clone()).ok(), Some(json!("newerFormat")));
         assert!(session.read_only());
-        let undo = session.run("edit.undo", &json!({}));
+        let undo = session.run("edit.undo", &json!({}), &crate::Actor::app());
         assert_eq!(undo.as_ref().err().map(|e| e.code), Some(ErrorCode::ReadOnly));
-        assert!(session.run("workspace.info", &json!({})).is_ok());
+        assert!(session.run("workspace.info", &json!({}), &crate::Actor::app()).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

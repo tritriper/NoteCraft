@@ -10,7 +10,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use craft_control::ControlRequest;
-use notecraft_engine::{CmdError, CmdResult, ErrorCode, Session};
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, Session};
 use serde_json::{Value, json};
 
 use crate::app::NotecraftApp;
@@ -63,12 +63,18 @@ impl ControlHost {
         self.channel.is_some()
     }
 
-    /// Runs a command by id: `ui.*` in the window, everything else in the session.
+    /// Runs a command by id for the app itself (its menus, shortcuts and panels).
     pub fn execute(&mut self, id: &str, params: &Value) -> CmdResult {
-        if id.split_once('.').is_some_and(|(area, _)| area == "ui") { self.app.run_command(id, params) } else { self.session.run(id, params) }
+        self.execute_as(id, params, &Actor::app())
     }
 
-    /// One request: the methods of commands.md §9.2, else a command id.
+    /// Runs a command by id for `actor`: `ui.*` in the window, everything else in the session.
+    fn execute_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
+        if id.split_once('.').is_some_and(|(area, _)| area == "ui") { self.app.run_command(id, params) } else { self.session.run(id, params, actor) }
+    }
+
+    /// One request of the control channel (its actor is `control`): the methods of commands.md §9.2,
+    /// else a command id.
     pub fn handle(&mut self, method: &str, params: &Value) -> CmdResult {
         if NOT_IMPLEMENTED.contains(&method) {
             return Err(CmdError::new(ErrorCode::Disabled, format!("{method} is not available yet: it arrives with a later story"))
@@ -86,9 +92,9 @@ impl ControlHost {
                 if !inner.is_object() {
                     return Err(CmdError::invalid(Some("params"), "`params` must be an object"));
                 }
-                self.execute(command, &inner)
+                self.execute_as(command, &inner, &Actor::control())
             }
-            other => self.execute(other, params),
+            other => self.execute_as(other, params, &Actor::control()),
         }
     }
 

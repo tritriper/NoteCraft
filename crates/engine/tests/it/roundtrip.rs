@@ -26,18 +26,18 @@ impl W {
         let project = dir.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let mut s = Session::new(registry());
-        let made = s.run("workspace.create", &path_param(&project)).unwrap();
+        let made = s.run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
         let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
         let ws_id = made["workspace"].as_str().unwrap().to_string();
         W { dir, ws, ws_id, s }
     }
 
     fn ok(&mut self, id: &str, params: Value) -> Value {
-        self.s.run(id, &params).unwrap_or_else(|e| panic!("{id} failed: {e}"))
+        self.s.run(id, &params, &notecraft_engine::Actor::app()).unwrap_or_else(|e| panic!("{id} failed: {e}"))
     }
 
     fn err(&mut self, id: &str, params: Value) -> CmdError {
-        self.s.run(id, &params).expect_err("the command should fail")
+        self.s.run(id, &params, &notecraft_engine::Actor::app()).expect_err("the command should fail")
     }
 
     fn put(&self, rel: &str, bytes: &[u8]) {
@@ -63,7 +63,7 @@ impl W {
     fn reopen(&mut self) -> Value {
         self.ok("workspace.close", json!({}));
         let mut s = Session::new(registry());
-        let r = s.run("workspace.open", &path_param(self.ws.parent().unwrap())).unwrap();
+        let r = s.run("workspace.open", &path_param(self.ws.parent().unwrap()), &notecraft_engine::Actor::app()).unwrap();
         self.s = s;
         r
     }
@@ -275,7 +275,7 @@ fn unreadable_front_matter_is_kept_listed_and_reported() {
     // A workspace without such pages says nothing.
     let clean = W::new();
     let mut s = Session::new(registry());
-    let r = s.run("workspace.open", &path_param(clean.ws.parent().unwrap())).unwrap();
+    let r = s.run("workspace.open", &path_param(clean.ws.parent().unwrap()), &notecraft_engine::Actor::app()).unwrap();
     assert!(r.get("notices").is_none(), "{r}");
 }
 

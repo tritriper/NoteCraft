@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use notecraft_engine::{CmdError, ErrorCode, Handler, Lifecycle, Process, Roots, Session};
+use notecraft_engine::{Actor, CmdError, ErrorCode, Handler, Lifecycle, Process, Roots, Session};
 use serde_json::{Value, json};
 
 use crate::args::{self, APP_HELP, COMMANDS_HELP, MAIN_HELP, MCP_HELP, McpArgs, ParamsSource, Parsed, RUN_HELP, RunArgs, ScriptArgs, Topic, Usage};
@@ -221,6 +221,16 @@ fn new_session(config: &Config, workspace: &str, read_root: Option<&Path>, write
     Ok(session)
 }
 
+/// The environment variable that names the caller of a CLI run (ADR 0009 #12, ADR 0017).
+const ACTOR_ENV: &str = "NOTECRAFT_ACTOR";
+
+/// The actor of every command this process runs: kind `cli`, named by `NOTECRAFT_ACTOR` when it is
+/// set and not empty (the engine strips control characters and bounds the length).
+fn cli_actor() -> Actor {
+    let name = std::env::var_os(ACTOR_ENV).map(|v| v.to_string_lossy().into_owned()).filter(|v| !v.is_empty());
+    Actor::cli(name.as_deref())
+}
+
 fn execute(config: Config, run: &RunArgs) -> Outcome {
     // (b) the params, before anything else is looked at.
     let parsed = match &run.params {
@@ -234,7 +244,7 @@ fn execute(config: Config, run: &RunArgs) -> Outcome {
     };
     // (c) the command must exist; the engine says how it is unknown.
     let Some(spec) = config.registry.get(&run.id).copied() else {
-        return match Session::new(config.registry.clone()).run(&run.id, &params) {
+        return match Session::new(config.registry.clone()).run(&run.id, &params, &cli_actor()) {
             Err(e) if e.code == ErrorCode::UnknownCommand => Outcome::Usage(Usage(e.message)),
             Err(e) => failed(&e),
             Ok(_) => Outcome::Failed(CmdError::new(ErrorCode::Io, "internal error: the command lookup disagrees").to_json()),
@@ -270,15 +280,16 @@ fn execute(config: Config, run: &RunArgs) -> Outcome {
         Err(outcome) => return outcome,
     };
     // (g) the implicit open.
+    let actor = cli_actor();
     let mut warnings = Vec::new();
     if !matches!(spec.run, Handler::Lifecycle(Lifecycle::Create | Lifecycle::Open)) {
-        match session.run("workspace.open", &json!({ "path": run.workspace })) {
+        match session.run("workspace.open", &json!({ "path": run.workspace }), &actor) {
             Ok(opened) => warnings = open_warnings(&opened),
             Err(e) => return failed(&e),
         }
     }
     // (h) the command.
-    match session.run(&run.id, &params) {
+    match session.run(&run.id, &params, &actor) {
         Ok(result) => {
             warnings.extend(notice_lines(&result));
             Outcome::Done { result, warnings }
@@ -385,7 +396,8 @@ fn run_script(config: &Config, script: &ScriptArgs, stdout: &mut dyn Write, stde
         }
         Err(Outcome::Done { .. }) => return EXIT_FAILED,
     };
-    let warnings = match session.run("workspace.open", &json!({ "path": script.workspace })) {
+    let actor = cli_actor();
+    let warnings = match session.run("workspace.open", &json!({ "path": script.workspace }), &actor) {
         Ok(opened) => open_warnings(&opened),
         Err(e) => {
             write_error(stderr, &error_json(&e));
@@ -395,7 +407,7 @@ fn run_script(config: &Config, script: &ScriptArgs, stdout: &mut dyn Write, stde
     let mut warnings = warnings;
     let mut results: Vec<Value> = Vec::with_capacity(steps.len());
     for (i, (id, params)) in steps.iter().enumerate() {
-        match session.run(id, params) {
+        match session.run(id, params, &actor) {
             Ok(result) => {
                 warnings.extend(notice_lines(&result));
                 results.push(result);

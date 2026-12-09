@@ -8,13 +8,14 @@
 //! the 1 MiB line limit, lifecycle, argument checks) is craft-libs `craft-mcp-server`.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use craft_mcp_server::{Effect, Info, Options, Server, Tools, object, string, text_result, tool};
-use notecraft_engine::{CmdError, ErrorCode, Process, Registry, Roots, Session};
+use notecraft_engine::{Actor, CmdError, ErrorCode, Process, Registry, Roots, Session};
 use serde_json::{Map, Value, json};
 
 /// Longest request line the server reads, in bytes.
@@ -54,15 +55,114 @@ pub fn serve(config: ServeConfig, input: impl BufRead, output: impl Write) -> Re
     session.set_process(Process::Mcp);
     session.set_lock_wait(config.lock_wait);
     if let Some(path) = &config.workspace {
-        session.run("workspace.open", &json!({ "path": path })).map_err(ServeError::Setup)?;
+        session.run("workspace.open", &json!({ "path": path }), &Actor::mcp(None)).map_err(ServeError::Setup)?;
     }
     let info = Info { name: "notecraft", title: "NoteCraft", version: env!("CARGO_PKG_VERSION"), max_line: MAX_REQUEST };
-    let mut server = Server::new(info, EngineTools { session }).with_options(Options { strict_request_ids: true, ..Options::default() });
-    server.serve(input, output).map_err(ServeError::Io)
+    let names = Arc::new(Mutex::new(ClientNames::default()));
+    let tools = EngineTools { session, names: Arc::clone(&names) };
+    let mut server = Server::new(info, tools).with_options(Options { strict_request_ids: true, ..Options::default() });
+    server.serve(Sniffer::new(input, names), output).map_err(ServeError::Io)
+}
+
+/// The client names seen so far: the one from `initialize` and the one sent with the current request.
+#[derive(Default)]
+struct ClientNames {
+    initial: Option<String>,
+    request: Option<String>,
+}
+
+impl ClientNames {
+    /// The name of the actor of the call being served: the request's own name, else the one from
+    /// `initialize` (SPEC 5.0.2).
+    fn current(&self) -> Option<String> {
+        self.request.clone().or_else(|| self.initial.clone())
+    }
+
+    /// Notes the names a request line carries. A JSON-RPC batch carries none that count: its
+    /// messages share one line, so a name in one must not be taken for another.
+    fn see(&mut self, line: &[u8]) {
+        let Ok(message) = serde_json::from_slice::<Value>(line) else { return };
+        let Some(method) = message.get("method").and_then(Value::as_str) else {
+            self.request = None;
+            return;
+        };
+        let params = message.get("params");
+        let name_in =
+            |holder: Option<&Value>| holder.and_then(|h| h.get("clientInfo")).and_then(|c| c.get("name")).and_then(Value::as_str).map(str::to_string);
+        if method == "initialize" {
+            self.initial = name_in(params);
+            self.request = None;
+        } else {
+            // The request's own client info: `params.clientInfo` or `params._meta.clientInfo`.
+            self.request = name_in(params).or_else(|| name_in(params.and_then(|p| p.get("_meta"))));
+        }
+    }
+}
+
+/// A reader that hands the request lines to the protocol layer unchanged and notes, on the way, who
+/// the client says it is (the layer does not pass `clientInfo` on to the tools).
+struct Sniffer<R> {
+    inner: R,
+    line: Vec<u8>,
+    too_long: bool,
+    names: Arc<Mutex<ClientNames>>,
+}
+
+impl<R: BufRead> Sniffer<R> {
+    fn new(inner: R, names: Arc<Mutex<ClientNames>>) -> Sniffer<R> {
+        Sniffer { inner, line: Vec::new(), too_long: false, names }
+    }
+}
+
+impl<R: BufRead> Read for Sniffer<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = {
+            let available = self.fill_buf()?;
+            let n = available.len().min(buf.len());
+            if let (Some(to), Some(from)) = (buf.get_mut(..n), available.get(..n)) {
+                to.copy_from_slice(from);
+            }
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Sniffer<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        let Sniffer { inner, line, too_long, names } = self;
+        if let Ok(available) = inner.fill_buf() {
+            for piece in available.get(..amount.min(available.len())).unwrap_or_default().split_inclusive(|b| *b == b'\n') {
+                let end = piece.last() == Some(&b'\n');
+                if !*too_long {
+                    if line.len() + piece.len() > MAX_REQUEST {
+                        *too_long = true;
+                        line.clear();
+                    } else {
+                        line.extend_from_slice(piece);
+                    }
+                }
+                if end {
+                    if !*too_long && let Ok(mut n) = names.lock() {
+                        n.see(line);
+                    }
+                    line.clear();
+                    *too_long = false;
+                }
+            }
+        }
+        inner.consume(amount);
+    }
 }
 
 struct EngineTools {
     session: Session,
+    names: Arc<Mutex<ClientNames>>,
 }
 
 const INSTRUCTIONS: &str = "NoteCraft: pages, databases and tasks in a folder. list_commands shows every command with its \
@@ -119,7 +219,10 @@ impl Tools for EngineTools {
 
     fn call(&mut self, name: &str, args: &Value) -> Value {
         let session = &mut self.session;
-        match catch_unwind(AssertUnwindSafe(|| dispatch(session, name, args))) {
+        // One actor for the whole call, a batch included.
+        let who = self.names.lock().ok().and_then(|n| n.current());
+        let actor = Actor::mcp(who.as_deref());
+        match catch_unwind(AssertUnwindSafe(|| dispatch(session, name, args, &actor))) {
             Ok(Ok(value)) => ok(&value, summary(name, args)),
             Ok(Err(error)) => failure(&error),
             Err(_) => failure(&CmdError::internal()),
@@ -139,7 +242,7 @@ fn clip(text: &str) -> String {
     text.chars().take(200).collect()
 }
 
-fn dispatch(session: &mut Session, name: &str, args: &Value) -> Result<Value, CmdError> {
+fn dispatch(session: &mut Session, name: &str, args: &Value, actor: &Actor) -> Result<Value, CmdError> {
     match name {
         "list_commands" => {
             let needle = args.get("query").and_then(Value::as_str).map(str::to_lowercase).unwrap_or_default();
@@ -154,7 +257,7 @@ fn dispatch(session: &mut Session, name: &str, args: &Value) -> Result<Value, Cm
         }
         "execute" => {
             let (id, params) = command_of(args, None)?;
-            session.run(&id, &params)
+            session.run(&id, &params, actor)
         }
         "batch" => {
             let items =
@@ -163,7 +266,7 @@ fn dispatch(session: &mut Session, name: &str, args: &Value) -> Result<Value, Cm
                 return Err(CmdError::invalid(Some("commands"), format!("a batch has at most {MAX_BATCH} commands")));
             }
             let commands = items.iter().enumerate().map(|(i, item)| command_of(item, Some(i))).collect::<Result<Vec<_>, _>>()?;
-            Ok(json!({ "results": session.batch(&commands)? }))
+            Ok(json!({ "results": session.batch(&commands, actor)? }))
         }
         _ => Err(CmdError::new(ErrorCode::UnknownCommand, "unknown tool")),
     }

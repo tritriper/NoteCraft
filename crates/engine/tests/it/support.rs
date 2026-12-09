@@ -231,6 +231,11 @@ fn read_file(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "content": bytes.map(|b| String::from_utf8_lossy(&b).into_owned()) }))
 }
 
+/// The actor of the call, as the handler sees it.
+fn whoami(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    Ok(ctx.actor().to_json())
+}
+
 fn panics(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     ctx.write("panicked.md", b"half");
     panic!("deliberate panic in a test command");
@@ -336,6 +341,17 @@ pub fn registry() -> Registry {
     })
     .unwrap();
     r.register(CommandSpec {
+        id: "test.whoami",
+        label: "Who am I",
+        location: "Test › Who am I",
+        shortcut: None,
+        params: ParamsSchema::NONE,
+        mutates: false,
+        enabled: never_disabled,
+        run: Handler::Apply(whoami),
+    })
+    .unwrap();
+    r.register(CommandSpec {
         id: "test.panics",
         label: "Panics",
         location: "Test › Panics",
@@ -365,7 +381,7 @@ pub fn writes(files: &[(&str, &str)]) -> Value {
 
 /// Runs `test.writeFiles` and expects success.
 pub fn write_ok(s: &mut Session, files: &[(&str, &str)]) {
-    s.run("test.writeFiles", &writes(files)).unwrap();
+    s.run("test.writeFiles", &writes(files), &notecraft_engine::Actor::app()).unwrap();
 }
 
 pub fn code(e: &CmdError) -> &'static str {
@@ -377,7 +393,7 @@ pub fn detail<'a>(e: &'a CmdError, key: &str) -> Option<&'a str> {
 }
 
 pub fn read_via_command(s: &mut Session, path: &str) -> Value {
-    s.run("test.readFile", &json!({ "path": path })).unwrap()["content"].clone()
+    s.run("test.readFile", &json!({ "path": path }), &notecraft_engine::Actor::app()).unwrap()["content"].clone()
 }
 
 // ---- US-L0-03: workspace fixtures ----

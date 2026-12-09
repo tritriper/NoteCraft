@@ -85,11 +85,11 @@ fn ui_ran(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
 #[test]
 fn an_unregistered_ui_command_is_disabled_and_other_unknown_ids_are_unknown() {
     let mut s = bare_session();
-    let e = s.run("ui.screenshot", &json!({})).unwrap_err();
+    let e = s.run("ui.screenshot", &json!({}), &notecraft_engine::Actor::app()).unwrap_err();
     assert_eq!(code(&e), "disabled");
     assert_eq!(detail(&e, "reason"), Some("headless"));
     for id in ["nosuch.x", "uix.screenshot", "UI.screenshot", "ui", "xui.y", ""] {
-        let e = s.run(id, &json!({})).unwrap_err();
+        let e = s.run(id, &json!({}), &notecraft_engine::Actor::app()).unwrap_err();
         assert_eq!(code(&e), "unknown_command", "{id:?}");
     }
     // A registered `ui.*` command is found first and runs.
@@ -97,6 +97,6 @@ fn an_unregistered_ui_command_is_disabled_and_other_unknown_ids_are_unknown() {
     r.register(CommandSpec { run: Handler::Apply(ui_ran), ..spec("ui.test") }).unwrap();
     let dir = TempDir::new();
     let mut s = Session::new(r);
-    s.run("workspace.create", &path_param(dir.path())).unwrap();
-    assert_eq!(s.run("ui.test", &json!({})).unwrap(), json!({ "ran": true }));
+    s.run("workspace.create", &path_param(dir.path()), &notecraft_engine::Actor::app()).unwrap();
+    assert_eq!(s.run("ui.test", &json!({}), &notecraft_engine::Actor::app()).unwrap(), json!({ "ran": true }));
 }

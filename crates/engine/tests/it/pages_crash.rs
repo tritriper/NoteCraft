@@ -16,15 +16,15 @@ fn base() -> (Fixture, String) {
     let project = dir.path().join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let mut s = bare_session();
-    let made = s.run("workspace.create", &path_param(&project)).unwrap();
+    let made = s.run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
     let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
-    let mut create = |p: Value| s.run("page.create", &p).unwrap()["page"].as_str().unwrap().to_string();
+    let mut create = |p: Value| s.run("page.create", &p, &notecraft_engine::Actor::app()).unwrap()["page"].as_str().unwrap().to_string();
     create(json!({ "title": "Live" }));
     let doomed = create(json!({ "title": "Doomed" }));
     let kid = create(json!({ "title": "Kid", "parent": doomed }));
     create(json!({ "title": "Kid two", "parent": doomed }));
     create(json!({ "title": "Grandchild", "parent": kid }));
-    s.run("page.trash", &json!({ "page": doomed })).unwrap();
+    s.run("page.trash", &json!({ "page": doomed }), &notecraft_engine::Actor::app()).unwrap();
     drop(s);
     (Fixture { dir, project, ws }, doomed)
 }
@@ -32,7 +32,7 @@ fn base() -> (Fixture, String) {
 fn run_with_crash(base: &Fixture, id: &str, params: &Value, k: usize) -> (Fixture, Vec<(Op, String)>) {
     let fx = clone_fixture(base);
     let (mut s, ctl) = crash_session(&fx, k);
-    let _ = s.run(id, params);
+    let _ = s.run(id, params, &notecraft_engine::Actor::app());
     let log = ctl.ops();
     (fx, log)
 }
@@ -84,7 +84,7 @@ fn move_base() -> Fixture {
     let project = dir.path().join("proj");
     std::fs::create_dir_all(&project).unwrap();
     let mut s = bare_session();
-    let made = s.run("workspace.create", &path_param(&project)).unwrap();
+    let made = s.run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
     let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
     drop(s);
     let put = |rel: &str, text: String| {

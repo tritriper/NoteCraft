@@ -101,3 +101,5 @@ Agent-specific processes, in-app conflict resolution and the server edition (sev
 login, web UI) are backlog, not gaps of v1.
 
 - **Gate 2.1 follow-ups (fix/gate-2-1):** `crates/store/src/count.rs` (item count) still finds `trashed` with its own front matter scan: it does not yet know that `trashed: false`, `null`, `~` or empty means not trashed, nor the divider rule of file-format §4.0 (outside the crates of that fix; to align with the engine's reader or, better, to share one in `md`).
+
+- **Actor (fix/l0-10-actor, ADR 0017):** every `Session::run` call carries an actor, kept in the undo step and the journal and never in an item file. Missing: the change feed that reads it (AT-L1-13-f); the exact place of the per-request client info in MCP revision 2026-07-28 (the server reads `params.clientInfo` and `params._meta.clientInfo`, then `initialize`); a journal is written only for commits of two or more files, so a single-file commit has its actor in the undo step only.

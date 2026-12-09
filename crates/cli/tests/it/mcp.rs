@@ -50,6 +50,11 @@ impl Client {
 
     /// The shipped binary: `notecraft mcp --automation-read-root R --automation-write-root W [--workspace P]`.
     fn binary(root: &Path, workspace: Option<&Path>) -> Client {
+        Client::binary_as(root, workspace, "it")
+    }
+
+    /// [`Client::binary`] for a client that names itself `name` at `initialize`.
+    fn binary_as(root: &Path, workspace: Option<&Path>, name: &str) -> Client {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_notecraft"));
         cmd.arg("mcp").arg("--automation-read-root").arg(root).arg("--automation-write-root").arg(root);
         if let Some(w) = workspace {
@@ -57,12 +62,17 @@ impl Client {
         }
         let child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
         let mut c = Client::attach(child);
-        c.handshake();
+        c.handshake_as(name);
         c
     }
 
     /// The server with the fixture commands, on `project`, waiting `wait` for another writer.
     fn fixture(root: &Path, project: &Path, wait: Duration) -> Client {
+        Client::fixture_as(root, project, wait, "it")
+    }
+
+    /// [`Client::fixture`] for a client that names itself `name` at `initialize`.
+    fn fixture_as(root: &Path, project: &Path, wait: Duration, name: &str) -> Client {
         let argv: Vec<String> =
             ["mcp", "--automation-read-root", path_str(root), "--automation-write-root", path_str(root), "--workspace", path_str(project)]
                 .iter()
@@ -78,13 +88,13 @@ impl Client {
             .spawn()
             .unwrap();
         let mut c = Client::attach(child);
-        c.handshake();
+        c.handshake_as(name);
         c
     }
 
-    fn handshake(&mut self) {
+    fn handshake_as(&mut self, name: &str) {
         let init = self
-            .request("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "it", "version": "0" } }));
+            .request("initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": name, "version": "0" } }));
         assert!(init.get("result").is_some(), "{init}");
         self.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
     }
@@ -506,7 +516,9 @@ fn at_l1_01_f_mcp_execute_page_create_writes_the_file_and_returns_the_page_id() 
     let root = s.dir("root");
     let p = root.join("proj");
     std::fs::create_dir_all(&p).unwrap();
-    notecraft_engine::Session::new(notecraft_engine::Registry::builtin()).run("workspace.create", &json!({ "path": path_str(&p) })).unwrap();
+    notecraft_engine::Session::new(notecraft_engine::Registry::builtin())
+        .run("workspace.create", &json!({ "path": path_str(&p) }), &notecraft_engine::Actor::app())
+        .unwrap();
     let cli = bin(&run_args("page.create", &json!({ "title": "Via CLI" }), &p));
     assert_eq!(cli.code, 0, "{}", cli.stderr_text());
     let mut c = Client::binary(&root, Some(&p));
@@ -530,4 +542,61 @@ fn at_l1_01_f_mcp_execute_page_create_writes_the_file_and_returns_the_page_id() 
     let bad = c.execute("page.restore", json!({ "page": id }));
     assert!(is_error(&bad));
     assert_eq!(structured(&bad)["code"], json!("not_found"));
+}
+
+// AT-L0-10-d (MCP half): the actor is `{kind: "mcp", name}` with the client's name from `initialize`,
+// or the name sent with a request when it carries one; a batch has one actor for all its commands.
+#[test]
+fn the_mcp_actor_is_the_client_name_and_a_request_can_name_its_own() {
+    let s = Scratch::new();
+    let root = s.dir("root");
+    let project = workspace(&s, "root/proj");
+    let mut c = Client::fixture_as(&root, &project, LONG, "agent-x");
+    let r = c.execute("test.whoami", json!({}));
+    assert_eq!(structured(&r), &json!({ "kind": "mcp", "name": "agent-x" }), "{r}");
+
+    // A name sent with the request wins for that request only.
+    let reply = c.request(
+        "tools/call",
+        json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "_meta": { "clientInfo": { "name": "agent-y", "version": "1" } } }),
+    );
+    assert_eq!(structured(&reply["result"]), &json!({ "kind": "mcp", "name": "agent-y" }), "{reply}");
+    let again = c.execute("test.whoami", json!({}));
+    assert_eq!(structured(&again)["name"], json!("agent-x"));
+
+    let commands = json!([{ "command": "test.whoami" }, { "command": "test.whoami" }]);
+    let done = c.tool("batch", json!({ "commands": commands }));
+    let results = structured(&done)["results"].as_array().unwrap().clone();
+    assert!(results.len() == 2 && results.iter().all(|r| r == &json!({ "kind": "mcp", "name": "agent-x" })), "{done}");
+}
+
+// AT-L0-10-d: a client that names no one, or a hostile name, still gets a clean actor.
+#[test]
+fn an_mcp_client_without_a_usable_name_is_an_actor_without_a_name() {
+    let s = Scratch::new();
+    let root = s.dir("root");
+    let project = workspace(&s, "root/proj");
+    let mut c = Client::fixture_as(&root, &project, LONG, "");
+    assert_eq!(structured(&c.execute("test.whoami", json!({}))), &json!({ "kind": "mcp" }));
+    let mut c = Client::fixture_as(&root, &project, LONG, &format!("x\u{7}y{}", "é".repeat(400)));
+    let name = structured(&c.execute("test.whoami", json!({})))["name"].as_str().unwrap().to_string();
+    assert!(name.starts_with("xy") && name.len() <= 256 && !name.chars().any(char::is_control));
+}
+
+// AT-L0-10-d: A3, with the shipped binary and real writes.
+#[test]
+fn an_mcp_write_by_an_actor_leaves_its_name_out_of_every_item_file() {
+    let s = Scratch::new();
+    let root = s.dir("root");
+    let p = workspace(&s, "root/proj");
+    let mut c = Client::binary_as(&root, Some(&p), "agent-x");
+    let made = c.execute("page.create", json!({ "title": "Via MCP" }));
+    assert!(!is_error(&made), "{made}");
+    let batch = c.tool(
+        "batch",
+        json!({ "commands": [{ "command": "page.create", "params": { "title": "B1" } }, { "command": "page.create", "params": { "title": "B2" } }] }),
+    );
+    assert!(!is_error(&batch), "{batch}");
+    assert!(crate::actor::items_contain(&p, "B2"), "the pages were written");
+    assert!(!crate::actor::items_contain(&p, "agent-x") && !crate::actor::items_contain(&p, "actor"));
 }

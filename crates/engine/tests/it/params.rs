@@ -16,7 +16,7 @@ fn after_one_write() -> (TempDir, Session) {
 fn assert_rejected(params: Value, field: Option<&str>) {
     let (dir, mut s) = after_one_write();
     let snap = snapshot(&dir);
-    let e = s.run("test.writeFiles", &params).unwrap_err();
+    let e = s.run("test.writeFiles", &params, &notecraft_engine::Actor::app()).unwrap_err();
     assert_eq!(code(&e), "invalid_params", "{params}");
     if let Some(f) = field {
         assert_eq!(detail(&e, "field"), Some(f), "{params}");
@@ -25,7 +25,7 @@ fn assert_rejected(params: Value, field: Option<&str>) {
     assert!(s.can_undo());
     assert!(!s.can_redo());
     // The earlier command is still the one undone.
-    let undone = s.run("edit.undo", &json!({})).unwrap();
+    let undone = s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(undone, json!({ "undone": "test.writeFiles" }));
     assert!(dir.get("a.md").is_none());
 }
@@ -77,7 +77,7 @@ fn at_l0_02_b_a_command_without_params_refuses_unknown_fields() {
     let dir = TempDir::new();
     let mut s = session(&dir);
     write_ok(&mut s, &[("a.md", "v1")]);
-    let e = s.run("edit.undo", &json!({ "steps": 2 })).unwrap_err();
+    let e = s.run("edit.undo", &json!({ "steps": 2 }), &notecraft_engine::Actor::app()).unwrap_err();
     assert_eq!(code(&e), "invalid_params");
     assert_eq!(detail(&e, "field"), Some("steps"));
     assert!(s.can_undo());
@@ -90,7 +90,7 @@ fn at_l0_02_c_unknown_id_is_unknown_command() {
     let (dir, mut s) = after_one_write();
     let snap = snapshot(&dir);
     for id in ["nope.nothing", ""] {
-        let e = s.run(id, &json!({})).unwrap_err();
+        let e = s.run(id, &json!({}), &notecraft_engine::Actor::app()).unwrap_err();
         assert_eq!(code(&e), "unknown_command", "{id:?}");
     }
     assert_eq!(snapshot(&dir), snap);
@@ -132,10 +132,10 @@ fn max_len_is_counted_in_characters_as_the_listed_schema_says() {
     for ch in ['é', '日', '😀'] {
         let at_limit: String = std::iter::repeat_n(ch, limit).collect();
         assert!(at_limit.len() > limit);
-        s.run("test.shortText", &json!({ "text": at_limit })).unwrap();
+        s.run("test.shortText", &json!({ "text": at_limit }), &notecraft_engine::Actor::app()).unwrap();
 
         let over: String = std::iter::repeat_n(ch, limit + 1).collect();
-        let e = s.run("test.shortText", &json!({ "text": over })).unwrap_err();
+        let e = s.run("test.shortText", &json!({ "text": over }), &notecraft_engine::Actor::app()).unwrap_err();
         assert_eq!(code(&e), "invalid_params");
         assert_eq!(detail(&e, "field"), Some("text"));
     }

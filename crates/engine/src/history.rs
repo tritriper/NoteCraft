@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 
+use notecraft_store::Actor;
+
 /// The most steps kept; the oldest are dropped first.
 pub const UNDO_LIMIT: usize = 1000;
 
@@ -17,7 +19,15 @@ pub(crate) struct Change {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Step {
     pub command: String,
+    pub actor: Actor,
     pub changes: Vec<Change>,
+}
+
+/// What `Session::history` shows of an undo step: its command and who made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub command: String,
+    pub actor: Actor,
 }
 
 #[derive(Debug, Default)]
@@ -63,7 +73,7 @@ mod tests {
     use super::*;
 
     fn step(n: usize) -> Step {
-        Step { command: "x.y".into(), changes: vec![Change { path: format!("{n}"), before: None, after: Some(vec![1]) }] }
+        Step { command: "x.y".into(), actor: Actor::app(), changes: vec![Change { path: format!("{n}"), before: None, after: Some(vec![1]) }] }
     }
 
     #[test]
@@ -72,7 +82,7 @@ mod tests {
         h.push(step(1));
         h.undone();
         assert_eq!(h.redo.len(), 1);
-        h.push(Step { command: "x.y".into(), changes: vec![] });
+        h.push(Step { command: "x.y".into(), actor: Actor::app(), changes: vec![] });
         assert_eq!(h.redo.len(), 1);
         h.push(step(2));
         assert!(h.redo.is_empty());

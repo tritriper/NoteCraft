@@ -81,7 +81,7 @@ fn intruder(project: &Path, stop: &Arc<AtomicBool>, got_in: &Arc<AtomicUsize>, t
 fn a_foreign_writer_never_gets_the_lock_between_two_commands_of_a_batch() {
     let fx = move_fixture();
     let mut s = Session::new(marked_registry());
-    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     s.set_lock_wait(Duration::from_secs(60));
     let stop = Arc::new(AtomicBool::new(false));
     let (got_in, tries) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
@@ -92,7 +92,7 @@ fn a_foreign_writer_never_gets_the_lock_between_two_commands_of_a_batch() {
         commands.push(item(&format!("pages/batch{i}.md"), "x"));
     }
     commands.push(("test.leave".to_string(), json!({})));
-    let outcome = s.batch(&commands);
+    let outcome = s.batch(&commands, &notecraft_engine::Actor::app());
     INSIDE.store(false, Ordering::SeqCst);
     stop.store(true, Ordering::SeqCst);
     thread.join().unwrap();
@@ -112,7 +112,7 @@ fn a_batch_that_fails_at_a_later_command_writes_nothing_and_names_the_index() {
         [("a reserved path", ("test.writeFiles".to_string(), writes(&[(".local/evil", "x")]))), ("a panic", ("test.panics".to_string(), json!({})))];
     for (label, bad) in failing {
         let commands = vec![item("pages/a.md", "A"), item("pages/old/p0.md", "changed"), item("pages/c.md", "C"), bad.clone()];
-        let e = s.batch(&commands).unwrap_err();
+        let e = s.batch(&commands, &notecraft_engine::Actor::app()).unwrap_err();
         assert_eq!(e.details.get("failedIndex"), Some(&json!(3)), "{label}: {e:?}");
         assert_eq!(e.details.get("index"), Some(&json!(3)), "{label}");
         assert_eq!(e.details.get("command"), Some(&json!(bad.0)), "{label}");
@@ -120,9 +120,9 @@ fn a_batch_that_fails_at_a_later_command_writes_nothing_and_names_the_index() {
         assert_eq!(journal_files(&fx.ws), journals, "{label}: no journal is left");
         assert!(!s.can_undo(), "{label}: no undo step");
         // The session's memory is as before: it still edits what the batch had touched.
-        s.run("test.writeFiles", &writes(&[("pages/old/p0.md", "after")])).unwrap();
+        s.run("test.writeFiles", &writes(&[("pages/old/p0.md", "after")]), &notecraft_engine::Actor::app()).unwrap();
         assert_eq!(read_via_command(&mut s, "pages/old/p0.md"), json!("after"), "{label}");
-        s.run("edit.undo", &json!({})).unwrap();
+        s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
         assert_eq!(tree_hash(&fx.ws), hash, "{label}");
         assert!(!s.can_undo(), "{label}");
     }
@@ -137,7 +137,7 @@ fn a_later_command_of_a_batch_sees_what_an_earlier_one_staged() {
         ("test.appendLine".to_string(), json!({ "path": "pages/n.md", "line": "two" })),
         ("test.appendLine".to_string(), json!({ "path": "pages/n.md", "line": "three" })),
     ];
-    s.batch(&commands).unwrap();
+    s.batch(&commands, &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(std::fs::read_to_string(fx.ws.join("pages/n.md")).unwrap(), "two\nthree\n");
 }
 
@@ -147,7 +147,7 @@ fn a_successful_batch_is_one_journal_and_one_undo_step_that_takes_back_everythin
     let hash = tree_hash(&fx.ws);
     let (mut s, log) = flaky_session(&fx, &[], true);
     let commands = vec![item("pages/a.md", "A"), item("pages/b.md", "B"), item("pages/old/p0.md", "changed"), item("pages/a.md", "A2")];
-    s.batch(&commands).unwrap();
+    s.batch(&commands, &notecraft_engine::Actor::app()).unwrap();
     assert_ne!(tree_hash(&fx.ws), hash);
     let journal_writes = {
         let log: &Mutex<Vec<(Op, String)>> = &log;
@@ -156,10 +156,10 @@ fn a_successful_batch_is_one_journal_and_one_undo_step_that_takes_back_everythin
     };
     assert_eq!(journal_writes, 1, "one journal for the whole batch");
 
-    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(tree_hash(&fx.ws), hash, "one undo took back every command");
     assert!(!s.can_undo(), "the batch was one step");
-    s.run("edit.redo", &json!({})).unwrap();
+    s.run("edit.redo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(std::fs::read_to_string(fx.ws.join("pages/a.md")).unwrap(), "A2");
 }
 
@@ -171,11 +171,11 @@ fn a_batch_refused_by_a_foreign_lock_runs_nothing() {
     let ws = Workspace::open(&Project::new(&fx.project), OpenMode::ReadWrite).unwrap();
     let guard = ws.lock(&other_writer(), Duration::from_secs(60)).unwrap();
     let hash = tree_hash(&fx.ws);
-    let e = s.batch(&[item("pages/a.md", "A"), item("pages/b.md", "B")]).unwrap_err();
+    let e = s.batch(&[item("pages/a.md", "A"), item("pages/b.md", "B")], &notecraft_engine::Actor::app()).unwrap_err();
     assert_eq!(code(&e), "disabled", "{e:?}");
     assert_eq!(detail(&e, "reason"), Some("locked"), "{e:?}");
     assert_eq!(tree_hash(&fx.ws), hash);
     drop(guard);
     assert!(!s.can_undo());
-    s.batch(&[item("pages/a.md", "A")]).unwrap();
+    s.batch(&[item("pages/a.md", "A")], &notecraft_engine::Actor::app()).unwrap();
 }

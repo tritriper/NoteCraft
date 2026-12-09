@@ -100,7 +100,7 @@ fn commit(ws: &Workspace, m: &mut Metrics) -> Result<(), String> {
         staged.push((temp, path, after));
     }
     let txid = "0BENCH00000000000000000TX".to_owned();
-    let journal = Journal { txid: txid.clone(), command: "bench.commit".to_owned(), ops }.to_bytes();
+    let journal = Journal { txid: txid.clone(), command: "bench.commit".to_owned(), actor: None, ops }.to_bytes();
     let journal_file = root.join(journal_path(&txid));
     if let Some(parent) = journal_file.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;

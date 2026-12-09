@@ -222,16 +222,22 @@ fn hold_handler(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     append(ctx, "pages/log.md", &text(p, "line"))
 }
 
+/// The actor of the call, as the handler sees it.
+fn whoami(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    Ok(ctx.actor().to_json())
+}
+
 fn fixture(id: &'static str, fields: &'static [Field], run: Handler) -> CommandSpec {
     CommandSpec { id, label: "Test fixture", location: "Test › Fixture", shortcut: None, params: ParamsSchema(fields), mutates: true, enabled, run }
 }
 
-/// The builtin registry plus `test.write`, `test.appendLine` and `test.hold`.
+/// The builtin registry plus `test.write`, `test.appendLine`, `test.hold` and `test.whoami`.
 pub fn fixtures() -> Registry {
     let mut r = Registry::builtin();
     r.register(fixture("test.write", &WRITE_FIELDS, Handler::Apply(write_handler))).unwrap();
     r.register(fixture("test.appendLine", &APPEND_FIELDS, Handler::Apply(append_handler))).unwrap();
     r.register(fixture("test.hold", &HOLD_FIELDS, Handler::Apply(hold_handler))).unwrap();
+    r.register(CommandSpec { mutates: false, ..fixture("test.whoami", &[], Handler::Apply(whoami)) }).unwrap();
     r
 }
 
@@ -240,7 +246,7 @@ pub fn fixtures() -> Registry {
 /// A project folder `name` below the scratch folder with a workspace in it (made by the engine).
 pub fn workspace(s: &Scratch, name: &str) -> PathBuf {
     let p = s.dir(name);
-    Session::new(Registry::builtin()).run("workspace.create", &json!({ "path": path_str(&p) })).unwrap();
+    Session::new(Registry::builtin()).run("workspace.create", &json!({ "path": path_str(&p) }), &notecraft_engine::Actor::app()).unwrap();
     p
 }
 
@@ -407,6 +413,11 @@ pub fn invoke(id: &str, params: &Value, ws: &Path) -> Vec<String> {
 
 /// Re-runs this test binary as a child that performs `runs` in order, each with `lock_wait`.
 pub fn spawn_child(s: &Scratch, tag: &str, runs: &[Vec<String>], lock_wait: Duration) -> ChildGuard {
+    spawn_child_env(s, tag, runs, lock_wait, &[])
+}
+
+/// [`spawn_child`] with extra environment variables for the child.
+pub fn spawn_child_env(s: &Scratch, tag: &str, runs: &[Vec<String>], lock_wait: Duration, env: &[(&str, &str)]) -> ChildGuard {
     let out = s.path().join(format!("{tag}.out"));
     let err = s.path().join(format!("{tag}.err"));
     let child = Command::new(std::env::current_exe().unwrap())
@@ -415,10 +426,16 @@ pub fn spawn_child(s: &Scratch, tag: &str, runs: &[Vec<String>], lock_wait: Dura
         .env(WAIT_ENV, lock_wait.as_millis().to_string())
         .env(OUT_ENV, &out)
         .env(ERR_ENV, &err)
+        .envs(env.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
     ChildGuard { child, err }
+}
+
+/// The stdout a child of [`spawn_child`] with this `tag` wrote, once it has exited.
+pub fn child_stdout(s: &Scratch, tag: &str) -> String {
+    std::fs::read_to_string(s.path().join(format!("{tag}.out"))).unwrap_or_default()
 }

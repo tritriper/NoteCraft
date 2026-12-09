@@ -20,13 +20,13 @@ impl W {
         let project = dir.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let mut s = Session::new(registry());
-        let made = s.run("workspace.create", &path_param(&project)).unwrap();
+        let made = s.run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
         let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
         W { _dir: dir, ws, s }
     }
 
     fn ok(&mut self, id: &str, params: Value) -> Value {
-        self.s.run(id, &params).unwrap_or_else(|e| panic!("{id} failed: {e}"))
+        self.s.run(id, &params, &notecraft_engine::Actor::app()).unwrap_or_else(|e| panic!("{id} failed: {e}"))
     }
 
     fn create(&mut self, params: Value) -> (String, String) {
