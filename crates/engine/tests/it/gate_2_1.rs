@@ -36,14 +36,14 @@ impl W {
         let project = dir.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let mut s = Session::new(registry());
-        let made = s.run("workspace.create", &path_param(&project)).unwrap();
+        let made = s.run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
         let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
         let ws_id = made["workspace"].as_str().unwrap().to_string();
         W { _dir: dir, project, ws, ws_id, s }
     }
 
     fn ok(&mut self, id: &str, params: Value) -> Value {
-        self.s.run(id, &params).unwrap_or_else(|e| panic!("{id} {params} failed: {e}"))
+        self.s.run(id, &params, &notecraft_engine::Actor::app()).unwrap_or_else(|e| panic!("{id} {params} failed: {e}"))
     }
 
     fn put(&self, rel: &str, text: &str) {
@@ -63,7 +63,7 @@ impl W {
     fn reopen(&mut self) -> Value {
         self.ok("workspace.close", json!({}));
         let mut s = Session::new(registry());
-        let r = s.run("workspace.open", &path_param(&self.project)).unwrap();
+        let r = s.run("workspace.open", &path_param(&self.project), &notecraft_engine::Actor::app()).unwrap();
         self.s = s;
         r
     }

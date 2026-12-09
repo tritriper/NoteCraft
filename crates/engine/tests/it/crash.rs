@@ -265,7 +265,7 @@ pub fn move_fixture() -> Fixture {
     let dir = TempDir::new();
     let project = dir.path().join("proj");
     std::fs::create_dir_all(&project).unwrap();
-    let made = bare_session().run("workspace.create", &path_param(&project)).unwrap();
+    let made = bare_session().run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
     let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
     for i in 0..5 {
         dir.put(&format!("proj/notecraft/pages/old/p{i}.md"), &page_body(i));
@@ -421,7 +421,7 @@ pub fn flaky_session(fx: &Fixture, fail: &[usize], journaled: bool) -> (Session,
 /// `workspace.open` of the fixture in a new bare session.
 pub fn reopen(fx: &Fixture) -> (Session, Value) {
     let mut s = bare_session();
-    let r = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let r = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     (s, r)
 }
 
@@ -450,7 +450,7 @@ pub fn reference() -> Reference {
     let before = content(&base.ws);
     let fx = clone_fixture(&base);
     let (mut s, ctl) = crash_session(&fx, usize::MAX);
-    s.run("test.writeFiles", &move_params(5)).unwrap();
+    s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).unwrap();
     let after = content(&fx.ws);
     let log = ctl.ops();
     let h = journal_position(&log, Op::Write, 0).expect("a 12-file commit through a journaled port writes a journal");
@@ -468,7 +468,7 @@ pub fn crash_run(r: &Reference, k: usize) -> (Fixture, CmdResult) {
     let fx = clone_fixture(&r.base);
     let result = {
         let (mut s, _ctl) = crash_session(&fx, k);
-        s.run("test.writeFiles", &move_params(5))
+        s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app())
     };
     (fx, result)
 }

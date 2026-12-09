@@ -2,7 +2,8 @@
 //! `journal_path` (ADR 0008 #7).
 
 use notecraft_store::{
-    CorruptReason, JOURNAL_DIR, JOURNAL_FAMILY, Journal, JournalError, JournalOp, ManifestError, OpKind, RelPath, digest, is_reserved, journal_path,
+    Actor, CorruptReason, JOURNAL_DIR, JOURNAL_FAMILY, Journal, JournalError, JournalOp, ManifestError, OpKind, RelPath, digest, is_reserved,
+    journal_path,
 };
 
 fn rel(s: &str) -> RelPath {
@@ -55,6 +56,7 @@ fn sample() -> Journal {
     Journal {
         txid: TXID.to_string(),
         command: "page.move".to_string(),
+        actor: None,
         ops: vec![
             JournalOp { path: rel("pages/a.md"), kind: OpKind::Delete, before: Some(digest(b"a")), after: None },
             JournalOp {
@@ -280,4 +282,38 @@ fn journal_paths_are_reserved_valid_and_distinct() {
     }
     // Ids sort by time, so file names sort in transaction order (recovery relies on it).
     assert!(paths[0] < paths[1] && paths[1] < paths[2]);
+}
+
+// AT-L0-10-d (store part): the journal records who made the call; replay never needs it.
+#[test]
+fn journal_keeps_the_actor_and_old_journals_still_parse() {
+    let mut j = sample();
+    j.actor = Some(Actor::cli(Some("bot")));
+    let bytes = j.to_bytes();
+    let text = String::from_utf8(bytes.clone()).unwrap();
+    assert!(text.contains("\"actor\"") && text.contains("\"bot\""), "{text}");
+    assert_eq!(Journal::parse(&bytes).unwrap(), j);
+
+    // Without an actor the key is absent, and a journal without the key parses with `None`.
+    let plain = sample().to_bytes();
+    assert!(!String::from_utf8(plain.clone()).unwrap().contains("actor"));
+    assert_eq!(Journal::parse(&plain).unwrap().actor, None);
+
+    // A damaged actor never makes the journal unreadable: recovery must still replay it.
+    for bad in ["1", "\"cli\"", "{\"kind\": \"robot\"}", "{\"kind\": \"cli\", \"name\": 7}", "{}"] {
+        let text = format!("{{\"format\": \"{}\", \"txid\": \"{TXID}\", \"command\": \"c\", \"actor\": {bad}, \"ops\": [{}]}}", tag(), good_write());
+        let parsed = Journal::parse(text.as_bytes()).unwrap();
+        assert_eq!(parsed.actor, None, "{bad}");
+        assert_eq!(parsed.ops.len(), 1);
+    }
+}
+
+#[test]
+fn actor_json_shape_name_is_optional_clean_and_bounded() {
+    assert_eq!(Actor::cli(Some("bot")).to_json(), serde_json::json!({ "kind": "cli", "name": "bot" }));
+    assert_eq!(Actor::app().to_json(), serde_json::json!({ "kind": "app" }));
+    let hostile = format!("a\u{0}b\u{1b}[31m\n{}", "é".repeat(400));
+    let name = Actor::mcp(Some(&hostile)).name().map(str::to_string).unwrap();
+    assert!(name.len() <= 256 && !name.chars().any(char::is_control));
+    assert_eq!(Actor::mcp(Some("")).name(), None);
 }

@@ -303,7 +303,7 @@ fn sample() -> Sample {
     let project = root.join("sample");
     std::fs::create_dir_all(&project).unwrap();
     let mut s = Session::new(registry());
-    s.run("workspace.create", &json!({ "path": project.to_str().unwrap() })).unwrap();
+    s.run("workspace.create", &json!({ "path": project.to_str().unwrap() }), &notecraft_engine::Actor::app()).unwrap();
     let live = format!("---\nid: {SAMPLE_PAGE}\ntitle: Live\norder: V\n---\nhello\n");
     let trashed = format!("---\nid: {SAMPLE_TRASHED}\ntitle: Gone\norder: l\ntrashed: 2026-12-01T00:00:00Z\n---\n");
     write_ok(
@@ -323,7 +323,7 @@ fn sample() -> Sample {
 fn fresh_session(registry: &Registry, sample: &Sample) -> Session {
     let mut s = Session::new(registry.clone());
     s.set_roots(Some(Roots::new(&sample.root, &sample.root).unwrap()));
-    s.run("workspace.open", &json!({ "path": sample.project.to_str().unwrap() })).unwrap();
+    s.run("workspace.open", &json!({ "path": sample.project.to_str().unwrap() }), &notecraft_engine::Actor::app()).unwrap();
     s
 }
 
@@ -372,10 +372,12 @@ fn sweep(registry: &Registry, sample: &Sample) -> Report {
             }
             let mut s = fresh_session(registry, sample);
             let before = hash_tree(&sample.project);
-            let Ok(r) = catch_unwind(AssertUnwindSafe(|| s.run(id, &params))) else { panic!("{id} panicked on {label}") };
+            let Ok(r) = catch_unwind(AssertUnwindSafe(|| s.run(id, &params, &notecraft_engine::Actor::app()))) else {
+                panic!("{id} panicked on {label}")
+            };
             check_outcome(id, &label, &r);
             // The session still answers.
-            let Ok(again) = catch_unwind(AssertUnwindSafe(|| s.run("workspace.info", &json!({})))) else {
+            let Ok(again) = catch_unwind(AssertUnwindSafe(|| s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app()))) else {
                 panic!("{id} {label}: the session panicked afterwards")
             };
             check_outcome("workspace.info", "after a hostile call", &again);
@@ -402,7 +404,9 @@ fn sweep(registry: &Registry, sample: &Sample) -> Report {
     ids.push("a".repeat(100_000));
     ids.push(format!("{}.{}", "a".repeat(50_000), "b".repeat(50_000)));
     for id in ids {
-        let Ok(r) = catch_unwind(AssertUnwindSafe(|| s.run(&id, &json!({})))) else { panic!("a hostile command id panicked") };
+        let Ok(r) = catch_unwind(AssertUnwindSafe(|| s.run(&id, &json!({}), &notecraft_engine::Actor::app()))) else {
+            panic!("a hostile command id panicked")
+        };
         check_outcome("<id>", "hostile command id", &r);
         report.calls += 1;
     }
@@ -469,7 +473,7 @@ fn a_move_below_the_scan_depth_is_refused_before_anything_is_written() {
     let project = dir.path().join("deep");
     std::fs::create_dir_all(&project).unwrap();
     let mut s = Session::new(registry());
-    s.run("workspace.create", &json!({ "path": project.to_str().unwrap() })).unwrap();
+    s.run("workspace.create", &json!({ "path": project.to_str().unwrap() }), &notecraft_engine::Actor::app()).unwrap();
     let mut files: Vec<(String, String)> = Vec::new();
     let mut chain = |first: usize, count: usize, start: &str| {
         let mut folder = start.to_string();
@@ -488,10 +492,10 @@ fn a_move_below_the_scan_depth_is_refused_before_anything_is_written() {
     }
     let before = hash_tree(&project);
     let e = s
-        .run("page.move", &json!({ "page": "01KB0A1B2C3D4E5F6G7H000100", "parent": "01KB0A1B2C3D4E5F6G7H000060" }))
+        .run("page.move", &json!({ "page": "01KB0A1B2C3D4E5F6G7H000100", "parent": "01KB0A1B2C3D4E5F6G7H000060" }), &notecraft_engine::Actor::app())
         .expect_err("a subtree 8 deep does not fit below a chain 60 deep");
     assert_eq!(e.code.as_str(), "io");
     assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("scan_limit"));
     assert!(changed(&before, &hash_tree(&project)).is_empty(), "nothing was written");
-    assert!(s.run("page.list", &json!({})).is_ok(), "the tree can still be listed");
+    assert!(s.run("page.list", &json!({}), &notecraft_engine::Actor::app()).is_ok(), "the tree can still be listed");
 }

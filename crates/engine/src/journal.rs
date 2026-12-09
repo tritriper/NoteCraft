@@ -2,7 +2,9 @@
 //! forward replay (SPEC 5.0.6, ADR 0008 #5, #6, #13).
 
 use notecraft_model::IdGen;
-use notecraft_store::{JOURNAL_DIR, JOURNAL_MAX_BYTES, JOURNAL_MAX_OPS, Journal, JournalError, JournalOp, OpKind, RelPath, digest, journal_path};
+use notecraft_store::{
+    Actor, JOURNAL_DIR, JOURNAL_MAX_BYTES, JOURNAL_MAX_OPS, Journal, JournalError, JournalOp, OpKind, RelPath, digest, journal_path,
+};
 use serde_json::json;
 
 use crate::error::{CmdError, ErrorCode};
@@ -45,7 +47,7 @@ fn clip_command(command: &str) -> String {
 /// The bytes of the journal of transaction `txid` for the planned changes; `temps[i]` is the
 /// staged temporary of `plan[i]` when it writes. The result is parsed back, so recovery will
 /// accept what is written.
-pub(crate) fn build(txid: &str, command: &str, plan: &[Planned], temps: &[Option<String>]) -> Result<Vec<u8>, BuildError> {
+pub(crate) fn build(txid: &str, command: &str, actor: Option<&Actor>, plan: &[Planned], temps: &[Option<String>]) -> Result<Vec<u8>, BuildError> {
     if !within_bounds(plan.len(), 0) {
         return Err(BuildError::TooLarge);
     }
@@ -62,7 +64,7 @@ pub(crate) fn build(txid: &str, command: &str, plan: &[Planned], temps: &[Option
         };
         ops.push(JournalOp { path, kind, before: p.before.as_deref().map(digest), after: p.after.as_deref().map(digest) });
     }
-    let bytes = Journal { txid: txid.to_string(), command: clip_command(command), ops }.to_bytes();
+    let bytes = Journal { txid: txid.to_string(), command: clip_command(command), actor: actor.cloned(), ops }.to_bytes();
     if !within_bounds(plan.len(), bytes.len()) {
         return Err(BuildError::TooLarge);
     }
@@ -115,6 +117,7 @@ fn apply_op(files: &mut dyn Files, p: &Planned, temp: Option<&str>) -> Result<()
 pub(crate) struct Tx {
     pub plan: Vec<Planned>,
     command: String,
+    actor: Actor,
     txid: String,
     temps: Vec<Option<String>>,
     /// The journal is written: the commit point is passed.
@@ -124,8 +127,8 @@ pub(crate) struct Tx {
 }
 
 impl Tx {
-    pub(crate) fn new(txid: String, command: &str, plan: Vec<Planned>) -> Tx {
-        Tx { plan, command: clip_command(command), txid, temps: Vec::new(), committed: false, started: 0 }
+    pub(crate) fn new(txid: String, command: &str, actor: Actor, plan: Vec<Planned>) -> Tx {
+        Tx { plan, command: clip_command(command), actor, txid, temps: Vec::new(), committed: false, started: 0 }
     }
 
     /// Stage, write the journal (the commit point), apply, remove the journal. `Ok(true)` when
@@ -133,7 +136,7 @@ impl Tx {
     /// after bytes (the next recovery removes it).
     pub(crate) fn run(&mut self, files: &mut dyn Files) -> Result<bool, CmdError> {
         stage_all(files, &self.plan, &mut self.temps)?;
-        let bytes = build(&self.txid, &self.command, &self.plan, &self.temps).map_err(build_error)?;
+        let bytes = build(&self.txid, &self.command, Some(&self.actor), &self.plan, &self.temps).map_err(build_error)?;
         files.write(&journal_path(&self.txid), &bytes)?;
         self.committed = true;
         for (i, p) in self.plan.iter().enumerate() {
@@ -177,7 +180,7 @@ impl Tx {
             discard(files, &temps);
             return Err(all);
         }
-        let Ok(bytes) = build(&txid, &self.command, &back, &temps) else {
+        let Ok(bytes) = build(&txid, &self.command, Some(&self.actor), &back, &temps) else {
             discard(files, &temps);
             return Err(all);
         };
@@ -326,17 +329,17 @@ mod tests {
 
     #[test]
     fn a_journal_of_100_001_operations_is_refused_and_a_small_one_is_built() {
-        assert_eq!(build(TXID, "c", &plan(100_001), &temps(100_001)), Err(BuildError::TooLarge));
-        let head = build(TXID, "c", &plan(3), &temps(3)).unwrap_or_default();
+        assert_eq!(build(TXID, "c", None, &plan(100_001), &temps(100_001)), Err(BuildError::TooLarge));
+        let head = build(TXID, "c", None, &plan(3), &temps(3)).unwrap_or_default();
         assert_eq!(Journal::parse(&head).map(|j| j.ops.len()), Ok(3));
     }
 
     #[test]
     fn a_path_or_temporary_the_journal_cannot_name_is_refused() {
         let bad = vec![Planned { path: "../x".to_string(), before: None, after: Some(vec![]) }];
-        assert_eq!(build(TXID, "c", &bad, &temps(1)), Err(BuildError::InvalidPath("../x".to_string())));
+        assert_eq!(build(TXID, "c", None, &bad, &temps(1)), Err(BuildError::InvalidPath("../x".to_string())));
         // A temporary that is not beside its target would let a replay rename a stranger's file.
         let stranger = vec![Some("other/.p0.md.1-1.craft_tmp".to_string())];
-        assert!(matches!(build(TXID, "c", &plan(1), &stranger), Err(BuildError::InvalidPath(_))));
+        assert!(matches!(build(TXID, "c", None, &plan(1), &stranger), Err(BuildError::InvalidPath(_))));
     }
 }

@@ -14,15 +14,15 @@ fn project(dir: &TempDir) -> PathBuf {
 }
 
 fn create(s: &mut Session, p: &Path) -> Value {
-    s.run("workspace.create", &path_param(p)).unwrap()
+    s.run("workspace.create", &path_param(p), &notecraft_engine::Actor::app()).unwrap()
 }
 
 fn open(s: &mut Session, p: &Path) -> CmdResult {
-    s.run("workspace.open", &path_param(p))
+    s.run("workspace.open", &path_param(p), &notecraft_engine::Actor::app())
 }
 
 fn info(s: &mut Session) -> CmdResult {
-    s.run("workspace.info", &json!({}))
+    s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app())
 }
 
 fn err(r: CmdResult) -> CmdError {
@@ -124,13 +124,13 @@ fn create_with_a_name_stores_it_trimmed_and_a_blank_one_is_absent() {
     let p = project(&dir);
     let mut s = bare_session();
     // A blank name is the same as none: the project folder's name, and the create succeeds.
-    s.run("workspace.create", &json!({"path": p.to_str().unwrap(), "name": "   "})).unwrap();
+    s.run("workspace.create", &json!({"path": p.to_str().unwrap(), "name": "   "}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(info(&mut s).unwrap()["name"], json!("my-project"));
     assert!(s.is_open());
 
     let other = TempDir::new();
     let q = project(&other);
-    s.run("workspace.create", &json!({"path": q.to_str().unwrap(), "name": "  Field notes  "})).unwrap();
+    s.run("workspace.create", &json!({"path": q.to_str().unwrap(), "name": "  Field notes  "}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(info(&mut s).unwrap()["name"], json!("Field notes"));
     let written: Value = serde_json::from_slice(&std::fs::read(q.join("notecraft/workspace.json")).unwrap()).unwrap();
     assert_eq!(written["name"], json!("Field notes"), "the manifest holds the trimmed name");
@@ -208,10 +208,10 @@ fn a_failed_create_keeps_the_previous_workspace() {
     let before = tree(dir.path());
     // Refused (workspace_exists), on the open workspace and on another folder.
     for p in [&a, &b] {
-        assert_eq!(code(&err(s.run("workspace.create", &path_param(p)))), "invalid_params");
+        assert_eq!(code(&err(s.run("workspace.create", &path_param(p), &notecraft_engine::Actor::app()))), "invalid_params");
     }
     // Invalid params.
-    assert_eq!(code(&err(s.run("workspace.create", &json!({"path": ""})))), "invalid_params");
+    assert_eq!(code(&err(s.run("workspace.create", &json!({"path": ""}), &notecraft_engine::Actor::app()))), "invalid_params");
     assert_eq!(tree(dir.path()), before);
     let i = info(&mut s).unwrap();
     assert_eq!(i["workspace"], made["workspace"]);
@@ -245,7 +245,7 @@ fn a_create_failing_after_staging_keeps_the_previous_workspace_and_leaves_nothin
     }
     std::fs::create_dir_all(&p).unwrap();
     let before = tree(dir.path());
-    let e = err(s.run("workspace.create", &path_param(&p)));
+    let e = err(s.run("workspace.create", &path_param(&p), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "io");
     assert_short(&e);
     assert_eq!(tree(dir.path()), before, "no notecraft/ and no staging folder may remain");
@@ -299,7 +299,7 @@ fn at_l0_03_c_newer_format_opens_read_only_and_refuses_mutations() {
     let mutating: Vec<&'static str> = s.registry().list().iter().filter(|c| c.mutates).map(|c| c.id).collect();
     assert!(mutating.contains(&"edit.undo") && mutating.contains(&"test.writeFiles"));
     for id in mutating {
-        let e = err(s.run(id, &params_for(id)));
+        let e = err(s.run(id, &params_for(id), &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "read_only", "{id}");
         assert_eq!(detail(&e, "reason"), Some("newerFormat"), "{id}");
     }
@@ -315,12 +315,12 @@ fn read_only_on_request() {
     let mut s = bare_session();
     create(&mut s, &p);
     let mut s = bare_session();
-    let r = s.run("workspace.open", &json!({"path": p.to_str().unwrap(), "readOnly": true})).unwrap();
+    let r = s.run("workspace.open", &json!({"path": p.to_str().unwrap(), "readOnly": true}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(r["readOnly"], json!(true));
     assert_eq!(r["readOnlyReason"], json!("requested"));
     assert_eq!(r["notice"], Value::Null);
     let before = tree(&p);
-    let e = err(s.run("test.writeFiles", &writes(&[("pages/a.md", "x")])));
+    let e = err(s.run("test.writeFiles", &writes(&[("pages/a.md", "x")]), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "read_only");
     assert_eq!(detail(&e, "reason"), Some("requested"));
     assert_eq!(tree(&p), before);
@@ -341,7 +341,7 @@ fn the_read_only_gate_comes_before_the_enabled_check() {
     let mut s = bare_session();
     open(&mut s, dir.path()).unwrap();
     assert!(!s.can_undo());
-    assert_eq!(code(&err(s.run("edit.undo", &json!({})))), "read_only");
+    assert_eq!(code(&err(s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()))), "read_only");
 }
 
 // AT-L0-03-d (doc line: F-GT-01)
@@ -351,13 +351,13 @@ fn at_l0_03_d_close_and_reopen_write_nothing() {
     let p = project(&dir);
     let mut s = bare_session();
     create(&mut s, &p);
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     let t0 = tree(dir.path());
     open(&mut s, &p).unwrap();
     info(&mut s).unwrap();
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     open(&mut s, &p).unwrap();
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(tree(dir.path()), t0);
 
     // A fresh clone has no empty folders: opening must not create them.
@@ -367,7 +367,7 @@ fn at_l0_03_d_close_and_reopen_write_nothing() {
     let t1 = tree(dir.path());
     open(&mut s, &p).unwrap();
     assert_eq!(info(&mut s).unwrap()["pages"], json!(0));
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(tree(dir.path()), t1);
 }
 
@@ -402,7 +402,7 @@ fn at_l0_03_e_create_over_existing_workspace_is_invalid_params() {
         setup(&p);
         let before = tree(dir.path());
         let mut s = bare_session();
-        let e = err(s.run("workspace.create", &path_param(&p)));
+        let e = err(s.run("workspace.create", &path_param(&p), &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "invalid_params", "{label}");
         assert_eq!(detail(&e, "field"), Some("path"), "{label}");
         assert_eq!(detail(&e, "reason"), Some(reason), "{label}");
@@ -417,14 +417,14 @@ fn at_l0_03_e_create_over_existing_workspace_is_invalid_params() {
     let before = tree(dir.path());
     let mut s = bare_session();
     let nope = dir.path().join("nope");
-    let e = err(s.run("workspace.create", &path_param(&nope)));
+    let e = err(s.run("workspace.create", &path_param(&nope), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "not_found");
     assert!(detail(&e, "path").is_some_and(|d| d.ends_with("nope")), "{:?}", e.details);
     assert_eq!(tree(dir.path()), before);
     assert!(!nope.exists());
     std::fs::write(dir.path().join("f"), "x").unwrap();
     let before = tree(dir.path());
-    let e = err(s.run("workspace.create", &path_param(&dir.path().join("f"))));
+    let e = err(s.run("workspace.create", &path_param(&dir.path().join("f")), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "not_found");
     assert!(detail(&e, "path").is_some_and(|d| d.ends_with("f")), "{:?}", e.details);
     assert_eq!(tree(dir.path()), before);
@@ -450,7 +450,7 @@ fn a_refused_create_does_not_touch_the_existing_gitignore() {
     create(&mut s, &p);
     std::fs::write(p.join("notecraft/.gitignore"), "mine\n").unwrap();
     let before = tree(dir.path());
-    assert_eq!(code(&err(s.run("workspace.create", &path_param(&p)))), "invalid_params");
+    assert_eq!(code(&err(s.run("workspace.create", &path_param(&p), &notecraft_engine::Actor::app()))), "invalid_params");
     assert_eq!(tree(dir.path()), before);
 }
 
@@ -460,14 +460,14 @@ fn at_l0_03_f_lifecycle_runs_without_network() {
     let dir = TempDir::new();
     let p = project(&dir);
     let mut s = bare_session();
-    s.run("workspace.create", &path_param(&p)).unwrap();
+    s.run("workspace.create", &path_param(&p), &notecraft_engine::Actor::app()).unwrap();
     info(&mut s).unwrap();
     write_ok(&mut s, &[("pages/a.md", "x")]);
-    s.run("edit.undo", &json!({})).unwrap();
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     open(&mut s, &p).unwrap();
     info(&mut s).unwrap();
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
 }
 
 // Errors: io (Linux; works as root too)
@@ -475,7 +475,7 @@ fn at_l0_03_f_lifecycle_runs_without_network() {
 #[test]
 fn err_unwritable_folder_is_io() {
     let mut s = bare_session();
-    let e = err(s.run("workspace.create", &json!({"path": "/proc/self"})));
+    let e = err(s.run("workspace.create", &json!({"path": "/proc/self"}), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "io");
     assert!(!s.is_open());
 }
@@ -493,7 +493,7 @@ fn err_read_only_project_folder_is_io_and_changes_nothing() {
     if !can_write {
         let before = tree(dir.path());
         let mut s = bare_session();
-        let e = err(s.run("workspace.create", &path_param(&p)));
+        let e = err(s.run("workspace.create", &path_param(&p), &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "io");
         assert_eq!(tree(dir.path()), before);
     }
@@ -518,7 +518,11 @@ fn err_outside_roots() {
     s.set_roots(Some(Roots::new(&r, &r).unwrap()));
     // The check runs before any existence check: a missing target is still outside.
     for target in [sibling.clone(), sibling.join("not-yet"), existing.clone()] {
-        assert_eq!(code(&err(s.run("workspace.create", &path_param(&target)))), "outside_roots", "create {target:?}");
+        assert_eq!(
+            code(&err(s.run("workspace.create", &path_param(&target), &notecraft_engine::Actor::app()))),
+            "outside_roots",
+            "create {target:?}"
+        );
         let e = err(open(&mut s, &target));
         assert_eq!(code(&e), "outside_roots", "open {target:?}");
         assert!(e.details.contains_key("path"));
@@ -529,7 +533,7 @@ fn err_outside_roots() {
     // Inside the roots both work.
     let inside = r.join("proj");
     std::fs::create_dir_all(&inside).unwrap();
-    s.run("workspace.create", &path_param(&inside)).unwrap();
+    s.run("workspace.create", &path_param(&inside), &notecraft_engine::Actor::app()).unwrap();
     open(&mut s, &inside).unwrap();
 }
 
@@ -543,7 +547,7 @@ fn create_is_refused_when_only_the_workspace_folder_is_inside_the_roots() {
     let before = tree(dir.path());
     let mut s = bare_session();
     s.set_roots(Some(Roots::new(&root, &root).unwrap()));
-    let e = err(s.run("workspace.create", &path_param(&p)));
+    let e = err(s.run("workspace.create", &path_param(&p), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "outside_roots");
     assert!(e.details.contains_key("path"));
     assert!(!s.is_open());
@@ -571,7 +575,7 @@ fn err_outside_roots_through_a_symlink() {
     std::os::unix::fs::symlink(sibling.join("notecraft"), r.join("link3")).unwrap();
     assert_eq!(code(&err(open(&mut s, &r.join("link3")))), "outside_roots");
     assert!(!s.is_open());
-    assert_eq!(code(&err(s.run("workspace.create", &path_param(&r.join("link2"))))), "outside_roots");
+    assert_eq!(code(&err(s.run("workspace.create", &path_param(&r.join("link2")), &notecraft_engine::Actor::app()))), "outside_roots");
     assert_eq!(tree(&sibling), before);
     assert!(tree(&other).is_empty());
 }
@@ -589,7 +593,7 @@ fn a_workspace_outside_the_write_root_can_be_read_but_not_changed() {
     s.set_roots(Some(Roots::new(&r, &w).unwrap()));
     open(&mut s, &proj).unwrap();
     let before = tree(&proj);
-    let e = err(s.run("test.writeFiles", &writes(&[("pages/a.md", "x")])));
+    let e = err(s.run("test.writeFiles", &writes(&[("pages/a.md", "x")]), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "outside_roots");
     assert!(e.details.contains_key("path"));
     assert_eq!(tree(&proj), before);
@@ -598,7 +602,7 @@ fn a_workspace_outside_the_write_root_can_be_read_but_not_changed() {
     // Creating in the read root but outside the write root is refused.
     let other = r.join("other");
     std::fs::create_dir_all(&other).unwrap();
-    assert_eq!(code(&err(s.run("workspace.create", &path_param(&other)))), "outside_roots");
+    assert_eq!(code(&err(s.run("workspace.create", &path_param(&other), &notecraft_engine::Actor::app()))), "outside_roots");
 }
 
 #[test]
@@ -641,7 +645,7 @@ fn info_without_workspace_is_disabled() {
 #[test]
 fn close_without_workspace_is_a_no_op() {
     let mut s = bare_session();
-    assert_eq!(s.run("workspace.close", &json!({})).unwrap(), json!({}));
+    assert_eq!(s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap(), json!({}));
     assert!(!s.is_open());
 }
 
@@ -673,9 +677,9 @@ fn create_or_open_replaces_the_open_workspace_and_clears_undo() {
     assert!(!s.can_undo());
 
     write_ok(&mut s, &[("pages/c.md", "x")]);
-    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert!(s.can_redo());
-    s.run("workspace.close", &json!({})).unwrap();
+    s.run("workspace.close", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert!(!s.can_undo());
     assert!(!s.can_redo());
     assert!(!s.is_open());
@@ -708,7 +712,7 @@ fn writes_after_open_go_through_undo() {
     assert_eq!(std::fs::read_to_string(p.join("notecraft/pages/a.md")).unwrap(), "hello");
     assert_eq!(read_via_command(&mut s, "pages/a.md"), json!("hello"));
     assert_eq!(info(&mut s).unwrap()["pages"], json!(1));
-    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert!(!p.join("notecraft/pages/a.md").exists());
     assert_eq!(tree(dir.path()), before);
 }
@@ -722,7 +726,7 @@ fn files_paths_cannot_leave_the_workspace() {
     create(&mut s, &p);
     let before = tree(dir.path());
     for path in ["../x.md", "/abs.md", "a\\b.md", "C:x.md", "pages/../../x.md", "con.md", ""] {
-        let e = err(s.run("test.writeFiles", &writes(&[(path, "x")])));
+        let e = err(s.run("test.writeFiles", &writes(&[(path, "x")]), &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "io", "{path:?}");
         assert_short(&e);
     }
@@ -742,7 +746,7 @@ fn files_paths_cannot_leave_through_a_symlinked_folder() {
     std::fs::remove_dir(p.join("notecraft/pages")).unwrap();
     std::os::unix::fs::symlink(&outside, p.join("notecraft/pages")).unwrap();
     let before = tree(&outside);
-    let e = err(s.run("test.writeFiles", &writes(&[("pages/a.md", "x")])));
+    let e = err(s.run("test.writeFiles", &writes(&[("pages/a.md", "x")]), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "io");
     assert_eq!(tree(&outside), before);
 }
@@ -764,7 +768,7 @@ fn hostile_project_paths_give_errors_not_panics() {
         ("1 MiB", big, Some("invalid_params")),
     ] {
         for id in ["workspace.create", "workspace.open"] {
-            let e = err(bare_session().run(id, &json!({"path": path})));
+            let e = err(bare_session().run(id, &json!({"path": path}), &notecraft_engine::Actor::app()));
             assert_eq!(Some(code(&e)), must_be, "{id} {label}");
             assert_eq!(detail(&e, "field"), Some("path"), "{id} {label}");
             assert_short(&e);
@@ -777,13 +781,16 @@ fn hostile_project_paths_give_errors_not_panics() {
     }
     let long = p.join("a".repeat(300));
     for id in ["workspace.create", "workspace.open"] {
-        let e = err(bare_session().run(id, &path_param(&long)));
+        let e = err(bare_session().run(id, &path_param(&long), &notecraft_engine::Actor::app()));
         assert_short(&e);
-        let e = err(bare_session().run(id, &path_param(&dir.path().join("file"))));
+        let e = err(bare_session().run(id, &path_param(&dir.path().join("file")), &notecraft_engine::Actor::app()));
         assert_short(&e);
     }
-    assert_eq!(code(&err(bare_session().run("workspace.create", &path_param(&dir.path().join("file"))))), "not_found");
-    let e = err(bare_session().run("workspace.create", &path_param(Path::new("/dev/null"))));
+    assert_eq!(
+        code(&err(bare_session().run("workspace.create", &path_param(&dir.path().join("file")), &notecraft_engine::Actor::app()))),
+        "not_found"
+    );
+    let e = err(bare_session().run("workspace.create", &path_param(Path::new("/dev/null")), &notecraft_engine::Actor::app()));
     assert_short(&e);
     // A folder inside the workspace holds no workspace.
     create(&mut bare_session(), &p);
@@ -814,15 +821,18 @@ fn hostile_param_shapes_are_invalid_params() {
     ];
     for id in ["workspace.create", "workspace.open"] {
         for shape in &shapes {
-            let e = err(bare_session().run(id, shape));
+            let e = err(bare_session().run(id, shape, &notecraft_engine::Actor::app()));
             assert_eq!(code(&e), "invalid_params", "{id} {shape}");
             assert_short(&e);
         }
     }
     for shape in [json!({"path": ps, "name": 5}), json!({"path": ps, "name": "x".repeat(1_001)})] {
-        assert_eq!(code(&err(bare_session().run("workspace.create", &shape))), "invalid_params");
+        assert_eq!(code(&err(bare_session().run("workspace.create", &shape, &notecraft_engine::Actor::app()))), "invalid_params");
     }
-    assert_eq!(code(&err(bare_session().run("workspace.open", &json!({"path": ps, "readOnly": "yes"})))), "invalid_params");
+    assert_eq!(
+        code(&err(bare_session().run("workspace.open", &json!({"path": ps, "readOnly": "yes"}), &notecraft_engine::Actor::app()))),
+        "invalid_params"
+    );
     assert_eq!(tree(dir.path()), before);
 }
 
@@ -835,7 +845,7 @@ fn a_symlink_loop_as_project_is_an_error_not_a_hang() {
     std::os::unix::fs::symlink(&b, &a).unwrap();
     std::os::unix::fs::symlink(&a, &b).unwrap();
     for id in ["workspace.create", "workspace.open"] {
-        let e = err(bare_session().run(id, &path_param(&a)));
+        let e = err(bare_session().run(id, &path_param(&a), &notecraft_engine::Actor::app()));
         assert_short(&e);
     }
 }

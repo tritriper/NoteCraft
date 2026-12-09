@@ -1,6 +1,7 @@
 //! What a command handler sees: reads that include its own staged changes, and staging.
 
 use notecraft_model::{Clock, Id, SystemClock};
+use notecraft_store::Actor;
 
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{DirEntry, EntryKind};
@@ -13,12 +14,19 @@ pub(crate) type Staged = (String, Option<Vec<u8>>);
 /// session commits.
 pub struct Ctx<'a> {
     session: &'a Session,
+    actor: Actor,
     staged: Vec<Staged>,
 }
 
 impl<'a> Ctx<'a> {
-    pub(crate) fn new(session: &'a Session) -> Ctx<'a> {
-        Ctx { session, staged: Vec::new() }
+    pub(crate) fn new(session: &'a Session, actor: Actor) -> Ctx<'a> {
+        Ctx { session, actor, staged: Vec::new() }
+    }
+
+    /// Who made the call. A handler never writes it into an item file (SPEC 5.0.2); the change feed
+    /// reads it from here later.
+    pub fn actor(&self) -> &Actor {
+        &self.actor
     }
 
     /// Reads a file, seeing the changes this command staged so far and, in a batch, those of the

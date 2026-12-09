@@ -8,6 +8,7 @@ use craft_format::newer::NewerFile;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::actor::Actor;
 use crate::error::{CorruptReason, ManifestError};
 use crate::format::JOURNAL;
 pub use crate::format::JOURNAL_FAMILY;
@@ -85,6 +86,8 @@ pub struct JournalOp {
 pub struct Journal {
     pub txid: String,
     pub command: String,
+    /// Who made the call. Replay ignores it; a journal without it is valid (ADR 0017).
+    pub actor: Option<Actor>,
     pub ops: Vec<JournalOp>,
 }
 
@@ -144,6 +147,8 @@ impl Journal {
             Some(Value::String(s)) if s.len() <= COMMAND_MAX_BYTES => s.clone(),
             _ => return Err(field("command", "`command` is missing, is not text or is longer than 256 bytes")),
         };
+        // A damaged actor must not make an otherwise good journal unreadable: recovery needs it.
+        let actor = value.get("actor").and_then(Actor::from_json);
         let list = match value.get("ops") {
             Some(Value::Array(a)) if !a.is_empty() && a.len() <= JOURNAL_MAX_OPS => a,
             _ => return Err(field("ops", "`ops` is missing, is not a list, is empty or has more than 100,000 items")),
@@ -187,14 +192,19 @@ impl Journal {
             }
             ops.push(JournalOp { path, kind, before, after });
         }
-        Ok(Journal { txid, command, ops })
+        Ok(Journal { txid, command, actor, ops })
     }
 
-    /// The canonical bytes: keys `format`, `txid`, `command`, `ops`; 2 spaces, LF, a final newline.
+    /// The canonical bytes: keys `format`, `txid`, `command`, `actor` (when known), `ops`; 2 spaces, LF, a final newline.
     pub fn to_bytes(&self) -> Vec<u8> {
         let tag = format!("{JOURNAL_FAMILY}{}", JOURNAL.current());
-        let mut out =
-            format!("{{\n  \"format\": {},\n  \"txid\": {},\n  \"command\": {},\n  \"ops\": [", quote(&tag), quote(&self.txid), quote(&self.command));
+        let actor = self.actor.as_ref().map_or_else(String::new, |a| format!("  \"actor\": {},\n", a.to_json()));
+        let mut out = format!(
+            "{{\n  \"format\": {},\n  \"txid\": {},\n  \"command\": {},\n{actor}  \"ops\": [",
+            quote(&tag),
+            quote(&self.txid),
+            quote(&self.command)
+        );
         for (i, op) in self.ops.iter().enumerate() {
             out.push_str(if i == 0 { "\n" } else { ",\n" });
             let (name, temp) = match &op.kind {

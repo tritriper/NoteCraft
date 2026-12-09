@@ -105,3 +105,7 @@ What the spec leaves open, and what the code base imposes:
   workspace-relative `path` of the page (at most 200 per open). The implicit open of `run` and
   `run --script` writes one `notecraft: warning: <message> (<path>)` line per notice to stderr, after the
   items of #6 and only when the command succeeds; the text is escaped and clipped like every readable line (#8).
+
+## Amendment 2026-12-09 (US-L0-10 retouch, AT-L0-10-d): the actor
+
+- Every command a CLI run executes (`run`, `run --script`, the implicit `workspace.open`) is called as the actor `{kind: "cli", name}`. `name` is the value of the environment variable `NOTECRAFT_ACTOR` when it is set and not empty; the engine strips control characters and keeps at most 256 bytes (ADR 0017 #3). The variable names a caller for the journal and the undo step; it never changes what a command does and is never written into an item file.

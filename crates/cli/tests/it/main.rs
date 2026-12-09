@@ -1,6 +1,7 @@
 //! Acceptance tests of US-L0-05 (minimal CLI) and the US-L0-11 carry-over (two CLI processes
 //! writing one workspace): one integration binary.
 
+mod actor;
 mod cli;
 mod hostile;
 mod lock;

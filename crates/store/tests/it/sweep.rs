@@ -87,7 +87,7 @@ fn journal_naming(txid: &str, temps: &[&str]) -> Vec<u8> {
             after: Some(digest(b"after")),
         })
         .collect();
-    Journal { txid: txid.to_string(), command: "test".to_string(), ops }.to_bytes()
+    Journal { txid: txid.to_string(), command: "test".to_string(), actor: None, ops }.to_bytes()
 }
 
 const TX1: &str = "01KB0A1B2C3D4E5F6G7H8J9KMN";

@@ -6,13 +6,13 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
 use notecraft_model::{GenError, Id, IdGen};
-use notecraft_store::{LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
+use notecraft_store::{Actor, LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
 use serde_json::{Map, Value, json};
 
 use crate::ctx::{Ctx, Staged, no_workspace};
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::{DiskFiles, Files};
-use crate::history::{Change, History, Step};
+use crate::history::{Change, History, HistoryEntry, Step};
 use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::registry::{Handler, Registry};
@@ -187,6 +187,12 @@ impl Session {
         &self.registry
     }
 
+    /// The undo steps, oldest first: the command of each and who made it. Read-only; undo and redo
+    /// by another actor leave a step's actor alone (SPEC 5.0.2, ADR 0017).
+    pub fn history(&self) -> Vec<HistoryEntry> {
+        self.history.undo.iter().map(|s| HistoryEntry { command: s.command.clone(), actor: s.actor.clone() }).collect()
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.history.undo.is_empty()
     }
@@ -199,8 +205,9 @@ impl Session {
         self.files.as_deref()
     }
 
-    /// Runs a command: lookup, validate, enabled, handler, commit, record.
-    pub fn run(&mut self, id: &str, params: &Value) -> CmdResult {
+    /// Runs a command for `actor`: lookup, validate, enabled, handler, commit, record. The actor is
+    /// kept in the undo step and the transaction journal, never in an item file (SPEC 5.0.2).
+    pub fn run(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
         let Some(spec) = self.registry.get(id).copied() else {
             // `ui.*` commands live in the app window (ADR 0009 #9): headless they are disabled, not unknown.
             if id.split_once('.').is_some_and(|(area, _)| area == "ui") {
@@ -224,7 +231,7 @@ impl Session {
                 let empty = Map::new();
                 let map = params.as_object().unwrap_or(&empty);
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
-                    let mut ctx = Ctx::new(self);
+                    let mut ctx = Ctx::new(self, actor.clone());
                     let value = handler(&mut ctx, map)?;
                     Ok::<_, CmdError>((value, ctx.into_staged()))
                 }));
@@ -232,12 +239,12 @@ impl Session {
                     Ok(r) => r?,
                     Err(_) => return Err(CmdError::internal()),
                 };
-                let changes = self.commit(id, staged)?;
-                self.history.push(Step { command: id.to_string(), changes });
+                let changes = self.commit(id, actor, staged)?;
+                self.history.push(Step { command: id.to_string(), actor: actor.clone(), changes });
                 Ok(value)
             }
-            Handler::Undo => self.travel(true),
-            Handler::Redo => self.travel(false),
+            Handler::Undo => self.travel(true, actor),
+            Handler::Redo => self.travel(false, actor),
             Handler::Lifecycle(which) => {
                 let empty = Map::new();
                 let map = params.as_object().unwrap_or(&empty);
@@ -253,13 +260,14 @@ impl Session {
     /// staged), and commits everything as one transaction (one journal) before it releases the
     /// lock. When a command fails, nothing was written: the session is as it was and no undo step
     /// exists. The error names the command (`index` and `failedIndex`, 0-based, and `command`).
-    pub fn batch(&mut self, commands: &[(String, Value)]) -> Result<Vec<Value>, CmdError> {
+    /// One actor makes all the commands of a batch.
+    pub fn batch(&mut self, commands: &[(String, Value)], actor: &Actor) -> Result<Vec<Value>, CmdError> {
         let at = |i: usize, id: &str, e: CmdError| {
             e.with_detail("index", i as u64).with_detail("failedIndex", i as u64).with_detail("command", clipped(id))
         };
         for (i, (id, params)) in commands.iter().enumerate() {
             let Some(spec) = self.registry.get(id).copied() else {
-                let e = self.run(id, params).err().unwrap_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"));
+                let e = self.run(id, params, actor).err().unwrap_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"));
                 return Err(at(i, id, e));
             };
             if !matches!(spec.run, Handler::Apply(_)) {
@@ -272,10 +280,10 @@ impl Session {
         let first = commands.first().map_or("", |c| c.0.as_str());
         let _guard = self.locked().map_err(|e| at(0, first, e))?;
         self.pending = Some(Pending::default());
-        let staged = self.stage_all(commands);
+        let staged = self.stage_all(commands, actor);
         self.pending = None;
         let staging = staged.map_err(|(i, e)| at(i, &commands[i].0, e))?;
-        let changes = match self.commit("batch", staging.ops) {
+        let changes = match self.commit("batch", actor, staging.ops) {
             Ok(changes) => changes,
             Err(e) => {
                 // A commit error that names a path belongs to the last command that staged it.
@@ -286,7 +294,7 @@ impl Session {
             }
         };
         if !changes.is_empty() {
-            self.history.push(Step { command: "batch".to_string(), changes });
+            self.history.push(Step { command: "batch".to_string(), actor: actor.clone(), changes });
         }
         Ok(staging.results)
     }
@@ -294,11 +302,11 @@ impl Session {
     /// Runs the handlers of a batch without writing: each command's staged changes go to
     /// `pending`, where the next one reads them. Returns what they staged, or the failing
     /// command's index and error.
-    fn stage_all(&mut self, commands: &[(String, Value)]) -> Result<Staging, (usize, CmdError)> {
+    fn stage_all(&mut self, commands: &[(String, Value)], actor: &Actor) -> Result<Staging, (usize, CmdError)> {
         let mut results = Vec::with_capacity(commands.len());
         let mut owners: HashMap<String, usize> = HashMap::new();
         for (i, (id, params)) in commands.iter().enumerate() {
-            let (value, staged) = self.stage_one(id, params).map_err(|e| (i, e))?;
+            let (value, staged) = self.stage_one(id, params, actor).map_err(|e| (i, e))?;
             if let Some((path, _)) = staged.iter().find(|(p, _)| is_reserved(p)) {
                 return Err((i, reserved(path)));
             }
@@ -315,7 +323,7 @@ impl Session {
     }
 
     /// One command of a batch: the gates of `run`, then the handler, under the batch's lock.
-    fn stage_one(&mut self, id: &str, params: &Value) -> Result<(Value, Vec<Staged>), CmdError> {
+    fn stage_one(&mut self, id: &str, params: &Value, actor: &Actor) -> Result<(Value, Vec<Staged>), CmdError> {
         let spec = self.registry.get(id).copied().ok_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"))?;
         let Handler::Apply(handler) = spec.run else {
             return Err(CmdError::invalid(None, format!("{} cannot run inside a batch", clipped(id))));
@@ -330,7 +338,7 @@ impl Session {
         let empty = Map::new();
         let map = params.as_object().unwrap_or(&empty);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
-            let mut ctx = Ctx::new(self);
+            let mut ctx = Ctx::new(self, actor.clone());
             let value = handler(&mut ctx, map)?;
             Ok::<_, CmdError>((value, ctx.into_staged()))
         }));
@@ -393,7 +401,7 @@ impl Session {
     }
 
     /// Undo (`undo` true) or redo the newest step, if every file still holds what it left.
-    fn travel(&mut self, undo: bool) -> CmdResult {
+    fn travel(&mut self, undo: bool, actor: &Actor) -> CmdResult {
         let _guard = self.locked()?;
         let files = self.files.as_deref().ok_or_else(no_workspace)?;
         let stack = if undo { &self.history.undo } else { &self.history.redo };
@@ -419,7 +427,7 @@ impl Session {
             step.changes.iter().map(|c| (c.path.clone(), target(c))).collect()
         };
         let command = step.command.clone();
-        self.commit(if undo { "edit.undo" } else { "edit.redo" }, ops)?;
+        self.commit(if undo { "edit.undo" } else { "edit.redo" }, actor, ops)?;
         if undo {
             self.history.undone();
             Ok(json!({ "undone": command }))
@@ -435,7 +443,7 @@ impl Session {
     /// Two or more through a journaled port are a journaled transaction (stage, journal, apply,
     /// remove the journal); a failure after the journal is written is compensated. Other ports
     /// restore the files already touched in reverse order. Returns the changes actually made.
-    fn commit(&mut self, command: &str, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
+    fn commit(&mut self, command: &str, actor: &Actor, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
         if let Some((path, _)) = ops.iter().find(|(p, _)| is_reserved(p)) {
             return Err(reserved(path));
         }
@@ -452,7 +460,7 @@ impl Session {
         }
         if plan.len() >= 2 && files.journaled() {
             let txid = self.ids.get_mut().generate().map_err(id_error)?.to_string();
-            let mut tx = Tx::new(txid, command, plan);
+            let mut tx = Tx::new(txid, command, actor.clone(), plan);
             let error = match catch_unwind(AssertUnwindSafe(|| tx.run(&mut *files))) {
                 Ok(Ok(cleared)) => {
                     if !cleared {

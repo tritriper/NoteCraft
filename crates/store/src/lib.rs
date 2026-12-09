@@ -7,6 +7,7 @@
 //! the folder and reads and writes files inside it through [`RelPath`], which cannot leave it.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod actor;
 mod count;
 mod error;
 mod format;
@@ -18,6 +19,7 @@ mod project;
 mod sweep;
 mod workspace;
 
+pub use actor::{ACTOR_NAME_MAX, Actor, ActorKind};
 pub use count::Counts;
 pub use error::{CorruptReason, ManifestError, PathError, StoreError};
 pub use format::{FORMAT_FAMILY, FORMAT_VERSION};

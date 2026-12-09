@@ -47,7 +47,7 @@ fn open_timeout(project: &Path) -> Result<Value, String> {
     let project: PathBuf = project.to_path_buf();
     std::thread::spawn(move || {
         let mut s = bare_session();
-        let r = s.run("workspace.open", &path_param(&project)).map_err(|e| format!("{}: {}", code(&e), e.message));
+        let r = s.run("workspace.open", &path_param(&project), &notecraft_engine::Actor::app()).map_err(|e| format!("{}: {}", code(&e), e.message));
         let _ = tx.send(r);
     });
     rx.recv_timeout(Duration::from_secs(30)).expect("workspace.open did not return")
@@ -112,10 +112,10 @@ fn crash_during_a_multi_file_undo_reopens_before_or_after() {
     let run = |k: usize| -> (Fixture, Vec<(Op, String)>) {
         let fx = clone_fixture(&r.base);
         let (mut s, ctl) = crash_session(&fx, usize::MAX);
-        s.run("test.writeFiles", &move_params(5)).unwrap();
+        s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).unwrap();
         let skip = ctl.ops().len();
         ctl.crash_after_more(k);
-        let _ = s.run("edit.undo", &json!({}));
+        let _ = s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app());
         let ops = ctl.ops().split_off(skip);
         (fx, ops)
     };
@@ -245,7 +245,7 @@ fn success_is_returned_only_once_the_journal_is_written_and_applied() {
     let fx = clone_fixture(&r.base);
     let h0 = full_state(&fx.ws);
     let (mut s, _) = flaky_session(&fx, &[r.h], true);
-    let e = err_of(s.run("test.writeFiles", &move_params(5)));
+    let e = err_of(s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()));
     assert!(!e.message.is_empty());
     assert_eq!(full_state(&fx.ws), h0, "a command that could not commit leaves the state before, no temporary and no journal");
     assert!(!s.can_undo());
@@ -253,7 +253,7 @@ fn success_is_returned_only_once_the_journal_is_written_and_applied() {
     // A failure at the journal removal: every target holds its after bytes, so the command succeeded.
     let fx = clone_fixture(&r.base);
     let (mut s, _) = flaky_session(&fx, &[r.r], true);
-    s.run("test.writeFiles", &move_params(5)).unwrap();
+    s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(content(&fx.ws), r.after);
     assert!(s.can_undo(), "a successful command is in the history");
     assert_eq!(journal_paths(&fx.ws).len(), 1, "the journal could not be removed and is still there");
@@ -313,28 +313,31 @@ fn at_l0_10_b_a_failing_command_leaves_the_tree_hash_unchanged() {
         e
     };
 
-    check("invalid params", s.run("test.writeFiles", &json!({"files": "nope"})));
+    check("invalid params", s.run("test.writeFiles", &json!({"files": "nope"}), &notecraft_engine::Actor::app()));
     let mut staged = writes(&[("pages/a.md", "1"), ("pages/b.md", "2"), ("pages/c.md", "3")]);
     staged["failAfterStaging"] = json!(true);
-    check("handler error", s.run("test.writeFiles", &staged));
-    check("handler panic", s.run("test.panics", &json!({})));
+    check("handler error", s.run("test.writeFiles", &staged, &notecraft_engine::Actor::app()));
+    check("handler panic", s.run("test.panics", &json!({}), &notecraft_engine::Actor::app()));
 
     for path in [".cache/x", ".CACHE/journal/head.json", ".local/x", ".LOCAL/journal/x.json"] {
         let params = json!({"files": [{"path": "pages/a.md", "content": "1"}, {"path": path, "content": "x"}]});
-        let e = check(path, s.run("test.writeFiles", &params));
+        let e = check(path, s.run("test.writeFiles", &params, &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "io", "{path}");
         assert_eq!(detail(&e, "reason"), Some("reserved"), "{path}");
         assert!(e.details.contains_key("path"), "{path}");
     }
 
     let mut ro = bare_session();
-    ro.run("workspace.open", &json!({"path": fx.project.to_str().unwrap(), "readOnly": true})).unwrap();
-    let e = check("read-only", ro.run("test.writeFiles", &writes(&[("pages/a.md", "1"), ("pages/b.md", "2")])));
+    ro.run("workspace.open", &json!({"path": fx.project.to_str().unwrap(), "readOnly": true}), &notecraft_engine::Actor::app()).unwrap();
+    let e = check("read-only", ro.run("test.writeFiles", &writes(&[("pages/a.md", "1"), ("pages/b.md", "2")]), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "read_only");
 
     // A real OS failure on the third target: its parent is a regular file. The failure comes
     // before the commit point or during the apply; either way the compensation puts it all back.
-    let e = check("os failure", s.run("test.writeFiles", &writes(&[("pages/a.md", "1"), ("pages/b.md", "2"), ("attachments/x/c.md", "3")])));
+    let e = check(
+        "os failure",
+        s.run("test.writeFiles", &writes(&[("pages/a.md", "1"), ("pages/b.md", "2"), ("attachments/x/c.md", "3")]), &notecraft_engine::Actor::app()),
+    );
     assert_eq!(code(&e), "io");
     // The rollback finished, so the session carries on.
     write_ok(&mut s, &[("pages/c.md", "3"), ("pages/d.md", "4")]);
@@ -348,7 +351,7 @@ fn at_l0_10_b_a_failure_at_every_step_leaves_the_tree_hash_unchanged() {
     for journaled in [true, false] {
         let probe = clone_fixture(&base);
         let (mut s, log) = flaky_session(&probe, &[], journaled);
-        s.run("test.writeFiles", &move_params(5)).unwrap();
+        s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).unwrap();
         let after = content(&probe.ws);
         let ops = log.lock().unwrap().clone();
         let n = mutating(&ops).len();
@@ -359,7 +362,7 @@ fn at_l0_10_b_a_failure_at_every_step_leaves_the_tree_hash_unchanged() {
             let fx = clone_fixture(&base);
             let h0 = full_state(&fx.ws);
             let (mut s, _) = flaky_session(&fx, &[k], journaled);
-            let result = s.run("test.writeFiles", &move_params(5));
+            let result = s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app());
             if Some(k) == removal {
                 // Every target holds its after bytes: the command succeeded, the journal is left
                 // for the next lock holder.
@@ -401,7 +404,7 @@ fn a_refused_rollback_is_finished_by_the_next_open() {
 fn stuck_failures(r: &Reference) -> Vec<usize> {
     let probe = clone_fixture(&r.base);
     let (mut s, log) = flaky_session(&probe, &[r.a + 1], true);
-    let e = err_of(s.run("test.writeFiles", &move_params(5)));
+    let e = err_of(s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()));
     assert!(!e.details.contains_key("unrestored"), "with one failing op the compensation succeeds: {:?}", e.details);
     assert_eq!(content(&probe.ws), r.before);
     let ops = log.lock().unwrap().clone();
@@ -416,7 +419,7 @@ fn a_refused_rollback_is_finished_by_the_next_commit() {
     let r = reference();
     let fx = clone_fixture(&r.base);
     let (mut s, _) = flaky_session(&fx, &stuck_failures(&r), true);
-    let e = err_of(s.run("test.writeFiles", &move_params(5)));
+    let e = err_of(s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()));
     assert!(e.details.contains_key("unrestored"), "{:?}", e.details);
     assert_ne!(content(&fx.ws), r.before);
     assert!(!s.can_undo(), "a failed command leaves no undo step");
@@ -434,10 +437,10 @@ fn a_pending_recovery_that_is_refused_blocks_the_next_commit() {
     let r = reference();
     let fx = clone_fixture(&r.base);
     let (mut s, _) = flaky_session(&fx, &stuck_failures(&r), true);
-    err_of(s.run("test.writeFiles", &move_params(5)));
+    err_of(s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()));
     // Someone edits a file the journal covers: recovery must not overwrite it.
     std::fs::write(fx.ws.join("pages/l0.md"), "edited by hand").unwrap();
-    let e = err_of(s.run("test.writeFiles", &writes(&[("pages/z.md", "z")])));
+    let e = err_of(s.run("test.writeFiles", &writes(&[("pages/z.md", "z")]), &notecraft_engine::Actor::app()));
     assert_eq!(code(&e), "read_only");
     assert_eq!(detail(&e, "reason"), Some("recovery"));
     assert!(!fx.ws.join("pages/z.md").exists(), "the command did not run");
@@ -448,7 +451,7 @@ fn a_pending_recovery_that_is_refused_blocks_the_next_commit() {
     let h = full_state(&fx.ws);
     for id in ["test.writeFiles", "edit.undo"] {
         let params = if id == "edit.undo" { json!({}) } else { writes(&[("pages/y.md", "y")]) };
-        let e = err_of(s.run(id, &params));
+        let e = err_of(s.run(id, &params, &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "read_only", "{id}");
         assert_eq!(detail(&e, "reason"), Some("recovery"), "{id}");
         assert_eq!(full_state(&fx.ws), h, "{id}: nothing else is written");
@@ -489,7 +492,7 @@ fn at_l0_10_c_a_file_changed_by_someone_else_is_left_and_listed() {
     let h = full_state(&fx.ws);
     for id in ["test.writeFiles", "edit.undo"] {
         let params = if id == "edit.undo" { json!({}) } else { writes(&[("pages/z.md", "z")]) };
-        let e = err_of(s.run(id, &params));
+        let e = err_of(s.run(id, &params, &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "read_only", "{id}");
         assert_eq!(detail(&e, "reason"), Some("recovery"), "{id}");
     }
@@ -621,7 +624,7 @@ fn a_journal_is_not_replayed_when_the_open_may_not_write() {
     let fx = committed(&r);
     let h = full_state(&fx.ws);
     let mut s = bare_session();
-    let opened = s.run("workspace.open", &json!({"path": fx.project.to_str().unwrap(), "readOnly": true})).unwrap();
+    let opened = s.run("workspace.open", &json!({"path": fx.project.to_str().unwrap(), "readOnly": true}), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["readOnly"], json!(true));
     assert_eq!(opened["readOnlyReason"], json!("requested"));
     assert_not_replayed(&opened, &fx, &h, "requested");
@@ -633,7 +636,7 @@ fn a_journal_is_not_replayed_when_the_open_may_not_write() {
     std::fs::create_dir_all(&w).unwrap();
     let mut s = bare_session();
     s.set_roots(Some(Roots::new(fx.dir.path(), &w).unwrap()));
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_not_replayed(&opened, &fx, &h, "outside the write root");
 
     // A newer format.
@@ -855,7 +858,7 @@ fn cache_and_local_are_reserved_in_any_case_and_only_at_the_first_segment() {
             let (mut s, ctl) = crash_session(&fx, usize::MAX);
             let item = if remove { json!({"path": path, "remove": true}) } else { json!({"path": path, "content": "x"}) };
             let params = json!({"files": [{"path": "pages/a.md", "content": "1"}, item]});
-            let e = err_of(s.run("test.writeFiles", &params));
+            let e = err_of(s.run("test.writeFiles", &params, &notecraft_engine::Actor::app()));
             assert_eq!(code(&e), "io", "{path}");
             assert_eq!(detail(&e, "reason"), Some("reserved"), "{path}");
             assert!(e.details.contains_key("path"), "{path}");
@@ -896,7 +899,7 @@ fn open_with_roots_on_the_workspace_folder_leaves_the_project_folder_alone() {
 
     let mut s = bare_session();
     s.set_roots(Some(Roots::new(&fx.ws, &fx.ws).unwrap()));
-    let opened = s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    let opened = s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(opened["readOnly"], json!(false));
     assert_eq!(outside(&fx), before, "nothing outside the write root is touched");
     assert_eq!(std::fs::read(stray.join("precious.md")).unwrap(), b"keep me");
@@ -910,12 +913,12 @@ fn a_command_after_a_refused_rollback_reads_the_recovered_bytes() {
     let path = "pages/l0.md";
     // The disk stops after the first apply op: neither the move nor its compensation completes.
     let (mut s, ctl) = crash_append_session(&fx, r.a);
-    let e = err_of(s.run("test.writeFiles", &move_params(5)));
+    let e = err_of(s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()));
     assert!(e.details.contains_key("unrestored"), "{:?}", e.details);
     assert_ne!(content(&fx.ws).get(path), r.after.get(path), "{path} is not yet rewritten");
     ctl.heal();
 
-    s.run("test.append", &json!({ "path": path })).unwrap();
+    s.run("test.append", &json!({ "path": path }), &notecraft_engine::Actor::app()).unwrap();
     let mut expect = r.after.clone();
     expect.get_mut(path).unwrap().extend_from_slice(SUFFIX.as_bytes());
     assert_eq!(content(&fx.ws), expect, "the append is built on the recovered (after) file, not the half-applied one");
@@ -935,19 +938,19 @@ fn undo_and_redo_run_a_pending_recovery_first() {
         let fx = clone_fixture(&r.base);
         fx.dir.put("proj/notecraft/pages/solo.md", "solo\n");
         let (mut s, ctl) = crash_append_session(&fx, usize::MAX);
-        s.run("test.append", &json!({ "path": target })).unwrap();
+        s.run("test.append", &json!({ "path": target }), &notecraft_engine::Actor::app()).unwrap();
         assert_eq!(content(&fx.ws)[target], edited);
         if redo {
-            s.run("edit.undo", &json!({})).unwrap();
+            s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
             assert_eq!(content(&fx.ws)[target], original);
         }
         ctl.crash_after_more(r.a);
-        let e = err_of(s.run("test.writeFiles", &move_params(5)));
+        let e = err_of(s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()));
         assert!(e.details.contains_key("unrestored"), "redo={redo}: {:?}", e.details);
         ctl.heal();
 
         let (cmd, want) = if redo { ("edit.redo", &edited) } else { ("edit.undo", &original) };
-        s.run(cmd, &json!({})).unwrap();
+        s.run(cmd, &json!({}), &notecraft_engine::Actor::app()).unwrap();
         let mut expect = r.after.clone();
         expect.insert(target.to_string(), want.clone());
         assert_eq!(content(&fx.ws), expect, "redo={redo}: {cmd} acts on the recovered tree");
@@ -984,7 +987,7 @@ fn a_failed_journal_clear_is_recovered_before_the_next_commit() {
     let r = reference();
     let fx = clone_fixture(&r.base);
     let (mut s, log) = flaky_session(&fx, &[r.r], true);
-    s.run("test.writeFiles", &move_params(5)).expect("the targets all hold their after bytes: success");
+    s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).expect("the targets all hold their after bytes: success");
     let ops = mutating(&log.lock().unwrap());
     assert!(is_journal(&ops[r.r - 1].1) && ops[r.r - 1].0 == Op::Remove, "the failed op is the journal's removal: {ops:?}");
     assert_eq!(content(&fx.ws), r.after);
@@ -1006,11 +1009,11 @@ fn a_target_changed_since_the_engine_read_it_is_a_conflict() {
         std::fs::write(on_disk(name), "one").unwrap();
     }
     let mut s = append_bare_session();
-    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
 
     let expect_conflict = |s: &mut Session, label: &str, files: &[(&str, &str)], path: &str| {
         let h0 = full_state(&fx.ws);
-        let e = err_of(s.run("test.writeFiles", &writes(files)));
+        let e = err_of(s.run("test.writeFiles", &writes(files), &notecraft_engine::Actor::app()));
         assert_eq!(code(&e), "conflict", "{label}: {e:?}");
         assert_eq!(detail(&e, "path"), Some(path), "{label}");
         assert_eq!(detail(&e, "reason"), Some("changed"), "{label}");
@@ -1054,13 +1057,13 @@ fn a_target_changed_since_the_engine_read_it_is_a_conflict() {
     // A command that reads and writes in one go is its own baseline.
     read_via_command(&mut s, "pages/q.md");
     std::fs::write(on_disk("q"), "edited").unwrap();
-    s.run("test.append", &json!({ "path": "pages/q.md" })).unwrap();
+    s.run("test.append", &json!({ "path": "pages/q.md" }), &notecraft_engine::Actor::app()).unwrap();
     assert_eq!(std::fs::read(on_disk("q")).unwrap(), format!("edited{SUFFIX}").into_bytes());
 
     // Opening a workspace forgets what was read before.
     read_via_command(&mut s, "pages/w.md");
     std::fs::write(on_disk("w"), "edited").unwrap();
-    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     write_ok(&mut s, &[("pages/w.md", "mine"), ("pages/b3.md", "b")]);
     assert_eq!(std::fs::read(on_disk("w")).unwrap(), b"mine");
 }
@@ -1071,17 +1074,17 @@ fn a_commit_writes_nothing_under_cache() {
     let fx = move_fixture();
     assert!(!fx.ws.join(".cache").exists());
     let (mut s, _) = reopen(&fx);
-    s.run("test.writeFiles", &move_params(5)).unwrap();
+    s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).unwrap();
     assert!(!fx.ws.join(".cache").exists(), "`.cache/` is not ours to create");
-    s.run("edit.undo", &json!({})).unwrap();
+    s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     assert!(!fx.ws.join(".cache").exists());
 
     std::fs::create_dir_all(fx.ws.join(".cache/sub")).unwrap();
     std::fs::write(fx.ws.join(".cache/sub/index.bin"), [1u8, 2, 3]).unwrap();
     let planted = tree(&fx.ws.join(".cache"));
-    s.run("test.writeFiles", &move_params(5)).unwrap();
-    s.run("edit.undo", &json!({})).unwrap();
-    let _ = s.run("test.writeFiles", &writes(&[("pages/a.md", "1")]));
+    s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app()).unwrap();
+    s.run("edit.undo", &json!({}), &notecraft_engine::Actor::app()).unwrap();
+    let _ = s.run("test.writeFiles", &writes(&[("pages/a.md", "1")]), &notecraft_engine::Actor::app());
     assert_eq!(tree(&fx.ws.join(".cache")), planted, "a 12-file move and its undo leave `.cache/` as it was");
 }
 
@@ -1109,7 +1112,7 @@ fn a_crash_during_the_compensation_recovers_to_one_side() {
         // The second apply op fails on its own, as a disk error would; then the disk dies after
         // `m` more successful ops of the compensation.
         ctl.fail_at.store(r.a + 1, std::sync::atomic::Ordering::SeqCst);
-        let _ = s.run("test.writeFiles", &move_params(5));
+        let _ = s.run("test.writeFiles", &move_params(5), &notecraft_engine::Actor::app());
         (fx, ctl)
     };
     let (_, probe) = run(usize::MAX - r.a);
@@ -1151,7 +1154,7 @@ fn a_temporary_without_a_journal_is_rolled_back() {
     let removal = journal_position(&ctl.ops(), Op::Remove, 0).unwrap();
     let applied = clone_fixture(&r.base);
     let (mut s, _) = crash_session(&applied, removal - 1);
-    let _ = s.run("test.writeFiles", &writes(&[a, b]));
+    let _ = s.run("test.writeFiles", &writes(&[a, b]), &notecraft_engine::Actor::app());
     assert_eq!(journal_paths(&applied.ws).len(), 1, "a committed, fully applied journal");
 
     let fx = crashed(&r, r.h - 1);
@@ -1178,14 +1181,14 @@ fn recovery_inside_a_session_replays_before_the_handler_reads() {
     let r = reference();
     let fx = clone_fixture(&r.base);
     let mut s = append_bare_session();
-    s.run("workspace.open", &path_param(&fx.project)).unwrap();
+    s.run("workspace.open", &path_param(&fx.project), &notecraft_engine::Actor::app()).unwrap();
     // Another process crashed after its commit point while this session was open.
     let planted = crashed(&r, r.h + 2);
     copy_state(&planted, &fx);
     assert_ne!(content(&fx.ws), r.after);
 
     let path = "pages/l0.md";
-    s.run("test.append", &json!({ "path": path })).unwrap();
+    s.run("test.append", &json!({ "path": path }), &notecraft_engine::Actor::app()).unwrap();
     let mut expect = r.after.clone();
     expect.get_mut(path).unwrap().extend_from_slice(SUFFIX.as_bytes());
     assert_eq!(content(&fx.ws), expect, "the handler read the recovered bytes of the other process's commit");

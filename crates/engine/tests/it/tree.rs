@@ -37,17 +37,17 @@ impl W {
         let project = dir.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
         let mut s = Session::new(registry());
-        let made = s.run("workspace.create", &path_param(&project)).unwrap();
+        let made = s.run("workspace.create", &path_param(&project), &notecraft_engine::Actor::app()).unwrap();
         let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
         W { _dir: dir, project, ws, s }
     }
 
     fn ok(&mut self, id: &str, params: Value) -> Value {
-        self.s.run(id, &params).unwrap_or_else(|e| panic!("{id} {params} failed: {e}"))
+        self.s.run(id, &params, &notecraft_engine::Actor::app()).unwrap_or_else(|e| panic!("{id} {params} failed: {e}"))
     }
 
     fn err(&mut self, id: &str, params: Value) -> CmdError {
-        self.s.run(id, &params).expect_err("the command should fail")
+        self.s.run(id, &params, &notecraft_engine::Actor::app()).expect_err("the command should fail")
     }
 
     fn create(&mut self, params: Value) -> (String, String) {
@@ -100,7 +100,7 @@ impl W {
     /// A new session over the same files: what a reopen shows.
     fn reopen(&self) -> Session {
         let mut s = Session::new(registry());
-        s.run("workspace.open", &path_param(&self.project)).unwrap();
+        s.run("workspace.open", &path_param(&self.project), &notecraft_engine::Actor::app()).unwrap();
         s
     }
 }
@@ -490,7 +490,7 @@ fn at_l1_02_c_moving_the_last_sibling_between_the_first_two_changes_only_its_fil
 
     // After a reopen the order is the same.
     let mut again = w.reopen();
-    let listed = again.run("page.list", &json!({})).unwrap();
+    let listed = again.run("page.list", &json!({}), &notecraft_engine::Actor::app()).unwrap();
     let got: Vec<&str> = listed["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
     assert_eq!(got, vec![s1.as_str(), s3.as_str(), s2.as_str()]);
 
