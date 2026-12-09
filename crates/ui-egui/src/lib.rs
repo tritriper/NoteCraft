@@ -7,18 +7,29 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod app;
+mod b64;
 pub mod capture;
 mod commands;
 mod control;
 mod desktop;
 mod error;
 mod host;
+mod metrics;
+mod palette;
 mod parity;
+mod shell;
+mod shortcut;
+mod tree;
 
 pub use app::{EMPTY_STATE_TITLE, NotecraftApp};
-pub use commands::{UI_CREATE_WORKSPACE, UI_INSPECT, UI_OPEN_WORKSPACE, UI_SCREENSHOT, register_commands};
+pub use commands::{
+    UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
+    UI_TRASH, register_commands,
+};
 pub use control::{ControlConfig, ControlServer, default_token_dir};
 pub use desktop::{DesktopOptions, run_desktop, run_desktop_with};
 pub use error::UiError;
 pub use host::{ControlHost, UI_LOCK_WAIT};
+pub use metrics::Metrics;
 pub use parity::coverage;
+pub use shell::ShellLayout;

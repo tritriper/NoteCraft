@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 9 of 143.
+Covered: 11 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,11 +31,11 @@ Covered: 9 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (3 of 48 covered)
+## L1 — Pages (5 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
-- [ ] F-PG-03 — Trash, restore, permanently delete, empty trash (P)
+- [x] F-PG-03 — Trash, restore, permanently delete, empty trash (P)
 - [x] F-PG-04 — Page tree: nest, move, reorder; cycles refused (P)
 - [ ] F-PG-05 — Read a page with its revision (P)
 - [ ] F-PG-06 — Page icon (emoji) (P)
@@ -66,7 +66,7 @@ Covered: 9 of 143.
 - [ ] F-GT-03 — External changes detected and reloaded (all)
 - [ ] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
 - [ ] F-AG-04 — Pages through MCP: read, write, replace a section (P)
-- [ ] F-UI-02 — Sidebar page tree and page editor (P, UI)
+- [x] F-UI-02 — Sidebar page tree and page editor (P, UI)
 - [ ] F-GT-10 — Adopt foreign Markdown files (P)
 - [ ] F-BL-20 — Lazy block ids (P)
 - [ ] F-PG-10 — Order keys after merges (P)

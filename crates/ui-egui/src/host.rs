@@ -28,14 +28,14 @@ const NOT_IMPLEMENTED: [&str; 4] = ["workspace.inspect", "ui.click", "ui.key", "
 /// The app's session and window state, and the control channel that drives them.
 pub struct ControlHost {
     app: NotecraftApp,
-    session: Session,
     channel: Option<(ControlServer, Receiver<ControlRequest>)>,
 }
 
 impl ControlHost {
-    pub fn new(app: NotecraftApp, mut session: Session) -> ControlHost {
+    pub fn new(mut app: NotecraftApp, mut session: Session) -> ControlHost {
         session.set_lock_wait(UI_LOCK_WAIT);
-        ControlHost { app, session, channel: None }
+        app.attach_session(session);
+        ControlHost { app, channel: None }
     }
 
     /// Starts the control channel. A port in use is an error naming it.
@@ -70,7 +70,7 @@ impl ControlHost {
 
     /// Runs a command by id for `actor`: `ui.*` in the window, everything else in the session.
     fn execute_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
-        if id.split_once('.').is_some_and(|(area, _)| area == "ui") { self.app.run_command(id, params) } else { self.session.run(id, params, actor) }
+        self.app.run_as(id, params, actor)
     }
 
     /// One request of the control channel (its actor is `control`): the methods of commands.md §9.2,
@@ -81,7 +81,7 @@ impl ControlHost {
                 .with_detail("reason", "notImplemented"));
         }
         match method {
-            "engine.commands" => Ok(json!({ "commands": self.session.registry().list().iter().map(|c| c.to_json()).collect::<Vec<_>>() })),
+            "engine.commands" => Ok(json!({ "commands": self.app.session().registry().list().iter().map(|c| c.to_json()).collect::<Vec<_>>() })),
             "engine.execute" => {
                 let object = params.as_object().ok_or_else(|| CmdError::invalid(None, "engine.execute takes an object"))?;
                 let command = object

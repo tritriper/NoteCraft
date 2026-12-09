@@ -1,0 +1,607 @@
+//! The shell: sidebar (page tree), editor area, status line and the palette overlay. Regions are
+//! placed from the theme's metrics with a gap between them, so none overlaps another; below the
+//! narrow threshold the sidebar collapses to a toggle and takes the place of the editor when shown.
+//! Every state change goes through `NotecraftApp::run_command` (rule 14).
+
+use egui::accesskit::Role;
+use egui::{Align, Align2, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use serde_json::{Value, json};
+
+use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
+use crate::commands::{UI_OPEN_PAGE, UI_SIDEBAR};
+use crate::palette::{self, Invocation, Prompt};
+use crate::shortcut;
+use crate::tree::{Key as TreeKey, Row, Step};
+
+/// Where the regions of the last frame stand, for tests and automation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellLayout {
+    /// `None` when the sidebar is hidden or collapsed.
+    pub sidebar: Option<Rect>,
+    /// `None` when the sidebar takes its place (narrow window).
+    pub editor: Option<Rect>,
+    pub status: Rect,
+}
+
+impl Default for ShellLayout {
+    fn default() -> ShellLayout {
+        ShellLayout { sidebar: None, editor: None, status: Rect::ZERO }
+    }
+}
+
+fn row_id(page: &str) -> Id {
+    Id::unique(("nc-row", page))
+}
+
+fn page_id() -> Id {
+    Id::unique("nc-page")
+}
+
+fn palette_input_id() -> Id {
+    Id::unique("nc-palette-input")
+}
+
+fn shown(title: &str) -> String {
+    if title.is_empty() { tr("Untitled").to_owned() } else { title.to_owned() }
+}
+
+/// What a panel asks for; applied after the frame's widgets are drawn.
+enum Act {
+    Step(Step),
+    Run(&'static str, Value),
+    Click { page: String, disclosure: bool },
+    Drop { page: String, target: String },
+}
+
+impl NotecraftApp {
+    pub(crate) fn shell_ui(&mut self, ui: &mut Ui) {
+        let m = self.metrics;
+        let full = ui.max_rect();
+        self.narrow = full.width() < m.narrow_below;
+        self.handle_shortcuts(ui);
+        let status = Rect::from_min_max(pos2(full.min.x, (full.max.y - m.status_height).max(full.min.y)), full.max);
+        let body = Rect::from_min_max(full.min, pos2(full.max.x, (status.min.y - m.gap).max(full.min.y)));
+        let (side, editor) = if self.sidebar_visible() {
+            if self.narrow {
+                (Some(body), None)
+            } else {
+                let w = m.sidebar_width.min(body.width());
+                let side = Rect::from_min_max(body.min, pos2(body.min.x + w, body.max.y));
+                let editor = Rect::from_min_max(pos2((side.max.x + m.gap).min(body.max.x), body.min.y), body.max);
+                (Some(side), Some(editor))
+            }
+        } else {
+            (None, Some(body))
+        };
+        self.layout = ShellLayout { sidebar: side, editor, status };
+        if let Some(rect) = side {
+            self.sidebar_ui(ui, rect);
+        }
+        if let Some(rect) = editor {
+            self.editor_ui(ui, rect);
+        }
+        self.status_ui(ui, status);
+        self.palette_ui(ui, full);
+        self.focus_pass(ui.ctx());
+    }
+
+    /// Runs the registry's shortcuts: a command that needs nothing more than what the window has.
+    fn handle_shortcuts(&mut self, ui: &mut Ui) {
+        if self.palette.is_some() {
+            return;
+        }
+        let page = self.tree.cursor.clone();
+        let mut bound: Vec<(&'static str, Modifiers, Key)> = self
+            .registry
+            .list()
+            .into_iter()
+            .filter_map(|c| {
+                let (mods, key) = shortcut::parse(c.shortcut?)?;
+                Some((c.id, mods, key))
+            })
+            .collect();
+        // The more specific shortcut first: `Shift+F6` before `F6`.
+        bound.sort_by_key(|(_, mods, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
+        for (id, mods, key) in bound {
+            let ready = self
+                .registry
+                .get(id)
+                .is_some_and(|s| matches!(palette::invocation(s, &self.session, page.as_deref(), self.command_enabled(id)), Invocation::Ready(_)));
+            if ready && ui.input_mut(|i| i.consume_key(mods, key)) {
+                let _ = self.run_command(id, &json!({}));
+                return;
+            }
+        }
+    }
+
+    fn panel(&self, ui: &mut Ui, rect: Rect, salt: &str, fill: craft_theme::ColorToken) -> Ui {
+        ui.painter().rect_filled(rect, self.metrics.pad / 2.0, self.colour(fill, ui.visuals().panel_fill));
+        let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(rect.shrink(self.metrics.pad)).layout(Layout::top_down(Align::Min)));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        child
+    }
+
+    fn sidebar_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        let m = self.metrics;
+        let region = ui.interact(rect, Id::unique("nc-sidebar"), Sense::hover());
+        ui.ctx().accesskit_node_builder(region.id, |n| {
+            n.set_role(Role::Tree);
+            n.set_label(tr("Pages"));
+        });
+        let mut sb = self.panel(ui, rect, "nc-sidebar-panel", craft_theme::ColorToken::SurfacePanel);
+        let mut acts: Vec<Act> = Vec::new();
+        let narrow = self.narrow;
+        sb.horizontal(|ui| {
+            ui.heading(tr("Pages"));
+            if ui.button(tr("New page")).clicked() {
+                acts.push(Act::Run("page.create", json!({})));
+            }
+            if narrow && ui.button(tr("Hide pages")).clicked() {
+                acts.push(Act::Run(UI_SIDEBAR, json!({ "show": false })));
+            }
+        });
+        let rows = self.tree.rows();
+        let cursor = self.tree.cursor.clone();
+        let open = self.page.as_ref().map(|p| p.id.clone());
+        let dragging = self.drag.clone();
+        let mut drag_started: Option<String> = None;
+        let mut hits: Vec<(String, Rect)> = Vec::new();
+        if rows.is_empty() {
+            sb.label(tr("No pages yet. Use New page."));
+        }
+        egui::ScrollArea::vertical().auto_shrink(false).show(&mut sb, |ui| {
+            for row in &rows {
+                let (_, rect) = ui.allocate_space(vec2(ui.available_width(), m.row_height));
+                let is_cursor = cursor.as_deref() == Some(row.id.as_str());
+                // One tab stop for the whole tree: only the cursor row takes focus (roving focus).
+                let mut sense = Sense::CLICK | Sense::DRAG;
+                if is_cursor {
+                    sense |= Sense::FOCUSABLE;
+                }
+                let resp = ui.interact(rect, row_id(&row.id), sense);
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, shown(&row.title)));
+                ui.ctx().accesskit_node_builder(resp.id, |n| {
+                    n.set_role(Role::TreeItem);
+                    n.set_level(row.depth + 1);
+                    n.set_selected(open.as_deref() == Some(row.id.as_str()));
+                    if row.has_children {
+                        n.set_expanded(row.expanded);
+                    }
+                });
+                hits.push((row.id.clone(), rect));
+                if resp.drag_started() {
+                    drag_started = Some(row.id.clone());
+                }
+                if resp.clicked() {
+                    let x = resp.interact_pointer_pos().map_or(f32::MAX, |p| p.x);
+                    let glyph_end = rect.min.x + (row.depth as f32 + 1.0) * m.indent;
+                    acts.push(Act::Click { page: row.id.clone(), disclosure: row.has_children && x < glyph_end });
+                }
+                if resp.has_focus() && is_cursor {
+                    let keys = [
+                        (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp, TreeKey::ReorderUp),
+                        (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown, TreeKey::ReorderDown),
+                        (Modifiers::NONE, Key::ArrowUp, TreeKey::Up),
+                        (Modifiers::NONE, Key::ArrowDown, TreeKey::Down),
+                        (Modifiers::NONE, Key::ArrowLeft, TreeKey::Left),
+                        (Modifiers::NONE, Key::ArrowRight, TreeKey::Right),
+                        (Modifiers::NONE, Key::Home, TreeKey::Home),
+                        (Modifiers::NONE, Key::End, TreeKey::End),
+                        (Modifiers::NONE, Key::Enter, TreeKey::Enter),
+                    ];
+                    for (mods, key, action) in keys {
+                        if ui.input_mut(|i| i.consume_key(mods, key)) {
+                            if let Some(step) = self.tree.step(&rows, row, action) {
+                                acts.push(Act::Step(step));
+                            }
+                            break;
+                        }
+                    }
+                }
+                self.paint_row(ui, row, rect, &resp, (open.as_deref() == Some(row.id.as_str()), dragging.as_deref()));
+            }
+        });
+        if drag_started.is_some() {
+            self.drag = drag_started;
+        }
+        if let Some(page) = self.drag.clone()
+            && ui.input(|i| i.pointer.any_released())
+        {
+            let at = ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+            if let Some(target) = at.and_then(|p| hits.iter().find(|(_, r)| r.contains(p)).map(|(id, _)| id.clone()))
+                && self.may_drop(&page, &target)
+            {
+                acts.push(Act::Drop { page, target });
+            }
+            self.drag = None;
+        }
+        for act in acts {
+            self.apply(act);
+        }
+    }
+
+    /// Whether `page` may be dropped onto `target`: not onto itself or into its own subtree.
+    fn may_drop(&self, page: &str, target: &str) -> bool {
+        !self.tree.within(page, target)
+    }
+
+    fn paint_row(&self, ui: &Ui, row: &Row, rect: Rect, resp: &egui::Response, state: (bool, Option<&str>)) {
+        let (is_open, dragging) = state;
+        use craft_theme::ColorToken as C;
+        let m = self.metrics;
+        let p = ui.painter();
+        let drop_ok = dragging.is_some_and(|d| resp.hovered() && self.may_drop(d, &row.id));
+        let drop_refused = dragging.is_some_and(|d| resp.hovered() && !self.may_drop(d, &row.id));
+        if drop_ok {
+            p.rect_filled(rect, 2.0, self.colour(C::AccentSoft, ui.visuals().selection.bg_fill));
+            p.rect_stroke(
+                rect,
+                2.0,
+                Stroke::new(m.focus_width, self.colour(C::AccentBorder, ui.visuals().selection.stroke.color)),
+                StrokeKind::Inside,
+            );
+        } else if is_open {
+            p.rect_filled(rect, 2.0, self.colour(C::StateSelected, ui.visuals().selection.bg_fill));
+        } else if resp.hovered() && !drop_refused {
+            p.rect_filled(rect, 2.0, self.colour(C::StateHover, ui.visuals().widgets.hovered.bg_fill));
+        }
+        if drop_refused {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
+        let text_colour = self.colour(C::TextNormal, ui.visuals().text_color());
+        let x = rect.min.x + row.depth as f32 * m.indent;
+        if row.has_children {
+            let c = pos2(x + m.indent / 2.0, rect.center().y);
+            let s = m.indent / 4.0;
+            let points = if row.expanded {
+                vec![c + vec2(-s, -s / 2.0), c + vec2(s, -s / 2.0), c + vec2(0.0, s)]
+            } else {
+                vec![c + vec2(-s / 2.0, -s), c + vec2(-s / 2.0, s), c + vec2(s, 0.0)]
+            };
+            p.add(Shape::convex_polygon(points, text_colour, Stroke::NONE));
+        }
+        let font = egui::FontId::proportional(m.body_size);
+        let weight_marker = if is_open { Stroke::new(1.0, text_colour) } else { Stroke::NONE };
+        p.text(pos2(x + m.indent, rect.center().y), Align2::LEFT_CENTER, shown(&row.title), font, text_colour);
+        if is_open {
+            // The open page is also marked by a bar, not by colour alone.
+            p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(m.focus_width, weight_marker.color));
+        }
+        if resp.has_focus() {
+            p.rect_stroke(rect, 2.0, Stroke::new(m.focus_width, self.colour(C::LineFocus, ui.visuals().selection.stroke.color)), StrokeKind::Inside);
+        }
+    }
+
+    fn apply(&mut self, act: Act) {
+        match act {
+            Act::Run(id, params) => {
+                let _ = self.run_command(id, &params);
+            }
+            Act::Click { page, disclosure } => {
+                self.tree.cursor = Some(page.clone());
+                self.focus_request = Some(Focus::Tree);
+                if disclosure {
+                    self.toggle(&page);
+                } else {
+                    let _ = self.run_command(UI_OPEN_PAGE, &json!({ "page": page }));
+                }
+            }
+            Act::Drop { page, target } => {
+                if self.run_command("page.move", &json!({ "page": page, "parent": target })).is_ok() {
+                    self.tree.expanded.insert(target);
+                    self.tree.cursor = Some(page);
+                }
+            }
+            Act::Step(step) => match step {
+                Step::Goto(id) => {
+                    self.tree.cursor = Some(id);
+                    self.focus_request = Some(Focus::Tree);
+                }
+                Step::Expand(id) => {
+                    self.tree.expanded.insert(id);
+                }
+                Step::Collapse(id) => {
+                    self.tree.expanded.remove(&id);
+                }
+                Step::Open(id) => {
+                    let _ = self.run_command(UI_OPEN_PAGE, &json!({ "page": id }));
+                }
+                Step::MoveAfter { page, sibling } => {
+                    let _ = self.run_command("page.move", &json!({ "page": page, "after": sibling }));
+                    self.focus_request = Some(Focus::Tree);
+                }
+                Step::MoveBefore { page, sibling } => {
+                    let _ = self.run_command("page.move", &json!({ "page": page, "before": sibling }));
+                    self.focus_request = Some(Focus::Tree);
+                }
+            },
+        }
+    }
+
+    fn toggle(&mut self, id: &str) {
+        if !self.tree.expanded.remove(id) {
+            self.tree.expanded.insert(id.to_owned());
+        }
+    }
+
+    fn editor_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        let mut ed = self.panel(ui, rect, "nc-editor-panel", craft_theme::ColorToken::SurfacePage);
+        if !self.sidebar_visible() && ed.button(tr("Show pages")).clicked() {
+            let _ = self.run_command(UI_SIDEBAR, &json!({ "show": true }));
+        }
+        match self.view {
+            View::Trash => self.trash_ui(&mut ed),
+            View::Page => self.page_ui(&mut ed),
+        }
+    }
+
+    fn page_ui(&mut self, ui: &mut Ui) {
+        let m = self.metrics;
+        let Some(page) = &self.page else {
+            ui.label(tr("Select a page in the sidebar to read it."));
+            return;
+        };
+        let title = shown(&page.title);
+        let region = ui.available_rect_before_wrap();
+        let resp = ui.interact(region, page_id(), Sense::focusable_noninteractive());
+        ui.ctx().accesskit_node_builder(resp.id, |n| {
+            n.set_role(Role::Document);
+            n.set_label(title.clone());
+            n.set_read_only();
+        });
+        if resp.has_focus() {
+            ui.painter().rect_stroke(
+                region,
+                2.0,
+                Stroke::new(m.focus_width, self.colour(craft_theme::ColorToken::LineFocus, ui.visuals().selection.stroke.color)),
+                StrokeKind::Inside,
+            );
+        }
+        ui.heading(&title);
+        ui.label(tr("This page is read-only until block editing arrives."));
+        ui.add_space(m.gap);
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &page.body {
+            Body::Text(text) => {
+                ui.label(text);
+            }
+            Body::Missing(why) => {
+                ui.label(tr(why));
+            }
+        });
+    }
+
+    fn trash_ui(&mut self, ui: &mut Ui) {
+        let mut acts: Vec<Act> = Vec::new();
+        let mut confirm = self.confirm.clone();
+        let mut close = false;
+        ui.horizontal(|ui| {
+            ui.heading(tr("Trash"));
+            if ui.button(tr("Close trash")).clicked() {
+                close = true;
+            }
+        });
+        ui.label(tr("Automatic purge is not applied in this version: pages stay in the trash until you delete them."));
+        let empty = self.trash.is_empty();
+        if empty {
+            ui.label(tr("The trash is empty."));
+        } else if confirm == Some(Confirm::EmptyTrash) {
+            ui.horizontal(|ui| {
+                let b = ui.button(tr("Confirm empty trash"));
+                if b.clicked() {
+                    acts.push(Act::Run("page.emptyTrash", json!({})));
+                    confirm = None;
+                }
+                if ui.button(tr("Cancel")).clicked() {
+                    confirm = None;
+                }
+            });
+        } else if ui.button(tr("Empty trash")).clicked() {
+            confirm = Some(Confirm::EmptyTrash);
+        }
+        for (id, title) in &self.trash {
+            ui.push_id(id, |ui| {
+                let row = ui.horizontal(|ui| {
+                    ui.label(shown(title));
+                    let name = |verb: &str| format!("{} {}", tr(verb), shown(title));
+                    let restore = ui.button(tr("Restore"));
+                    ui.ctx().accesskit_node_builder(restore.id, |n| n.set_label(name("Restore")));
+                    if restore.clicked() {
+                        acts.push(Act::Run("page.restore", json!({ "page": id })));
+                    }
+                    if confirm == Some(Confirm::Delete(id.clone())) {
+                        let sure = ui.button(tr("Confirm delete forever"));
+                        ui.ctx().accesskit_node_builder(sure.id, |n| n.set_label(name("Confirm delete forever")));
+                        if sure.clicked() {
+                            acts.push(Act::Run("page.delete", json!({ "page": id })));
+                            confirm = None;
+                        }
+                        if ui.button(tr("Cancel")).clicked() {
+                            confirm = None;
+                        }
+                    } else {
+                        let delete = ui.button(tr("Delete forever"));
+                        ui.ctx().accesskit_node_builder(delete.id, |n| n.set_label(name("Delete forever")));
+                        if delete.clicked() {
+                            confirm = Some(Confirm::Delete(id.clone()));
+                        }
+                    }
+                });
+                row.response.widget_info(|| WidgetInfo::labeled(Role::Label, true, shown(title)));
+                ui.ctx().accesskit_node_builder(row.response.id, |n| {
+                    n.set_role(Role::ListItem);
+                    n.set_label(shown(title));
+                });
+            });
+        }
+        self.confirm = confirm;
+        if close {
+            self.view = View::Page;
+            self.confirm = None;
+        }
+        for act in acts {
+            self.apply(act);
+        }
+    }
+
+    fn status_ui(&mut self, ui: &mut Ui, rect: Rect) {
+        let m = self.metrics;
+        let region = ui.interact(rect, Id::unique("nc-status"), Sense::hover());
+        ui.ctx().accesskit_node_builder(region.id, |n| {
+            n.set_role(Role::Status);
+            n.set_label(tr("Status"));
+        });
+        ui.painter().rect_filled(rect, 0.0, self.colour(craft_theme::ColorToken::SurfaceChrome, ui.visuals().panel_fill));
+        let mut st = ui.new_child(
+            UiBuilder::new().id_salt("nc-status-row").max_rect(rect.shrink2(vec2(m.pad, 0.0))).layout(Layout::left_to_right(Align::Center)),
+        );
+        st.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let (name, read_only) = self.workspace.as_ref().map(|w| (w.name.clone(), w.read_only)).unwrap_or_default();
+        st.label(name);
+        let pages = self.tree.len();
+        st.label(if pages == 1 { tr("1 page").to_owned() } else { format!("{pages} {}", tr("pages")) });
+        st.label(if self.notices == 1 { tr("1 notice").to_owned() } else { format!("{} {}", self.notices, tr("notices")) });
+        st.label(if read_only { tr("Read-only workspace") } else { tr("Saved") });
+        if !self.status.is_empty() {
+            let said = st.label(&self.status);
+            // A change of the message is announced without moving focus.
+            st.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
+        }
+    }
+
+    fn palette_ui(&mut self, ui: &mut Ui, full: Rect) {
+        let Some(mut pal) = self.palette.take() else { return };
+        let m = self.metrics;
+        let ctx = ui.ctx().clone();
+        let width = m.palette_width.min((full.width() - 2.0 * m.pad).max(m.row_height));
+        let at: Pos2 = pos2(full.center().x - width / 2.0, full.min.y + m.pad * 3.0);
+        let page = self.tree.cursor.clone();
+        let entries = if pal.prompt.is_none() {
+            palette::entries(&self.registry, &self.session, page.as_deref(), &|id| self.command_enabled(id), &pal.query)
+        } else {
+            Vec::new()
+        };
+        if pal.selected >= entries.len() {
+            pal.selected = entries.iter().position(|e| e.enabled()).unwrap_or(0);
+        }
+        let mut run: Option<(&'static str, Value)> = None;
+        let mut ask: Option<Prompt> = None;
+        let mut close = false;
+        let mut cancel_prompt = false;
+        let fill = self.colour(craft_theme::ColorToken::SurfaceRaised, ui.visuals().window_fill);
+        let edge = self.colour(craft_theme::ColorToken::LineBorder, ui.visuals().window_stroke.color);
+        egui::Area::new(Id::unique("nc-palette")).order(Order::Foreground).fixed_pos(at).show(&ctx, |ui| {
+            egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, edge)).inner_margin(m.pad).corner_radius(m.pad / 2.0).show(ui, |ui| {
+                ui.set_width(width - 2.0 * m.pad);
+                let name = pal
+                    .prompt
+                    .as_ref()
+                    .map_or_else(|| tr("Search commands").to_owned(), |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")));
+                if let Some(p) = &pal.prompt {
+                    ui.label(tr(p.label));
+                }
+                let (down, up) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
+                let edit = egui::TextEdit::singleline(&mut pal.query).id(palette_input_id()).hint_text(&name).desired_width(f32::INFINITY);
+                let input = ui.add(edit);
+                ctx.accesskit_node_builder(input.id, |n| n.set_label(name.clone()));
+                if input.changed() {
+                    pal.selected = 0;
+                }
+                let n = entries.len();
+                if down && n > 0 {
+                    pal.selected = (pal.selected + 1) % n;
+                }
+                if up && n > 0 {
+                    pal.selected = (pal.selected + n - 1) % n;
+                }
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if pal.prompt.is_some() {
+                        cancel_prompt = true;
+                    } else {
+                        close = true;
+                    }
+                }
+                let mut chosen: Option<usize> = if enter { Some(pal.selected) } else { None };
+                egui::ScrollArea::vertical().max_height(m.row_height * m.palette_rows as f32).show(ui, |ui| {
+                    for (i, e) in entries.iter().enumerate() {
+                        let text =
+                            if i == pal.selected && e.enabled() { egui::RichText::new(e.text()).strong() } else { egui::RichText::new(e.text()) };
+                        let button = ui.add_enabled(
+                            e.enabled(),
+                            egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)),
+                        );
+                        if button.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+                if let Some(e) = chosen.and_then(|i| entries.get(i)).filter(|e| e.enabled()) {
+                    match &e.invocation {
+                        Invocation::Ready(params) => run = Some((e.id, params.clone())),
+                        Invocation::Ask { fixed, fields } => {
+                            ask = Some(Prompt { command: e.id, label: e.label, params: fixed.clone(), pending: fields.clone() });
+                        }
+                        Invocation::Disabled(_) => {}
+                    }
+                }
+                if enter && let Some(p) = pal.prompt.as_mut() {
+                    if let Some(field) = p.pending.first().copied() {
+                        p.params.insert(field.to_owned(), Value::String(std::mem::take(&mut pal.query)));
+                        p.pending.remove(0);
+                    }
+                    if p.pending.is_empty() {
+                        run = Some((p.command, Value::Object(std::mem::take(&mut p.params))));
+                    }
+                }
+            });
+        });
+        if let Some(p) = ask {
+            pal.query.clear();
+            pal.prompt = Some(p);
+            self.focus_request = Some(Focus::Palette);
+        }
+        if cancel_prompt {
+            pal.prompt = None;
+            pal.query.clear();
+            self.focus_request = Some(Focus::Palette);
+        }
+        if run.is_some() || close {
+            self.focus_request = pal.return_focus;
+            if let Some((id, params)) = run {
+                let _ = self.run_command(id, &params);
+            }
+            // The palette is closed; `run_command` may have opened it again (`ui.palette` itself).
+        } else {
+            if pal.prompt.is_some() && self.focus_request.is_none() && self.last_focus != Some(Focus::Palette) {
+                self.focus_request = Some(Focus::Palette);
+            }
+            self.palette = Some(pal);
+        }
+    }
+
+    /// Sends focus where a command asked, and remembers where it is. A capture (`preview`) asks
+    /// for the remembered place again on its fresh context and leaves the pending request alone.
+    fn focus_pass(&mut self, ctx: &egui::Context) {
+        let id_of = |f: Focus, app: &NotecraftApp| match f {
+            Focus::Tree => app.tree.cursor.as_deref().map(row_id),
+            Focus::Page => Some(page_id()),
+            Focus::Palette => Some(palette_input_id()),
+        };
+        let want = self.focus_request.or(if self.preview { self.last_focus } else { None });
+        if let Some(f) = want
+            && let Some(id) = id_of(f, self)
+        {
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+        if !self.preview {
+            self.focus_request = None;
+            if let Some(now) = ctx.memory(|m| m.focused()) {
+                for f in [Focus::Tree, Focus::Page, Focus::Palette] {
+                    if id_of(f, self) == Some(now) {
+                        self.last_focus = Some(f);
+                    }
+                }
+            }
+        }
+    }
+}
