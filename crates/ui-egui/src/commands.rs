@@ -29,6 +29,9 @@ static OPEN_PAGE_FIELDS: [Field; 1] = [Field { name: "page", kind: Kind::Id, req
 static SIDEBAR_FIELDS: [Field; 1] =
     [Field { name: "show", kind: Kind::Bool, required: false, description: "true shows, false hides; absent toggles" }];
 
+static TRASH_FIELDS: [Field; 1] =
+    [Field { name: "show", kind: Kind::Bool, required: false, description: "false closes the trash view; default true" }];
+
 static SCREENSHOT_FIELDS: [Field; 4] = [
     Field {
         name: "path",
@@ -76,7 +79,7 @@ fn specs() -> [CommandSpec; 10] {
         spec(UI_OPEN_PAGE, "Open page", ParamsSchema(&OPEN_PAGE_FIELDS)),
         spec(UI_SIDEBAR, "Show or hide the sidebar", ParamsSchema(&SIDEBAR_FIELDS)),
         CommandSpec { shortcut: Some("Mod+K"), ..spec(UI_PALETTE, "Command palette", ParamsSchema::NONE) },
-        spec(UI_TRASH, "Open trash", ParamsSchema::NONE),
+        spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
         CommandSpec { shortcut: Some("Shift+F6"), ..spec(UI_FOCUS_PREVIOUS, "Focus previous region", ParamsSchema::NONE) },
     ]

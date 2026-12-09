@@ -88,3 +88,8 @@ Status: accepted (US-L0-07). Reversible.
     through `page.restore`, `page.delete`, `page.emptyTrash`; it says automatic purge (`trashRetentionDays`) is not applied.
 19. **`ui.screenshot` without `path`** returns `{mime, base64, width, height, bytes}` (at most 4 MiB of PNG, else
     `invalid_params`); with `path` it writes below the write root as before. This closes the `path?` gap of item 12.
+20. **Coverage and review fixes.** `ui.openPage` is enabled for the parity catalog only when the registry has `page.get`
+    (the editor cannot show a body without it, rule 15), so F-UI-02 stays unchecked. The palette is a `Dialog` named
+    "Command palette"; its input gets focus back after every Enter and its entries are named by their label first.
+    Corner radii, hairlines and the palette row count come from `Metrics` (`shape.radius`, `stroke.thin`). After a
+    restore or delete in the trash view, focus goes to the next row, else the "Trash" heading.

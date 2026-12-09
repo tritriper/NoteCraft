@@ -115,7 +115,7 @@ impl NotecraftApp {
     }
 
     fn panel(&self, ui: &mut Ui, rect: Rect, salt: &str, fill: craft_theme::ColorToken) -> Ui {
-        ui.painter().rect_filled(rect, self.metrics.pad / 2.0, self.colour(fill, ui.visuals().panel_fill));
+        ui.painter().rect_filled(rect, self.metrics.radius, self.colour(fill, ui.visuals().panel_fill));
         let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(rect.shrink(self.metrics.pad)).layout(Layout::top_down(Align::Min)));
         child.set_clip_rect(rect.intersect(ui.clip_rect()));
         child
@@ -124,10 +124,8 @@ impl NotecraftApp {
     fn sidebar_ui(&mut self, ui: &mut Ui, rect: Rect) {
         let m = self.metrics;
         let region = ui.interact(rect, Id::unique("nc-sidebar"), Sense::hover());
-        ui.ctx().accesskit_node_builder(region.id, |n| {
-            n.set_role(Role::Tree);
-            n.set_label(tr("Pages"));
-        });
+        // `widget_info` gives the node its bounds as well as its role and name.
+        region.widget_info(|| WidgetInfo::labeled(Role::Tree, true, tr("Pages")));
         let mut sb = self.panel(ui, rect, "nc-sidebar-panel", craft_theme::ColorToken::SurfacePanel);
         let mut acts: Vec<Act> = Vec::new();
         let narrow = self.narrow;
@@ -168,7 +166,10 @@ impl NotecraftApp {
                         n.set_expanded(row.expanded);
                     }
                 });
-                hits.push((row.id.clone(), rect));
+                // A row scrolled out of view is not a drop target.
+                if ui.is_rect_visible(rect) {
+                    hits.push((row.id.clone(), rect));
+                }
                 if resp.drag_started() {
                     drag_started = Some(row.id.clone());
                 }
@@ -233,17 +234,17 @@ impl NotecraftApp {
         let drop_ok = dragging.is_some_and(|d| resp.hovered() && self.may_drop(d, &row.id));
         let drop_refused = dragging.is_some_and(|d| resp.hovered() && !self.may_drop(d, &row.id));
         if drop_ok {
-            p.rect_filled(rect, 2.0, self.colour(C::AccentSoft, ui.visuals().selection.bg_fill));
+            p.rect_filled(rect, m.radius, self.colour(C::AccentSoft, ui.visuals().selection.bg_fill));
             p.rect_stroke(
                 rect,
-                2.0,
+                m.radius,
                 Stroke::new(m.focus_width, self.colour(C::AccentBorder, ui.visuals().selection.stroke.color)),
                 StrokeKind::Inside,
             );
         } else if is_open {
-            p.rect_filled(rect, 2.0, self.colour(C::StateSelected, ui.visuals().selection.bg_fill));
+            p.rect_filled(rect, m.radius, self.colour(C::StateSelected, ui.visuals().selection.bg_fill));
         } else if resp.hovered() && !drop_refused {
-            p.rect_filled(rect, 2.0, self.colour(C::StateHover, ui.visuals().widgets.hovered.bg_fill));
+            p.rect_filled(rect, m.radius, self.colour(C::StateHover, ui.visuals().widgets.hovered.bg_fill));
         }
         if drop_refused {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -261,14 +262,19 @@ impl NotecraftApp {
             p.add(Shape::convex_polygon(points, text_colour, Stroke::NONE));
         }
         let font = egui::FontId::proportional(m.body_size);
-        let weight_marker = if is_open { Stroke::new(1.0, text_colour) } else { Stroke::NONE };
+        let weight_marker = if is_open { Stroke::new(m.stroke_thin, text_colour) } else { Stroke::NONE };
         p.text(pos2(x + m.indent, rect.center().y), Align2::LEFT_CENTER, shown(&row.title), font, text_colour);
         if is_open {
             // The open page is also marked by a bar, not by colour alone.
             p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(m.focus_width, weight_marker.color));
         }
         if resp.has_focus() {
-            p.rect_stroke(rect, 2.0, Stroke::new(m.focus_width, self.colour(C::LineFocus, ui.visuals().selection.stroke.color)), StrokeKind::Inside);
+            p.rect_stroke(
+                rect,
+                m.radius,
+                Stroke::new(m.focus_width, self.colour(C::LineFocus, ui.visuals().selection.stroke.color)),
+                StrokeKind::Inside,
+            );
         }
     }
 
@@ -344,15 +350,12 @@ impl NotecraftApp {
         let title = shown(&page.title);
         let region = ui.available_rect_before_wrap();
         let resp = ui.interact(region, page_id(), Sense::focusable_noninteractive());
-        ui.ctx().accesskit_node_builder(resp.id, |n| {
-            n.set_role(Role::Document);
-            n.set_label(title.clone());
-            n.set_read_only();
-        });
+        resp.widget_info(|| WidgetInfo::labeled(Role::Document, true, title.clone()));
+        ui.ctx().accesskit_node_builder(resp.id, |n| n.set_read_only());
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 region,
-                2.0,
+                m.radius,
                 Stroke::new(m.focus_width, self.colour(craft_theme::ColorToken::LineFocus, ui.visuals().selection.stroke.color)),
                 StrokeKind::Inside,
             );
@@ -374,8 +377,18 @@ impl NotecraftApp {
         let mut acts: Vec<Act> = Vec::new();
         let mut confirm = self.confirm.clone();
         let mut close = false;
+        let mut next_focus: Option<Option<String>> = None;
+        let heading_id = Id::unique("nc-trash-heading");
+        // Where focus goes after a row left the list (set by the click of the frame before).
+        let want = self.trash_focus.take();
+        let want_row = want.clone().flatten().filter(|id| self.trash.iter().any(|(t, _)| t == id));
         ui.horizontal(|ui| {
-            ui.heading(tr("Trash"));
+            let heading = ui.heading(tr("Trash"));
+            let stop = ui.interact(heading.rect, heading_id, Sense::focusable_noninteractive());
+            stop.widget_info(|| WidgetInfo::labeled(Role::Heading, true, tr("Trash")));
+            if want.is_some() && want_row.is_none() {
+                ui.memory_mut(|m| m.request_focus(heading_id));
+            }
             if ui.button(tr("Close trash")).clicked() {
                 close = true;
             }
@@ -398,6 +411,12 @@ impl NotecraftApp {
         } else if ui.button(tr("Empty trash")).clicked() {
             confirm = Some(Confirm::EmptyTrash);
         }
+        let order: Vec<String> = self.trash.iter().map(|(id, _)| id.clone()).collect();
+        // The row after the one that leaves, else the one before, else the heading.
+        let after = |id: &str| {
+            let at = order.iter().position(|o| o == id)?;
+            order.get(at + 1).or_else(|| at.checked_sub(1).and_then(|p| order.get(p))).cloned()
+        };
         for (id, title) in &self.trash {
             ui.push_id(id, |ui| {
                 let row = ui.horizontal(|ui| {
@@ -405,13 +424,18 @@ impl NotecraftApp {
                     let name = |verb: &str| format!("{} {}", tr(verb), shown(title));
                     let restore = ui.button(tr("Restore"));
                     ui.ctx().accesskit_node_builder(restore.id, |n| n.set_label(name("Restore")));
+                    if want_row.as_deref() == Some(id.as_str()) {
+                        ui.memory_mut(|m| m.request_focus(restore.id));
+                    }
                     if restore.clicked() {
+                        next_focus = Some(after(id));
                         acts.push(Act::Run("page.restore", json!({ "page": id })));
                     }
                     if confirm == Some(Confirm::Delete(id.clone())) {
                         let sure = ui.button(tr("Confirm delete forever"));
                         ui.ctx().accesskit_node_builder(sure.id, |n| n.set_label(name("Confirm delete forever")));
                         if sure.clicked() {
+                            next_focus = Some(after(id));
                             acts.push(Act::Run("page.delete", json!({ "page": id })));
                             confirm = None;
                         }
@@ -434,6 +458,9 @@ impl NotecraftApp {
             });
         }
         self.confirm = confirm;
+        if next_focus.is_some() {
+            self.trash_focus = next_focus;
+        }
         if close {
             self.view = View::Page;
             self.confirm = None;
@@ -446,10 +473,7 @@ impl NotecraftApp {
     fn status_ui(&mut self, ui: &mut Ui, rect: Rect) {
         let m = self.metrics;
         let region = ui.interact(rect, Id::unique("nc-status"), Sense::hover());
-        ui.ctx().accesskit_node_builder(region.id, |n| {
-            n.set_role(Role::Status);
-            n.set_label(tr("Status"));
-        });
+        region.widget_info(|| WidgetInfo::labeled(Role::Status, true, tr("Status")));
         ui.painter().rect_filled(rect, 0.0, self.colour(craft_theme::ColorToken::SurfaceChrome, ui.visuals().panel_fill));
         let mut st = ui.new_child(
             UiBuilder::new().id_salt("nc-status-row").max_rect(rect.shrink2(vec2(m.pad, 0.0))).layout(Layout::left_to_right(Align::Center)),
@@ -487,73 +511,85 @@ impl NotecraftApp {
         let mut ask: Option<Prompt> = None;
         let mut close = false;
         let mut cancel_prompt = false;
+        let mut entered = false;
         let fill = self.colour(craft_theme::ColorToken::SurfaceRaised, ui.visuals().window_fill);
         let edge = self.colour(craft_theme::ColorToken::LineBorder, ui.visuals().window_stroke.color);
         egui::Area::new(Id::unique("nc-palette")).order(Order::Foreground).fixed_pos(at).show(&ctx, |ui| {
-            egui::Frame::new().fill(fill).stroke(Stroke::new(1.0, edge)).inner_margin(m.pad).corner_radius(m.pad / 2.0).show(ui, |ui| {
-                ui.set_width(width - 2.0 * m.pad);
-                let name = pal
-                    .prompt
-                    .as_ref()
-                    .map_or_else(|| tr("Search commands").to_owned(), |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")));
-                if let Some(p) = &pal.prompt {
-                    ui.label(tr(p.label));
-                }
-                let (down, up) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
-                let edit = egui::TextEdit::singleline(&mut pal.query).id(palette_input_id()).hint_text(&name).desired_width(f32::INFINITY);
-                let input = ui.add(edit);
-                ctx.accesskit_node_builder(input.id, |n| n.set_label(name.clone()));
-                if input.changed() {
-                    pal.selected = 0;
-                }
-                let n = entries.len();
-                if down && n > 0 {
-                    pal.selected = (pal.selected + 1) % n;
-                }
-                if up && n > 0 {
-                    pal.selected = (pal.selected + n - 1) % n;
-                }
-                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    if pal.prompt.is_some() {
-                        cancel_prompt = true;
-                    } else {
-                        close = true;
+            let framed = egui::Frame::new()
+                .fill(fill)
+                .stroke(Stroke::new(m.stroke_thin, edge))
+                .inner_margin(m.pad)
+                .corner_radius(m.radius_surface)
+                .show(ui, |ui| {
+                    ui.set_width(width - 2.0 * m.pad);
+                    let name = pal.prompt.as_ref().map_or_else(
+                        || tr("Search commands").to_owned(),
+                        |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")),
+                    );
+                    if let Some(p) = &pal.prompt {
+                        ui.label(tr(p.label));
                     }
-                }
-                let mut chosen: Option<usize> = if enter { Some(pal.selected) } else { None };
-                egui::ScrollArea::vertical().max_height(m.row_height * m.palette_rows as f32).show(ui, |ui| {
-                    for (i, e) in entries.iter().enumerate() {
-                        let text =
-                            if i == pal.selected && e.enabled() { egui::RichText::new(e.text()).strong() } else { egui::RichText::new(e.text()) };
-                        let button = ui.add_enabled(
-                            e.enabled(),
-                            egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)),
-                        );
-                        if button.clicked() {
-                            chosen = Some(i);
+                    let (down, up) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
+                    let edit = egui::TextEdit::singleline(&mut pal.query).id(palette_input_id()).hint_text(&name).desired_width(f32::INFINITY);
+                    let input = ui.add(edit);
+                    ctx.accesskit_node_builder(input.id, |n| n.set_label(name.clone()));
+                    if input.changed() {
+                        pal.selected = 0;
+                    }
+                    let n = entries.len();
+                    if down && n > 0 {
+                        pal.selected = (pal.selected + 1) % n;
+                    }
+                    if up && n > 0 {
+                        pal.selected = (pal.selected + n - 1) % n;
+                    }
+                    let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    entered = enter;
+                    if ui.input(|i| i.key_pressed(Key::Escape)) {
+                        if pal.prompt.is_some() {
+                            cancel_prompt = true;
+                        } else {
+                            close = true;
+                        }
+                    }
+                    let mut chosen: Option<usize> = if enter { Some(pal.selected) } else { None };
+                    egui::ScrollArea::vertical().max_height(m.row_height * m.palette_rows as f32).show(ui, |ui| {
+                        for (i, e) in entries.iter().enumerate() {
+                            let text =
+                                if i == pal.selected && e.enabled() { egui::RichText::new(e.text()).strong() } else { egui::RichText::new(e.text()) };
+                            let button = ui.add_enabled(
+                                e.enabled(),
+                                egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)),
+                            );
+                            if button.clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                    });
+                    if let Some(e) = chosen.and_then(|i| entries.get(i)).filter(|e| e.enabled()) {
+                        match &e.invocation {
+                            Invocation::Ready(params) => run = Some((e.id, params.clone())),
+                            Invocation::Ask { fixed, fields } => {
+                                ask = Some(Prompt { command: e.id, label: e.label, params: fixed.clone(), pending: fields.clone() });
+                            }
+                            Invocation::Disabled(_) => {}
+                        }
+                    }
+                    // An Enter on an empty prompt does nothing.
+                    if enter
+                        && !pal.query.trim().is_empty()
+                        && let Some(p) = pal.prompt.as_mut()
+                    {
+                        if let Some(field) = p.pending.first().copied() {
+                            p.params.insert(field.to_owned(), Value::String(std::mem::take(&mut pal.query)));
+                            p.pending.remove(0);
+                        }
+                        if p.pending.is_empty() {
+                            run = Some((p.command, Value::Object(std::mem::take(&mut p.params))));
                         }
                     }
                 });
-                if let Some(e) = chosen.and_then(|i| entries.get(i)).filter(|e| e.enabled()) {
-                    match &e.invocation {
-                        Invocation::Ready(params) => run = Some((e.id, params.clone())),
-                        Invocation::Ask { fixed, fields } => {
-                            ask = Some(Prompt { command: e.id, label: e.label, params: fixed.clone(), pending: fields.clone() });
-                        }
-                        Invocation::Disabled(_) => {}
-                    }
-                }
-                if enter && let Some(p) = pal.prompt.as_mut() {
-                    if let Some(field) = p.pending.first().copied() {
-                        p.params.insert(field.to_owned(), Value::String(std::mem::take(&mut pal.query)));
-                        p.pending.remove(0);
-                    }
-                    if p.pending.is_empty() {
-                        run = Some((p.command, Value::Object(std::mem::take(&mut p.params))));
-                    }
-                }
-            });
+            framed.response.widget_info(|| WidgetInfo::labeled(Role::Dialog, true, tr("Command palette")));
         });
         if let Some(p) = ask {
             pal.query.clear();
@@ -572,7 +608,9 @@ impl NotecraftApp {
             }
             // The palette is closed; `run_command` may have opened it again (`ui.palette` itself).
         } else {
-            if pal.prompt.is_some() && self.focus_request.is_none() && self.last_focus != Some(Focus::Palette) {
+            // Enter takes focus out of a single-line input, whatever it did: the input gets it back
+            // (each field, an empty prompt, a disabled entry, an empty list). Tab to an entry stays free.
+            if self.focus_request.is_none() && (entered || ctx.memory(|m| m.focused()).is_none()) {
                 self.focus_request = Some(Focus::Palette);
             }
             self.palette = Some(pal);

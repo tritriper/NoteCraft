@@ -6,3 +6,4 @@ mod screenshot;
 mod shell;
 mod shell_control;
 mod shell_page;
+mod shell_review;

@@ -62,24 +62,24 @@ pub fn harness(project: &Path) -> Harness<'static, NotecraftApp> {
     harness_sized(app, vec2(1000.0, 640.0))
 }
 
-fn press(h: &mut Harness<'static, NotecraftApp>, mods: Modifiers, key: Key) {
+pub fn press(h: &mut Harness<'static, NotecraftApp>, mods: Modifiers, key: Key) {
     h.key_press_modifiers(mods, key);
     h.run();
 }
 
-fn titles(h: &Harness<'static, NotecraftApp>) -> Vec<String> {
+pub fn titles(h: &Harness<'static, NotecraftApp>) -> Vec<String> {
     h.query_all_by_role(Role::TreeItem).filter_map(|n| n.accesskit_node().label()).collect()
 }
 
-fn find<'a>(h: &'a Harness<'static, NotecraftApp>, role: Role, contains: &str) -> Option<egui_kittest::Node<'a>> {
+pub fn find<'a>(h: &'a Harness<'static, NotecraftApp>, role: Role, contains: &str) -> Option<egui_kittest::Node<'a>> {
     h.query_all_by_role(role).find(|n| n.accesskit_node().label().is_some_and(|l| l.contains(contains)))
 }
 
-fn item<'a>(h: &'a Harness<'static, NotecraftApp>, role: Role, contains: &str) -> egui_kittest::Node<'a> {
+pub fn item<'a>(h: &'a Harness<'static, NotecraftApp>, role: Role, contains: &str) -> egui_kittest::Node<'a> {
     find(h, role, contains).unwrap_or_else(|| panic!("no {role:?} containing {contains:?}"))
 }
 
-fn disjoint(a: egui::Rect, b: egui::Rect) -> bool {
+pub fn disjoint(a: egui::Rect, b: egui::Rect) -> bool {
     !a.intersects(b)
 }
 
@@ -194,7 +194,11 @@ fn at_l1_02_d_alt_shift_arrows_reorder_through_page_move() {
 fn at_l1_02_a_dropping_a_page_onto_another_makes_it_the_last_child() {
     let s = Scratch::new("drop");
     let (project, ids) = workspace(&s, &["Alpha", "Beta"]);
-    let mut h = harness(&project);
+    let mut app = NotecraftApp::new(registry());
+    open(&mut app, &project);
+    // The target already has a child: the dropped page lands after it.
+    let kid = app.run_command("page.create", &json!({ "title": "Kid", "parent": ids[0] })).unwrap()["page"].as_str().unwrap().to_string();
+    let mut h = harness_sized(app, vec2(1000.0, 640.0));
     let target = item(&h, Role::TreeItem, "Alpha").rect();
     let from = item(&h, Role::TreeItem, "Beta").rect();
     h.drag_at(from.center());
@@ -204,7 +208,57 @@ fn at_l1_02_a_dropping_a_page_onto_another_makes_it_the_last_child() {
     h.drop_at(target.center());
     h.run();
     let list = h.state_mut().run_command("page.list", &json!({ "parent": ids[0] })).unwrap();
-    assert_eq!(list["items"][0]["id"], json!(ids[1]), "{list}");
+    assert_eq!(list["items"][0]["id"], json!(kid), "{list}");
+    assert_eq!(list["items"][1]["id"], json!(ids[1]), "{list}");
+}
+
+#[test]
+fn dragging_a_page_onto_its_own_descendant_is_refused_by_the_window_and_nothing_moves() {
+    let s = Scratch::new("drop-cycle");
+    let (project, ids) = workspace(&s, &["Alpha"]);
+    let mut app = NotecraftApp::new(registry());
+    open(&mut app, &project);
+    app.run_command("page.create", &json!({ "title": "Kid", "parent": ids[0] })).unwrap();
+    let mut h = harness_sized(app, vec2(1000.0, 640.0));
+    press(&mut h, Modifiers::NONE, Key::F6);
+    press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    let from = item(&h, Role::TreeItem, "Alpha").rect();
+    let onto = item(&h, Role::TreeItem, "Kid").rect();
+    let before = h.state().status().to_owned();
+    h.drag_at(from.center());
+    h.run();
+    h.hover_at(onto.center());
+    h.run();
+    h.drop_at(onto.center());
+    h.run();
+    // The window never asked the engine: an engine refusal would have been said in the status line.
+    assert_eq!(h.state().status(), before, "the drop was refused before any command ran");
+    let roots = h.state_mut().run_command("page.list", &json!({})).unwrap();
+    assert_eq!(roots["items"][0]["id"], json!(ids[0]), "{roots}");
+    let kids = h.state_mut().run_command("page.list", &json!({ "parent": ids[0] })).unwrap();
+    assert_eq!(kids["items"].as_array().unwrap().len(), 1, "{kids}");
+}
+
+#[test]
+fn a_drop_over_rows_scrolled_out_of_view_moves_nothing() {
+    let s = Scratch::new("drop-clip");
+    let titles: Vec<String> = (0..30).map(|i| format!("Page {i:02}")).collect();
+    let refs: Vec<&str> = titles.iter().map(String::as_str).collect();
+    let (project, ids) = workspace(&s, &refs);
+    let mut app = NotecraftApp::new(registry());
+    open(&mut app, &project);
+    let mut h = harness_sized(app, vec2(1000.0, 300.0));
+    let from = item(&h, Role::TreeItem, "Page 00").rect();
+    // The status line lies where the hidden rows' rectangles would continue.
+    let status = egui::pos2(from.center().x, h.state().layout().status.center().y);
+    h.drag_at(from.center());
+    h.run();
+    h.hover_at(status);
+    h.run();
+    h.drop_at(status);
+    h.run();
+    let roots = h.state_mut().run_command("page.list", &json!({})).unwrap();
+    assert_eq!(roots["items"].as_array().unwrap().len(), ids.len(), "nothing was moved below another page: {roots}");
 }
 
 // ---- AT-L1-24-a ----
@@ -254,8 +308,6 @@ fn the_palette_lists_commands_filters_by_typing_and_disables_what_it_cannot_ask_
     assert!(h.query_all_by_role(Role::Button).count() < all, "typing filters");
     item(&h, Role::Button, "Open trash");
     // A command whose parameters the palette cannot ask for is listed, disabled, with a reason.
-    h.get_by_role_and_label(Role::TextInput, "Search commands").focus();
-    h.get_by_role_and_label(Role::TextInput, "Search commands").type_text(" ");
     let mut h2 = harness(&project);
     press(&mut h2, Modifiers::COMMAND, Key::K);
     let mv = item(&h2, Role::Button, "Move page");

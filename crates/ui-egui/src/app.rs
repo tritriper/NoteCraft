@@ -98,6 +98,8 @@ pub struct NotecraftApp {
     pub(crate) page: Option<OpenPage>,
     pub(crate) view: View,
     pub(crate) trash: Vec<(String, String)>,
+    /// Where focus goes in the trash view after a row left it: a row id, or `None` for the heading.
+    pub(crate) trash_focus: Option<Option<String>>,
     pub(crate) confirm: Option<Confirm>,
     pub(crate) sidebar_wide: bool,
     pub(crate) sidebar_narrow: bool,
@@ -129,6 +131,7 @@ impl NotecraftApp {
             page: None,
             view: View::Page,
             trash: Vec::new(),
+            trash_focus: None,
             confirm: None,
             sidebar_wide: true,
             sidebar_narrow: false,
@@ -216,7 +219,12 @@ impl NotecraftApp {
     /// folder commands answer "not available yet" when run, so they are not enabled (rule 15).
     pub fn command_enabled(&self, id: &str) -> bool {
         self.registry.get(id).is_some()
-            && matches!(id, UI_SCREENSHOT | UI_INSPECT | UI_OPEN_PAGE | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS)
+            && match id {
+                // The editor can show a page's text only when the engine can read it (rule 15).
+                UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
+                UI_SCREENSHOT | UI_INSPECT | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                _ => false,
+            }
     }
 
     /// What the window last told the person ("" before anything happened).
@@ -242,7 +250,7 @@ impl NotecraftApp {
         visuals.widgets.inactive.bg_fill = visuals.widgets.inactive.weak_bg_fill;
         // A control is told apart by its edge, not by colour alone (rule 21).
         visuals.widgets.inactive.bg_stroke.color = self.colour(ColorToken::LineControlEdge, visuals.widgets.inactive.bg_stroke.color);
-        visuals.widgets.inactive.bg_stroke.width = 1.0;
+        visuals.widgets.inactive.bg_stroke.width = m.stroke_thin;
         visuals.widgets.hovered.bg_stroke.color = self.colour(ColorToken::LineFocus, visuals.widgets.hovered.bg_stroke.color);
         visuals.selection.bg_fill = self.colour(ColorToken::AccentSolid, visuals.selection.bg_fill);
         visuals.selection.stroke.color = self.colour(ColorToken::AccentBorder, visuals.selection.stroke.color);
@@ -362,7 +370,12 @@ impl NotecraftApp {
 
     pub(crate) fn reload_trash(&mut self) {
         let listed = self.session.run("page.list", &json!({ "depth": DEPTH, "includeTrashed": true }), &Actor::app());
-        self.trash = listed.map(|l| Tree::trashed(l.get("items").unwrap_or(&Value::Null))).unwrap_or_default();
+        let now = listed.map(|l| Tree::trashed(l.get("items").unwrap_or(&Value::Null))).unwrap_or_default();
+        if now != self.trash {
+            // A question about the old trash ("empty it?") does not apply to a different one.
+            self.confirm = None;
+        }
+        self.trash = now;
     }
 
     fn need_workspace(&self, id: &str) -> Result<(), CmdError> {
@@ -398,13 +411,11 @@ impl NotecraftApp {
             }
             UI_SIDEBAR => {
                 self.need_workspace(id)?;
-                let current = if self.narrow { self.sidebar_narrow } else { self.sidebar_wide };
-                let show = params.get("show").and_then(Value::as_bool).unwrap_or(!current);
-                if self.narrow {
-                    self.sidebar_narrow = show;
-                } else {
-                    self.sidebar_wide = show;
-                }
+                // What is shown now (the last frame's layout), not a remembered flag for one size.
+                let shown_now = self.layout.sidebar.is_some();
+                let show = params.get("show").and_then(Value::as_bool).unwrap_or(!shown_now);
+                self.sidebar_wide = show;
+                self.sidebar_narrow = show;
                 Ok(json!({ "show": show }))
             }
             UI_PALETTE => {
@@ -417,10 +428,15 @@ impl NotecraftApp {
             }
             UI_TRASH => {
                 self.need_workspace(id)?;
-                self.view = View::Trash;
+                let show = params.get("show").and_then(Value::as_bool).unwrap_or(true);
                 self.confirm = None;
-                self.reload_trash();
-                Ok(json!({ "trashed": self.trash.len() }))
+                if show {
+                    self.view = View::Trash;
+                    self.reload_trash();
+                } else {
+                    self.view = View::Page;
+                }
+                Ok(json!({ "show": show, "trashed": self.trash.len() }))
             }
             UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => {
                 self.need_workspace(id)?;
