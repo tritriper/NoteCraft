@@ -545,7 +545,7 @@ fn at_l1_01_f_mcp_execute_page_create_writes_the_file_and_returns_the_page_id() 
 }
 
 // AT-L0-10-d (MCP half): the actor is `{kind: "mcp", name}` with the client's name from `initialize`,
-// or the name sent with a request when it carries one; a batch has one actor for all its commands.
+// or the name a request carries in its `_meta` (SPEC §5.0.2, gate-2.4); a batch has one actor for all its commands.
 #[test]
 fn the_mcp_actor_is_the_client_name_and_a_request_can_name_its_own() {
     let s = Scratch::new();
@@ -555,12 +555,21 @@ fn the_mcp_actor_is_the_client_name_and_a_request_can_name_its_own() {
     let r = c.execute("test.whoami", json!({}));
     assert_eq!(structured(&r), &json!({ "kind": "mcp", "name": "agent-x" }), "{r}");
 
-    // A name sent with the request wins for that request only.
+    // A name sent with the request in `_meta["io.modelcontextprotocol/clientInfo"]` (revision
+    // 2026-07-28) wins for that request only.
     let reply = c.request(
         "tools/call",
-        json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "_meta": { "clientInfo": { "name": "agent-y", "version": "1" } } }),
+        json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "_meta": { "io.modelcontextprotocol/clientInfo": { "name": "agent-y", "version": "1" } } }),
     );
     assert_eq!(structured(&reply["result"]), &json!({ "kind": "mcp", "name": "agent-y" }), "{reply}");
+    // No revision puts it in `params.clientInfo` or `_meta.clientInfo`: those are not read.
+    for stray in [
+        json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "clientInfo": { "name": "agent-z", "version": "1" } }),
+        json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "_meta": { "clientInfo": { "name": "agent-z", "version": "1" } } }),
+    ] {
+        let reply = c.request("tools/call", stray);
+        assert_eq!(structured(&reply["result"])["name"], json!("agent-x"), "{reply}");
+    }
     let again = c.execute("test.whoami", json!({}));
     assert_eq!(structured(&again)["name"], json!("agent-x"));
 

@@ -6,7 +6,7 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use notecraft_ui_egui::{NotecraftApp, UI_OPEN_PAGE, UI_SIDEBAR, UI_TRASH};
 use serde_json::json;
 
-use crate::shell::{Scratch, find, harness, harness_sized, item, open, press, registry, titles, workspace};
+use crate::shell::{CMD_SHIFT, Scratch, find, harness, harness_sized, item, open, press, registry, titles, workspace};
 
 // ---- R1: the palette asks for a value and keeps focus ----
 
@@ -15,7 +15,7 @@ fn a_palette_command_that_needs_a_string_asks_for_it_with_focus_in_the_prompt_an
     let s = Scratch::new("ask");
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = harness(&project);
-    press(&mut h, Modifiers::COMMAND, Key::K);
+    press(&mut h, CMD_SHIFT, Key::P);
     h.get_by_role_and_label(Role::TextInput, "Search commands").type_text("Rename page");
     h.run();
     press(&mut h, Modifiers::NONE, Key::Enter);
@@ -37,7 +37,7 @@ fn enter_on_a_disabled_entry_or_an_empty_list_keeps_focus_in_the_palette_input()
     let s = Scratch::new("enter-keeps");
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = harness(&project);
-    press(&mut h, Modifiers::COMMAND, Key::K);
+    press(&mut h, CMD_SHIFT, Key::P);
     for query in ["Move page", "zzzzzz"] {
         h.get_by_role_and_label(Role::TextInput, "Search commands").type_text(query);
         h.run();
@@ -151,14 +151,14 @@ fn the_palette_overlay_is_a_dialog_and_an_entry_is_named_by_its_label_before_its
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = harness(&project);
     assert!(h.query_by_role_and_label(Role::Dialog, "Command palette").is_none());
-    press(&mut h, Modifiers::COMMAND, Key::K);
+    press(&mut h, CMD_SHIFT, Key::P);
     h.get_by_role_and_label(Role::Dialog, "Command palette");
     let entry = h
         .query_all_by_role(Role::Button)
         .filter_map(|n| n.accesskit_node().label())
         .find(|l| l.starts_with("Command palette"))
         .expect("an entry named by its label");
-    assert!(entry.contains("Mod+K"), "the shortcut follows the label: {entry}");
+    assert!(entry.contains("Mod+Shift+P"), "the shortcut follows the label: {entry}");
 }
 
 // ---- R9: ui.sidebar follows what is shown ----
