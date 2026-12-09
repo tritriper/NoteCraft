@@ -358,7 +358,8 @@ fn at_l1_03_e_typing_hash_hash_space_makes_a_heading_two_and_undo_gives_the_char
     w.undo();
     let blocks = w.blocks();
     assert_eq!(blocks[1]["type"], "paragraph");
-    assert_eq!(blocks[1]["markdown"].as_str().unwrap().replace('\\', ""), "## ", "the typed characters are text again");
+    assert_eq!(blocks[1]["markdown"].as_str().unwrap(), "\\## ", "the typed characters are text again, escaped so other viewers show them");
+    assert!(w.file().contains("\n\n\\## \n\n"), "{:?}", w.file());
     w.undo();
     assert_eq!(w.text_of(1), "", "the typing before the conversion was one step too");
 }
@@ -481,6 +482,110 @@ fn block_ids_survive_edits_and_undo_and_are_new_after_a_reload_that_drops_the_hi
     std::fs::write(w.ws.join(&w.path), text).unwrap();
     assert_eq!(w.blocks().len(), 3);
     assert_eq!(w.err("block.setText", json!({ "page": w.page, "block": ids[1], "markdown": "q" })).code.as_str(), "not_found");
+}
+
+// ---- review fixes (PR #42) ----
+
+#[test]
+fn text_insert_with_nothing_to_insert_and_a_collapsed_selection_changes_nothing() {
+    let mut w = W::new("a\n");
+    let a = w.block(0);
+    w.select(&a, 1, 1);
+    let (before, steps) = (w.file(), w.s.history().len());
+    let r = w.type_text("");
+    assert_eq!(r["changed"], false);
+    assert_eq!(w.file(), before);
+    assert_eq!(w.s.history().len(), steps, "no undo step");
+}
+
+#[test]
+fn text_that_would_read_as_another_block_is_escaped_as_commonmark_and_a_leading_space_is_kept() {
+    let mut w = W::new("a\n");
+    let a = w.block(0);
+    for (typed, written) in
+        [("1. x", "1\\. x"), ("12) x", "12\\) x"), ("- x", "\\- x"), ("# x", "\\# x"), ("> x", "\\> x"), (" x", "&#32;x"), ("plain", "plain")]
+    {
+        w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
+        assert!(w.file().contains(&format!("\n{written}\n")), "{typed:?}: {:?}", w.file());
+        assert_eq!(w.text_of(0), written);
+    }
+    // A leading space in a heading too.
+    w.ok("block.insert", json!({ "page": w.page, "type": "heading", "props": { "level": 1 }, "markdown": " y" }));
+    assert!(w.file().contains("# &#32;y"), "{:?}", w.file());
+}
+
+#[test]
+fn every_refusal_of_a_text_has_its_own_reason() {
+    let mut w = W::new("a\n");
+    let a = w.block(0);
+    let mut reason = |markdown: &str| {
+        let e = w.err("block.setText", json!({ "page": w.page, "block": a, "markdown": markdown }));
+        assert_eq!(e.code.as_str(), "invalid_params");
+        (e.details.get("reason").and_then(Value::as_str).unwrap_or("").to_string(), e.message)
+    };
+    let (r1, m1) = reason("x\n\ny");
+    let (r2, m2) = reason("a \"notecraft:view\" b");
+    assert_eq!((r1.as_str(), r2.as_str()), ("blank_line", "reserved_form"));
+    assert_ne!(m1, m2);
+}
+
+#[test]
+fn without_a_caret_or_with_an_old_id_the_messages_say_what_to_do() {
+    let mut w = W::new("a\n");
+    let e = w.err("text.insert", json!({ "text": "x" }));
+    assert!(e.message.contains("page.get") && e.message.contains("block.insert"), "{}", e.message);
+    let e = w.err("block.setText", json!({ "page": w.page, "block": "01JDX3Q5A0Z9V8K3F9AAAAAAAA", "markdown": "q" }));
+    assert_eq!(e.code.as_str(), "not_found");
+    assert!(e.message.contains("page.get"), "{}", e.message);
+}
+
+/// One session over several calls, as the MCP server keeps it: select, type, split; the file is checked.
+#[test]
+fn one_session_select_then_type_then_split_writes_the_file_each_time() {
+    let mut w = W::new("Hello\n");
+    let b = w.block(0);
+    w.select(&b, 5, 5);
+    w.type_text(" world");
+    assert!(w.file().contains("\nHello world\n"), "{:?}", w.file());
+    w.select(&b, 5, 5);
+    w.ok("text.splitBlock", json!({}));
+    assert!(w.file().contains("\nHello\n\n&#32;world\n"), "{:?}", w.file());
+    assert_eq!(w.blocks().len(), 2);
+}
+
+#[test]
+fn moving_the_caret_to_another_block_and_back_to_the_same_offset_makes_two_undo_steps() {
+    let mut w = W::new("one\n\ntwo\n");
+    let (a, b) = (w.block(0), w.block(1));
+    w.select(&a, 3, 3);
+    w.type_text("x");
+    w.select(&b, 0, 0);
+    w.select(&a, 4, 4);
+    w.type_text("y");
+    assert_eq!(w.text_of(0), "onexy");
+    w.undo();
+    assert_eq!(w.text_of(0), "onex", "the second typing was its own step");
+    w.undo();
+    assert_eq!(w.text_of(0), "one");
+}
+
+#[test]
+fn block_ids_of_a_version_the_table_forgot_are_not_found_with_a_clear_message() {
+    let mut w = W::new("a\n");
+    let a = w.block(0);
+    let other = w.ok("page.create", json!({ "title": "O", "markdown": "o\n" }))["page"].as_str().unwrap().to_string();
+    let ob = w.ok("page.get", json!({ "page": other, "format": "blocks" }))["blocks"][0]["block"].as_str().unwrap().to_string();
+    // Many versions of another page push the first page's versions out of the table (512).
+    for i in 0..520 {
+        w.ok("block.setText", json!({ "page": other, "block": ob, "markdown": format!("v{i}") }));
+    }
+    let e = w.err("block.setText", json!({ "page": w.page, "block": a, "markdown": "c" }));
+    assert_eq!(e.code.as_str(), "not_found");
+    assert!(e.message.contains("page.get"), "{}", e.message);
+    let fresh = w.block(0);
+    w.ok("block.setText", json!({ "page": w.page, "block": fresh, "markdown": "c" }));
+    w.undo();
+    assert_eq!(w.text_of(0), "a", "undo still works after the table forgot the ids");
 }
 
 #[test]

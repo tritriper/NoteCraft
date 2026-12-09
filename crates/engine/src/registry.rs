@@ -117,6 +117,14 @@ impl Registry {
         }
     }
 
+    /// The registry without command `id`. For tests that check what a surface does when an engine
+    /// command is missing; nothing in the app calls it.
+    #[doc(hidden)]
+    pub fn without(mut self, id: &str) -> Registry {
+        self.specs.retain(|s| s.id != id);
+        self
+    }
+
     pub fn get(&self, id: &str) -> Option<&CommandSpec> {
         self.specs.binary_search_by(|s| s.id.cmp(id)).ok().and_then(|i| self.specs.get(i))
     }

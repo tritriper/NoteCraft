@@ -44,11 +44,11 @@ Covered: 15 of 143.
 - [ ] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
 - [ ] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
 - [ ] F-BL-04 — To-dos (P)
-- [ ] F-BL-05 — Quote (P)
+- [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs and headings only; quote is a later story
 - [ ] F-BL-06 — Callout (kind and optional emoji) (P)
 - [ ] F-BL-07 — Code block with language and highlighting (P)
-- [ ] F-BL-08 — Divider (P)
-- [ ] F-BL-09 — Toggle (collapsible block with children) (P)
+- [ ] F-BL-08 — Divider (P) — not yet: block.insert makes paragraphs and headings only; divider is a later story
+- [ ] F-BL-09 — Toggle (collapsible block with children) (P) — not yet: block.insert makes paragraphs and headings only; toggle is a later story
 - [ ] F-BL-10 — Image (copied into the workspace) (P)
 - [ ] F-BL-11 — File attachment (P)
 - [ ] F-BL-12 — Simple table (P)
@@ -66,10 +66,10 @@ Covered: 15 of 143.
 - [ ] F-GT-03 — External changes detected and reloaded (all)
 - [ ] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
 - [ ] F-AG-04 — Pages through MCP: read, write, replace a section (P)
-- [ ] F-UI-02 — Sidebar page tree and page editor (P, UI)
+- [ ] F-UI-02 — Sidebar page tree and page editor (P, UI) — not yet: editor is read-only until US-L1-03 phase B
 - [ ] F-GT-10 — Adopt foreign Markdown files (P)
 - [ ] F-BL-20 — Lazy block ids (P)
-- [ ] F-PG-10 — Order keys after merges (P)
+- [ ] F-PG-10 — Order keys after merges (P) — not yet: merge behaviour is US-L1-19
 - [ ] F-SR-05 — Accent- and case-insensitive search (all)
 - [ ] F-GT-11 — Reader limits, pathological corpus, fuzzing (all)
 - [ ] F-BL-21 — Source mode for a page (P)
@@ -86,7 +86,7 @@ Covered: 15 of 143.
 
 - [ ] F-DB-01 — Full-page database (D)
 - [ ] F-DB-02 — Inline database (embedded view block) (D)
-- [ ] F-DB-03 — A row opens as a page (properties above body) (D)
+- [ ] F-DB-03 — A row opens as a page (properties above body) (D) — not yet: rows are L2
 - [ ] F-DB-04 — Add and edit rows (D)
 - [ ] F-DB-05 — Query a database (filter, sort, paging) (D)
 - [ ] F-PR-01 — Title and text properties (D)

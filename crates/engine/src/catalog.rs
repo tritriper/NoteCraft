@@ -95,17 +95,11 @@ pub const ROWS: &[Row] = &[
         commands: &["block.indent", "block.outdent"],
     },
     Row { feature: "F-BL-04", mode: "P", lot: "L1", summary: "To-dos", commands: &["block.setChecked"] },
-    Row { feature: "F-BL-05", mode: "P", lot: "L1", summary: "Quote", commands: &["block.insert", "block.setProps"] },
+    Row { feature: "F-BL-05", mode: "P", lot: "L1", summary: "Quote", commands: &["block.insert"] },
     Row { feature: "F-BL-06", mode: "P", lot: "L1", summary: "Callout (kind and optional emoji)", commands: &["block.insert", "block.setProps"] },
     Row { feature: "F-BL-07", mode: "P", lot: "L1", summary: "Code block with language and highlighting", commands: &["block.setProps"] },
-    Row { feature: "F-BL-08", mode: "P", lot: "L1", summary: "Divider", commands: &["block.insert", "block.setProps"] },
-    Row {
-        feature: "F-BL-09",
-        mode: "P",
-        lot: "L1",
-        summary: "Toggle (collapsible block with children)",
-        commands: &["block.insert", "block.setProps"],
-    },
+    Row { feature: "F-BL-08", mode: "P", lot: "L1", summary: "Divider", commands: &["block.insert"] },
+    Row { feature: "F-BL-09", mode: "P", lot: "L1", summary: "Toggle (collapsible block with children)", commands: &["block.insert"] },
     Row { feature: "F-BL-10", mode: "P", lot: "L1", summary: "Image (copied into the workspace)", commands: &["attachment.add"] },
     Row { feature: "F-BL-11", mode: "P", lot: "L1", summary: "File attachment", commands: &["attachment.add"] },
     Row {
@@ -116,7 +110,7 @@ pub const ROWS: &[Row] = &[
         commands: &["table.insertRow", "table.insertColumn", "table.deleteRow", "table.deleteColumn"],
     },
     Row { feature: "F-BL-13", mode: "P", lot: "L1", summary: "Slash menu for block insertion", commands: &["ui.slashMenu", "block.insert"] },
-    Row { feature: "F-BL-14", mode: "P", lot: "L1", summary: "Markdown shortcuts at line start", commands: &["text.insert"] },
+    Row { feature: "F-BL-14", mode: "P", lot: "L1", summary: "Markdown shortcuts at line start", commands: &["block.turnInto"] },
     Row { feature: "F-BL-15", mode: "P", lot: "L1", summary: "Reorder blocks by drag and keyboard", commands: &["block.move"] },
     Row { feature: "F-BL-16", mode: "P", lot: "L1", summary: "Turn a block into another type", commands: &["block.turnInto"] },
     Row { feature: "F-BL-17", mode: "P", lot: "L1", summary: "Delete blocks", commands: &["block.delete"] },
@@ -141,13 +135,7 @@ pub const ROWS: &[Row] = &[
         summary: "Pages through MCP: read, write, replace a section",
         commands: &["page.get", "page.create", "section.replace"],
     },
-    Row {
-        feature: "F-UI-02",
-        mode: "P",
-        lot: "L1",
-        summary: "Sidebar page tree and page editor",
-        commands: &["ui.openPage", "ui.sidebar", "ui.editText"],
-    },
+    Row { feature: "F-UI-02", mode: "P", lot: "L1", summary: "Sidebar page tree and page editor", commands: &["ui.openPage", "ui.sidebar"] },
     Row { feature: "F-GT-10", mode: "P", lot: "L1", summary: "Adopt foreign Markdown files", commands: &["workspace.rescan"] },
     Row { feature: "F-BL-20", mode: "P", lot: "L1", summary: "Lazy block ids", commands: &["block.link"] },
     Row { feature: "F-PG-10", mode: "P", lot: "L1", summary: "Order keys after merges", commands: &["page.move"] },
@@ -175,7 +163,7 @@ pub const ROWS: &[Row] = &[
         mode: "D",
         lot: "L2",
         summary: "A row opens as a page (properties above body)",
-        commands: &["ui.openPage", "page.get", "db.query"],
+        commands: &["ui.openPage", "page.get"],
     },
     Row { feature: "F-DB-04", mode: "D", lot: "L2", summary: "Add and edit rows", commands: &["row.add", "row.update"] },
     Row { feature: "F-DB-05", mode: "D", lot: "L2", summary: "Query a database (filter, sort, paging)", commands: &["db.query"] },
@@ -331,10 +319,23 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-V2-03", mode: "all", lot: "L5", summary: "Desktop app connected to a server workspace (V2)", commands: &[] },
 ];
 
-/// Rows whose command exists but whose story has not landed: they never count as covered. F-PG-10
-/// (order keys after merges) names `page.move`, which US-L1-02 registered; the merge behaviour is
-/// US-L1-19.
-const NOT_YET: &[&str] = &["F-PG-10"];
+/// Rows whose commands exist but whose story has not landed: they never count as covered, and the
+/// generated checklist prints the reason. F-PG-10 (order keys after merges) names `page.move`,
+/// which US-L1-02 registered; the merge behaviour is US-L1-19. F-BL-05/08/09 name `block.insert`,
+/// which US-L1-03 registered for paragraphs and headings only.
+pub const NOT_YET: &[(&str, &str)] = &[
+    ("F-PG-10", "merge behaviour is US-L1-19"),
+    ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
+    ("F-DB-03", "rows are L2"),
+    ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
+    ("F-BL-08", "block.insert makes paragraphs and headings only; divider is a later story"),
+    ("F-BL-09", "block.insert makes paragraphs and headings only; toggle is a later story"),
+];
+
+/// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.
+pub fn not_yet_reason(feature: &str) -> Option<&'static str> {
+    NOT_YET.iter().find(|(f, _)| *f == feature).map(|(_, why)| *why)
+}
 
 /// Whether `id` is a window command (`ui.*`), run by the UI crate and not by a headless session.
 pub fn is_ui_command(id: &str) -> bool {
@@ -363,7 +364,7 @@ pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<C
             let usable = |c: &str| if is_ui_command(c) { ui_enabled(c) } else { headless.get(c).is_some() };
             Coverage {
                 feature: r.feature,
-                covered: !NOT_YET.contains(&r.feature) && !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)),
+                covered: not_yet_reason(r.feature).is_none() && !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)),
                 ui_only: is_ui_only(r),
             }
         })
@@ -374,7 +375,7 @@ pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<C
 /// `ui.*` ids stay missing here (the CLI = MCP surface covers headless commands only).
 pub fn covered(registry: &Registry) -> Vec<(&'static str, bool)> {
     ROWS.iter()
-        .map(|r| (r.feature, !NOT_YET.contains(&r.feature) && !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some())))
+        .map(|r| (r.feature, not_yet_reason(r.feature).is_none() && !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some())))
         .collect()
 }
 

@@ -30,9 +30,24 @@ pub struct TextBlock {
 pub enum TextError {
     /// A heading is one line.
     LineBreak,
-    /// The text would not read back as the block it is written for (a blank line inside a
-    /// paragraph, for one).
+    /// A blank line would split a paragraph in two.
+    BlankLine,
+    /// The text has the form the file keeps for an image, an attachment or an embedded view.
+    ReservedForm,
+    /// The text would not read back as the block it is written for.
     Unrepresentable,
+}
+
+impl TextError {
+    /// A stable word for `details.reason`.
+    pub fn reason(self) -> &'static str {
+        match self {
+            TextError::LineBreak => "line_break",
+            TextError::BlankLine => "blank_line",
+            TextError::ReservedForm => "reserved_form",
+            TextError::Unrepresentable => "unrepresentable",
+        }
+    }
 }
 
 /// The empty paragraph's written form. PENDING SPEC ANSWER (US-L1-03): an empty block cannot
@@ -123,9 +138,37 @@ fn reads_back(source: &str, want: &TextBlock) -> bool {
     doc.len() == 1 && doc.kind(0) == Some(block_kind(want.kind)) && doc.text_block(0).as_ref() == Some(want)
 }
 
+/// The text with its first character written as a character reference when that character is a
+/// space or tab (`&#32;`, `&#9;`): a CommonMark viewer shows the space and the file keeps it.
+fn lead_fixed(t: &str) -> Option<String> {
+    let first = t.chars().next()?;
+    let reference = match first {
+        ' ' => "&#32;",
+        '\t' => "&#9;",
+        _ => return None,
+    };
+    Some(format!("{reference}{}", t.get(first.len_utf8()..)?))
+}
+
+/// The text with a CommonMark backslash escape where its first line would start another block:
+/// before the `.` or `)` of a leading number (`1\. x`), else before the first character when that
+/// is ASCII punctuation (`\- x`, `\# x`, `\> x`). A backslash before anything else is not an escape.
+fn start_escaped(t: &str) -> Option<String> {
+    let digits = t.chars().take_while(char::is_ascii_digit).count();
+    if digits > 0 {
+        let rest = t.get(digits..)?;
+        return rest.starts_with(['.', ')']).then(|| format!("{}\\{rest}", t.get(..digits).unwrap_or("")));
+    }
+    t.chars().next().filter(char::is_ascii_punctuation).map(|_| format!("\\{t}"))
+}
+
+fn has_blank_line(text: &str) -> bool {
+    text.contains('\n') && text.split('\n').any(|l| l.trim().is_empty())
+}
+
 /// The source of a text block, and the text the block then holds (the given text, or the given
-/// text with a backslash that keeps it from reading as another block). `Err` when no form reads
-/// back.
+/// text with the escape that keeps it from reading as another block, see `start_escaped` and
+/// `lead_fixed`). `Err` when no form reads back.
 pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextError> {
     let text = &written_end(text);
     if text.contains('\r') {
@@ -140,8 +183,11 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
                 return Err(TextError::LineBreak);
             }
             let mut tries = vec![text.to_string()];
-            if let Some(cut) = text.strip_suffix('#') {
-                tries.push(format!("{cut}\\#"));
+            tries.extend(lead_fixed(text));
+            for t in tries.clone() {
+                if let Some(cut) = t.strip_suffix('#') {
+                    tries.push(format!("{cut}\\#"));
+                }
             }
             for t in tries {
                 let source = if t.is_empty() { "#".repeat(usize::from(level)) } else { format!("{} {t}", "#".repeat(usize::from(level))) };
@@ -156,13 +202,19 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
             if text.is_empty() {
                 return Ok((EMPTY_PARAGRAPH.to_string(), String::new()));
             }
-            for t in [text.to_string(), format!("\\{text}")] {
+            if has_blank_line(text) {
+                return Err(TextError::BlankLine);
+            }
+            let mut tries = vec![text.to_string()];
+            tries.extend(lead_fixed(text));
+            tries.extend(start_escaped(text));
+            for t in tries {
                 let want = TextBlock { kind, text: t.clone() };
                 if reads_back(&t, &want) {
                     return Ok((t.clone(), t));
                 }
             }
-            Err(TextError::Unrepresentable)
+            Err(if is_special(text) { TextError::ReservedForm } else { TextError::Unrepresentable })
         }
     }
 }

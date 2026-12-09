@@ -88,7 +88,7 @@ fn text_that_would_read_as_another_block_is_escaped_and_refused_when_it_cannot_r
     assert_eq!(render_text(TextKind::Paragraph, "## "), Ok(("\\## ".to_string(), "\\## ".to_string())));
     assert_eq!(render_text(TextKind::Paragraph, "- item").map(|r| r.1), Ok("\\- item".to_string()));
     assert_eq!(render_text(TextKind::Paragraph, ""), Ok(("&nbsp;".to_string(), String::new())));
-    assert_eq!(render_text(TextKind::Paragraph, "a\n\nb"), Err(TextError::Unrepresentable));
+    assert_eq!(render_text(TextKind::Paragraph, "a\n\nb"), Err(TextError::BlankLine));
     assert_eq!(render_text(TextKind::Heading(2), "a\nb"), Err(TextError::LineBreak));
     assert_eq!(render_text(TextKind::Heading(4), "a"), Err(TextError::Unrepresentable));
     assert_eq!(render_text(TextKind::Heading(2), ""), Ok(("##".to_string(), String::new())));

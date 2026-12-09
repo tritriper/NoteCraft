@@ -30,6 +30,17 @@ fn a_page_whose_text_cannot_be_read_shows_why_instead_of_a_body() {
 }
 
 #[test]
+fn without_page_get_the_window_says_the_text_cannot_be_shown_yet() {
+    let s = Scratch::new("body-missing-cmd");
+    let (project, ids) = workspace(&s, &["Alpha"]);
+    let mut app = NotecraftApp::new(registry().without("page.get"));
+    open(&mut app, &project);
+    app.run_command(UI_OPEN_PAGE, &json!({ "page": ids[0] })).unwrap();
+    let h = harness_sized(app, vec2(1000.0, 640.0));
+    h.get_by_label_contains("cannot be shown yet");
+}
+
+#[test]
 fn with_page_get_the_open_page_shows_the_body_of_its_file_read_only() {
     let s = Scratch::new("body-shown");
     let (project, ids) = workspace(&s, &["Alpha"]);

@@ -115,7 +115,7 @@ impl Open {
     fn find(&self, p: &Map<String, Value>, field: &str) -> Result<usize, CmdError> {
         let gone = |what: String| CmdError::new(ErrorCode::NotFound, what).with_detail("field", field);
         match required_id(p, field)? {
-            IdRef::Full(id) => self.ids.iter().position(|x| *x == id).ok_or_else(|| gone(format!("no block {id} on this page"))),
+            IdRef::Full(id) => self.ids.iter().position(|x| *x == id).ok_or_else(|| gone(format!("no block {id} on this page (block ids last for one session and one version of the page; a change made outside, or a very old version, gives new ids: read the page again with page.get)"))),
             IdRef::Short(s) => {
                 let found: Vec<usize> = self.ids.iter().enumerate().filter(|(_, id)| id.ends_with_short(&s)).map(|(i, _)| i).collect();
                 match found.as_slice() {
@@ -140,13 +140,13 @@ impl Open {
 }
 
 fn text_error(e: TextError, field: &str) -> CmdError {
-    match e {
-        TextError::LineBreak => invalid(field, "a heading is one line").with_detail("reason", "line_break"),
-        TextError::Unrepresentable => {
-            invalid(field, "this text cannot be written as a block: it would read back as something else (a blank line splits a paragraph)")
-                .with_detail("reason", "unrepresentable")
-        }
-    }
+    let message = match e {
+        TextError::LineBreak => "a heading is one line",
+        TextError::BlankLine => "a blank line would split this paragraph in two; make a new block instead",
+        TextError::ReservedForm => "this text has the form the file keeps for an image, an attachment or an embedded view; it is not text",
+        TextError::Unrepresentable => "this text cannot be written as a block: it would read back as something else",
+    };
+    invalid(field, message).with_detail("reason", e.reason())
 }
 
 /// The live (or, to read, any) page `id` of the tree.
@@ -440,6 +440,10 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         return Err(invalid("text", "typed text has no line break; Enter is text.splitBlock").with_detail("reason", "line_break"));
     }
     let mut c = caret(ctx, "text.insert")?;
+    if typed.is_empty() && c.from == c.to {
+        // Nothing typed, nothing selected: no write, no step, and the typing state stays.
+        return Ok(json!({ "rev": rev_of(c.open.text.as_bytes()), "changed": false }));
+    }
     let ins: Vec<char> = typed.chars().collect();
     let page = c.open.page.id;
     // One undo step with the previous typing?
@@ -460,13 +464,14 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let asked = new_chars.len();
     let caret_at = c.from + ins.len();
     // A Markdown shortcut: `#`, `##` or `###` at the start of a paragraph, then a space.
-    let level = if c.cur.kind == TextKind::Paragraph && typed == " " && c.from == c.to { markdown_level(&c.chars[..c.from]) } else { None };
+    let level =
+        if c.cur.kind == TextKind::Paragraph && typed == " " && c.from == c.to { markdown_level(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
     if let Some(level) = level {
         c.open.set(c.i, TextKind::Paragraph, &new_text, "text")?;
         let mid = final_text(ctx, &c.open)?;
         ctx.set_mid(&c.open.page.path, mid.as_bytes());
         ctx.session().block_ids().borrow_mut().put(&c.open.page.path, &digest(mid.as_bytes()), c.open.ids.clone());
-        let rest = collect(&new_chars[caret_at..]);
+        let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
         c.open.set(c.i, TextKind::Heading(level), &rest, "text")?;
         set_selection(ctx, page, c.block, 0, 0);
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, converted: true });
