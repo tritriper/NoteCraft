@@ -100,7 +100,9 @@ impl std::error::Error for CmdError {}
 
 impl From<FileError> for CmdError {
     fn from(e: FileError) -> CmdError {
-        CmdError::new(ErrorCode::Io, format!("{}: {}", e.path, e.message)).with_detail("path", e.path)
+        let too_long = e.message == crate::files::PATH_TOO_LONG;
+        let out = CmdError::new(ErrorCode::Io, format!("{}: {}", e.path, e.message)).with_detail("path", e.path);
+        if too_long { out.with_detail("reason", "pathTooLong") } else { out }
     }
 }
 

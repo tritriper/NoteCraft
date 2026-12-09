@@ -33,7 +33,7 @@ impl fmt::Display for IdError {
 impl std::error::Error for IdError {}
 
 /// Value of one Crockford digit, any case; `None` outside the alphabet (aliases included).
-fn decode(byte: u8) -> Option<u8> {
+pub(crate) fn decode(byte: u8) -> Option<u8> {
     let upper = byte.to_ascii_uppercase();
     ALPHABET.iter().position(|&c| c == upper).and_then(|p| u8::try_from(p).ok())
 }

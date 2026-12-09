@@ -273,6 +273,7 @@ pub(crate) fn store_error(e: StoreError) -> CmdError {
         }
         StoreError::InvalidPath { path, .. } | StoreError::Io { path, .. } => CmdError::new(ErrorCode::Io, message).with_detail("path", path),
         StoreError::ReadOnly { path } => CmdError::new(ErrorCode::ReadOnly, message).with_detail("path", path),
+        StoreError::PathTooLong { path } => CmdError::new(ErrorCode::Io, message).with_detail("path", path).with_detail("reason", "pathTooLong"),
     }
 }
 

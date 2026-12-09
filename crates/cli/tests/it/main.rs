@@ -3,6 +3,7 @@
 
 mod actor;
 mod cli;
+mod gate_2_3;
 mod hostile;
 mod lock;
 mod mcp;

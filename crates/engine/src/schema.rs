@@ -2,7 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
-use notecraft_model::Id;
+use notecraft_model::{Id, SHORT_MIN, is_short_id_text};
 
 use crate::error::CmdError;
 
@@ -12,8 +12,9 @@ const MAX_ARRAY_ITEMS: usize = 10_000;
 /// The most any `Kind::Text` may declare: the CLI's whole-request cap (commands.md §1.0).
 const MAX_TEXT_BYTES: usize = 64 << 20;
 
-/// The pattern of an id in the listed schema: a first digit 0 to 7, then 25 characters of the alphabet.
-const ID_PATTERN: &str = "^[0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}$";
+/// The pattern of an id parameter in the listed schema: a whole id (a first digit 0 to 7, then 25
+/// characters of the alphabet) or a short id (8 to 25 characters of the alphabet, commands.md §1).
+const ID_PATTERN: &str = "^([0-7][0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{25}|[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{8,25})$";
 
 /// A parameter type.
 #[derive(Debug, Clone, Copy)]
@@ -36,7 +37,8 @@ pub enum Kind {
         max: f64,
     },
     Bool,
-    /// An item id: 26 Crockford base32 characters, read by `Id::parse` (any case).
+    /// An item id: 26 Crockford base32 characters, read by `Id::parse` (any case), or a short id of
+    /// 8 to 25 of them, which the command resolves against the page tree (commands.md §1).
     Id,
     /// An item id or `null` (`null` means something, like the root: absent is a different thing).
     IdOrNull,
@@ -158,9 +160,13 @@ fn validate_value(kind: &Kind, v: &Value, path: &str) -> Result<(), CmdError> {
         }
         Kind::Id => {
             let s = v.as_str().ok_or_else(|| wrong(path, "an id (a string)", v))?;
-            // Id::parse checks the length first and never copies the input.
-            if Id::parse(s).is_err() {
-                return Err(CmdError::invalid(Some(path), format!("{path}: not an id (26 characters of 0-9 and A-Z without I, L, O, U)")));
+            // Id::parse checks the length first and never copies the input. A short id is resolved
+            // against the page tree by the command.
+            if Id::parse(s).is_err() && !(s.len() < Id::LEN && is_short_id_text(s)) {
+                return Err(CmdError::invalid(
+                    Some(path),
+                    format!("{path}: not an id (8 to 26 characters of 0-9 and A-Z without I, L, O, U; a whole id has 26)"),
+                ));
             }
         }
         Kind::IdOrNull => {
@@ -215,8 +221,8 @@ fn kind_schema(kind: &Kind) -> Value {
         Kind::Number { min, max } => json!({ "type": "number", "minimum": min, "maximum": max }),
         Kind::Text { max_bytes } => json!({ "type": "string", "maxLength": (*max_bytes).min(MAX_TEXT_BYTES) }),
         Kind::Bool => json!({ "type": "boolean" }),
-        Kind::Id => json!({ "type": "string", "minLength": Id::LEN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
-        Kind::IdOrNull => json!({ "type": ["string", "null"], "minLength": Id::LEN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
+        Kind::Id => json!({ "type": "string", "minLength": SHORT_MIN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
+        Kind::IdOrNull => json!({ "type": ["string", "null"], "minLength": SHORT_MIN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
         Kind::Enum(options) => json!({ "type": "string", "enum": options }),
         Kind::Array { items, max_items } => {
             json!({ "type": "array", "items": kind_schema(items), "maxItems": (*max_items).min(MAX_ARRAY_ITEMS) })
@@ -296,7 +302,18 @@ mod tests {
         }
         let j = ID_SCHEMA.to_json_schema();
         let pattern = j["properties"]["page"]["pattern"].as_str().unwrap_or("");
-        assert!(pattern.starts_with("^[0-7]") && pattern.ends_with("{25}$"));
+        assert!(pattern.starts_with("^([0-7]") && pattern.ends_with("{8,25})$"), "a whole id or a short id of 8 to 25 characters");
+        assert_eq!(j["properties"]["page"]["minLength"], json!(8));
+    }
+
+    #[test]
+    fn a_short_id_of_8_to_25_characters_is_accepted_and_a_bad_26th_character_is_not() {
+        for ok in ["X2AB0000", "x2ab0000", "K3F9X2AB0000", "1JDX3Q5A0Z9V8K3F9X2AB0000"] {
+            assert!(ID_SCHEMA.validate(&json!({ "page": ok })).is_ok(), "{ok}");
+        }
+        for bad in ["X2AB000", "X2AB000I", "X2AB 000", "81JDX3Q5A0Z9V8K3F9X2AB0000", "01JDX3Q5A0Z9V8K3F9X2AB000U"] {
+            assert!(ID_SCHEMA.validate(&json!({ "page": bad })).is_err(), "{bad}");
+        }
     }
 
     static NULLABLE: [Field; 1] = [Field { name: "parent", kind: Kind::IdOrNull, required: false, description: "an id, or null" }];

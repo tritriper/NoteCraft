@@ -18,6 +18,21 @@ impl Id {
     }
 }
 
+impl Id {
+    /// Whether `short` (a short id given as a parameter, any case) is the end of this id's text.
+    /// Text that [`is_short_id_text`] refuses never matches.
+    pub fn ends_with_short(self, short: &str) -> bool {
+        is_short_id_text(short) && self.short(short.len()) == short.to_ascii_lowercase()
+    }
+}
+
+/// Whether `text` can be a short id given as a parameter (commands.md §1): 8 to 26 characters of
+/// the id alphabet, in any case. A whole id (26 characters) is a short id too; whether it is a valid
+/// id is [`Id::parse`]'s question.
+pub fn is_short_id_text(text: &str) -> bool {
+    (SHORT_MIN..=Id::LEN).contains(&text.len()) && text.bytes().all(|b| crate::id::decode(b).is_some())
+}
+
 /// The short id of `id` for a file name: the last 8 characters, or 10, 12, … while `taken` says
 /// another item already uses that text; the whole id when every length is taken.
 pub fn short_id(id: Id, taken: &dyn Fn(&str) -> bool) -> String {

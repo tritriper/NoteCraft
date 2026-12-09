@@ -20,6 +20,13 @@ pub struct Counts {
     pub rows: u64,
 }
 
+/// The name without its `.md` extension, the extension matched in any ASCII case (file-format §9.2).
+fn strip_md(name: &str) -> Option<&str> {
+    let at = name.len().checked_sub(3)?;
+    let (stem, ext) = (name.get(..at)?, name.get(at..)?);
+    ext.eq_ignore_ascii_case(".md").then_some(stem)
+}
+
 fn is_absent(e: &std::io::Error) -> bool {
     matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
 }
@@ -120,7 +127,7 @@ pub(crate) fn count(workspace: &Path) -> Option<Counts> {
         // Files first: a trashed `X.md` hides the folder `X/`.
         let mut hidden: Vec<&str> = Vec::new();
         for e in entries.iter().filter(|e| e.is_file) {
-            let Some(stem) = e.name.strip_suffix(".md") else { continue };
+            let Some(stem) = strip_md(&e.name) else { continue };
             if database && e.name == "database.md" {
                 continue;
             }

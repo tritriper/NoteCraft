@@ -96,9 +96,14 @@ fn clipped(path: &str) -> String {
     path.chars().take(200).collect()
 }
 
+/// The message of a [`FileError`] for a path the file system refuses as too long; the command error
+/// made from it says `io` with `details.reason = "pathTooLong"` (file-format §10).
+pub(crate) const PATH_TOO_LONG: &str = "the path is too long for the file system";
+
 fn file_error(path: &str, e: &notecraft_store::StoreError) -> FileError {
-    use notecraft_store::StoreError;
+    use notecraft_store::{PathError, StoreError};
     let message = match e {
+        StoreError::PathTooLong { .. } | StoreError::InvalidPath { error: PathError::TooLong, .. } => PATH_TOO_LONG.to_string(),
         StoreError::InvalidPath { error, .. } => error.to_string(),
         StoreError::Io { message, .. } => message.clone(),
         StoreError::ReadOnly { .. } => "the workspace is read-only".to_string(),
@@ -108,7 +113,10 @@ fn file_error(path: &str, e: &notecraft_store::StoreError) -> FileError {
 }
 
 fn rel(path: &str) -> Result<notecraft_store::RelPath, FileError> {
-    notecraft_store::RelPath::parse(path).map_err(|e| FileError { path: clipped(path), message: e.to_string() })
+    notecraft_store::RelPath::parse(path).map_err(|e| {
+        let message = if e == notecraft_store::PathError::TooLong { PATH_TOO_LONG.to_string() } else { e.to_string() };
+        FileError { path: clipped(path), message }
+    })
 }
 
 impl Files for DiskFiles {
