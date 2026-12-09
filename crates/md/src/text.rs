@@ -35,8 +35,17 @@ pub enum TextError {
     Unrepresentable,
 }
 
-/// The empty paragraph's written form.
+/// The empty paragraph's written form. PENDING SPEC ANSWER (US-L1-03): an empty block cannot
+/// exist in a file; this is the only place that chooses the form.
 const EMPTY_PARAGRAPH: &str = "&nbsp;";
+
+/// The text as it is written at the end of a block. PENDING SPEC ANSWER (US-L1-03): file-format §8
+/// says "no trailing spaces", but a space typed at the end must survive until the next letter, so
+/// it is kept. Trimming here (`text.trim_end_matches([' ', '\t']).to_string()`) is the one-line
+/// change if the spec says so.
+fn written_end(text: &str) -> String {
+    text.to_string()
+}
 
 fn strip_ending(s: &str) -> &str {
     s.trim_end_matches(['\r', '\n'])
@@ -118,6 +127,7 @@ fn reads_back(source: &str, want: &TextBlock) -> bool {
 /// text with a backslash that keeps it from reading as another block). `Err` when no form reads
 /// back.
 pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextError> {
+    let text = &written_end(text);
     if text.contains('\r') {
         return Err(TextError::Unrepresentable);
     }
