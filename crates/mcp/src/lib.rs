@@ -87,17 +87,24 @@ impl ClientNames {
             return;
         };
         let params = message.get("params");
-        let name_in =
-            |holder: Option<&Value>| holder.and_then(|h| h.get("clientInfo")).and_then(|c| c.get("name")).and_then(Value::as_str).map(str::to_string);
+        let name_in = |holder: Option<&Value>, key: &str| {
+            holder.and_then(|h| h.get(key)).and_then(|c| c.get("name")).and_then(Value::as_str).map(str::to_string)
+        };
+        // Revision 2026-07-28 sends the client's identity with every request, in
+        // `params._meta["io.modelcontextprotocol/clientInfo"]`; older revisions send it once, in
+        // the `clientInfo` of `initialize` (SPEC §5.0.2).
+        let per_request = name_in(params.and_then(|p| p.get("_meta")), CLIENT_INFO_META);
         if method == "initialize" {
-            self.initial = name_in(params);
+            self.initial = per_request.or_else(|| name_in(params, "clientInfo"));
             self.request = None;
         } else {
-            // The request's own client info: `params.clientInfo` or `params._meta.clientInfo`.
-            self.request = name_in(params).or_else(|| name_in(params.and_then(|p| p.get("_meta"))));
+            self.request = per_request;
         }
     }
 }
+
+/// The `_meta` key under which a request carries its client's identity (revision 2026-07-28).
+const CLIENT_INFO_META: &str = "io.modelcontextprotocol/clientInfo";
 
 /// A reader that hands the request lines to the protocol layer unchanged and notes, on the way, who
 /// the client says it is (the layer does not pass `clientInfo` on to the tools).
