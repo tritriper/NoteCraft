@@ -12,6 +12,7 @@ pub mod capture;
 mod commands;
 mod control;
 mod desktop;
+mod editor;
 mod error;
 mod host;
 mod metrics;

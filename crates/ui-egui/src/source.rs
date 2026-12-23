@@ -189,11 +189,8 @@ impl NotecraftApp {
             if !discard {
                 self.save_source()?;
             }
-            // A save may have given the page another id.
-            let now = self.source.take().map(|s| s.page);
-            if let Some(id) = now {
-                self.reload_body(&id);
-            }
+            self.source = None;
+            self.reload_page();
             self.focus_request = Some(Focus::Page);
         }
         Ok(json!({ "page": page, "on": on }))

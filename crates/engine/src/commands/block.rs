@@ -156,8 +156,8 @@ impl Open {
         }
     }
 
-    fn set(&mut self, i: usize, kind: TextKind, text: &str, field: &str) -> Result<String, CmdError> {
-        self.doc.set_text_block(self.off + i, kind, text).map_err(|e| text_error(e, field))
+    fn set(&mut self, i: usize, kind: TextKind, text: &str, field: &str) -> Result<(), CmdError> {
+        self.doc.set_text_block(self.off + i, kind, text).map(drop).map_err(|e| text_error(e, field))
     }
 
     fn remove(&mut self, i: usize) {
@@ -247,15 +247,6 @@ fn normal(text: &str) -> String {
 
 fn count(s: &str) -> usize {
     s.chars().count()
-}
-
-/// Where a caret moves when the text it sits in is held as `held` instead of `asked`: only a
-/// heading's trailing `#` is held with an escape, at its end. Every other escape lives in the
-/// file only, so offsets are those of the typed text.
-fn shifted(caret: usize, asked: usize, held: &str) -> usize {
-    // Only a heading's trailing `#` is written with an escape that the model text lacks, at its end.
-    let h = count(held);
-    if h > asked && caret >= asked { caret + (h - asked) } else { caret }
 }
 
 fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
@@ -508,7 +499,6 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let chars_in_step = record.filter(|_| merge).map_or(0, |r| r.chars) + ins.len();
     let new_chars = spliced(&c.chars, c.from, c.to, &ins);
     let new_text = collect(&new_chars);
-    let asked = new_chars.len();
     let caret_at = c.from + ins.len();
     // A Markdown shortcut: `#`, `##` or `###` at the start of a paragraph, then a space.
     let level =
@@ -521,13 +511,12 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
         c.open.set(c.i, TextKind::Heading(level), &rest, "text")?;
         set_selection(ctx, page, c.block, 0, 0);
-        ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, converted: true });
+        ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &c.open)?, "converted": "heading" }));
     }
-    let held = c.open.set(c.i, c.cur.kind, &new_text, "text")?;
-    let at = shifted(caret_at, asked, &held);
-    set_selection(ctx, page, c.block, at, at);
-    ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: at, converted: false });
+    c.open.set(c.i, c.cur.kind, &new_text, "text")?;
+    set_selection(ctx, page, c.block, caret_at, caret_at);
+    ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: caret_at, typed_to: caret_at, converted: false });
     Ok(json!({ "rev": stage(ctx, &c.open)? }))
 }
 
@@ -557,17 +546,15 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     if let Some((a, b)) = range {
         let new_chars = spliced(&c.chars, a, b, &[]);
-        let held = c.open.set(c.i, c.cur.kind, &collect(&new_chars), "text")?;
-        let at = shifted(a, new_chars.len(), &held);
-        set_selection(ctx, page, c.block, at, at);
+        c.open.set(c.i, c.cur.kind, &collect(&new_chars), "text")?;
+        set_selection(ctx, page, c.block, a, a);
         return Ok(json!({ "rev": stage(ctx, &c.open)? }));
     }
     if backward {
         // At the start of the block.
         if let TextKind::Heading(_) = c.cur.kind {
-            let held = c.open.set(c.i, TextKind::Paragraph, &c.cur.text, "text")?;
-            let at = shifted(0, count(&c.cur.text), &held).min(count(&held));
-            set_selection(ctx, page, c.block, at, at);
+            c.open.set(c.i, TextKind::Paragraph, &c.cur.text, "text")?;
+            set_selection(ctx, page, c.block, 0, 0);
             return Ok(json!({ "rev": stage(ctx, &c.open)? }));
         }
         let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(ctx, &c) };
@@ -578,9 +565,9 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             return Ok(json!({ "rev": stage(ctx, &c.open)? }));
         }
         let merged = format!("{}{}", prev.text, join_text(prev.kind, &c.cur.text));
-        let held = c.open.set(prev_i, prev.kind, &merged, "text")?;
+        c.open.set(prev_i, prev.kind, &merged, "text")?;
         c.open.remove(c.i);
-        let at = shifted(count(&prev.text), count(&merged), &held).min(count(&held));
+        let at = count(&prev.text);
         set_selection(ctx, page, prev_block, at, at);
         return Ok(json!({ "rev": stage(ctx, &c.open)? }));
     }
@@ -588,10 +575,9 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let next_i = c.i + 1;
     let Some(next) = c.open.text_block(next_i) else { return unchanged(ctx, &c) };
     let merged = format!("{}{}", c.cur.text, join_text(c.cur.kind, &next.text));
-    let held = c.open.set(c.i, c.cur.kind, &merged, "text")?;
+    c.open.set(c.i, c.cur.kind, &merged, "text")?;
     c.open.remove(next_i);
-    let at = shifted(len, count(&merged), &held).min(count(&held));
-    set_selection(ctx, page, c.block, at, at);
+    set_selection(ctx, page, c.block, len, len);
     Ok(json!({ "rev": stage(ctx, &c.open)? }))
 }
 
@@ -601,11 +587,10 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let left = collect(c.chars.get(..c.from).unwrap_or(&[]));
     let right = collect(c.chars.get(c.to..).unwrap_or(&[]));
     c.open.set(c.i, c.cur.kind, &left, "text")?;
-    let held = c.open.doc.insert_text_block(c.open.off + c.i + 1, TextKind::Paragraph, &right).map_err(|e| text_error(e, "text"))?;
+    c.open.doc.insert_text_block(c.open.off + c.i + 1, TextKind::Paragraph, &right).map_err(|e| text_error(e, "text"))?;
     let id = ctx.new_id()?;
     c.open.ids.insert(c.i + 1, id);
-    let at = shifted(0, count(&right), &held);
-    set_selection(ctx, page, id, at, at);
+    set_selection(ctx, page, id, 0, 0);
     let rev = stage(ctx, &c.open)?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }
