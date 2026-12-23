@@ -1,12 +1,11 @@
-//! `search.query` (commands.md §4, US-L1-10). `workspace.rescan` is declared here too and run by
-//! the session.
+//! `search.query` (commands.md §4, US-L1-10).
 
 use notecraft_search::{Options, Query};
 use serde_json::{Map, Value, json};
 
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
-use crate::registry::{CommandSpec, Handler, Lifecycle};
+use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
 
@@ -22,13 +21,6 @@ static QUERY_FIELDS: [Field; 5] = [
     Field { name: "database", kind: Kind::Id, required: false, description: "not supported yet (databases are L2)" },
     Field { name: "includeTrashed", kind: Kind::Bool, required: false, description: "also find pages in the trash" },
 ];
-static RESCAN_FIELDS: [Field; 1] = [Field {
-    name: "paths",
-    kind: Kind::Array { items: &Kind::String { max_len: 4096 }, max_items: 10_000 },
-    required: false,
-    description: "page files to read again, relative to the notecraft folder; absent: all",
-}];
-
 fn enabled(s: &Session) -> Option<&'static str> {
     if s.has_files() { None } else { Some("no_workspace") }
 }
@@ -51,27 +43,15 @@ fn query(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "results": results }))
 }
 
-pub(crate) fn specs() -> [CommandSpec; 2] {
-    [
-        CommandSpec {
-            id: "search.query",
-            label: "Search",
-            location: "Edit › Search",
-            shortcut: None,
-            params: ParamsSchema(&QUERY_FIELDS),
-            mutates: false,
-            enabled,
-            run: Handler::Apply(query),
-        },
-        CommandSpec {
-            id: "workspace.rescan",
-            label: "Rescan workspace",
-            location: "File › Rescan workspace",
-            shortcut: None,
-            params: ParamsSchema(&RESCAN_FIELDS),
-            mutates: false,
-            enabled,
-            run: Handler::Lifecycle(Lifecycle::Rescan),
-        },
-    ]
+pub(crate) fn specs() -> [CommandSpec; 1] {
+    [CommandSpec {
+        id: "search.query",
+        label: "Search",
+        location: "Edit › Search",
+        shortcut: None,
+        params: ParamsSchema(&QUERY_FIELDS),
+        mutates: false,
+        enabled,
+        run: Handler::Apply(query),
+    }]
 }

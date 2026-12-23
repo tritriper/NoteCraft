@@ -46,3 +46,18 @@ fn folding_ignores_case_and_accents() {
         assert_eq!(fold(a), fold(b), "{a} / {b}");
     }
 }
+
+/// Gate-2.12 (D-61): the accents of Latin, Greek and Cyrillic fold; the marks of other scripts stay.
+#[test]
+fn cyrillic_accents_fold_and_arabic_and_hebrew_points_are_kept() {
+    for (accented, plain) in [("замо\u{301}к", "замок"), ("ѝ", "и"), ("Ёлка", "елка"), ("ά", "α")] {
+        assert_eq!(fold(accented), fold(plain), "{accented}");
+    }
+    // Letters of their own, though they decompose into a letter and a mark.
+    for (letter, other) in [("й", "и"), ("ї", "і"), ("ѓ", "г"), ("ќ", "к")] {
+        assert_ne!(fold(letter), fold(other), "{letter}");
+    }
+    for (pointed, bare) in [("שָׁלוֹם", "שלום"), ("كَتَبَ", "كتب")] {
+        assert_ne!(fold(pointed), fold(bare), "{pointed}");
+    }
+}

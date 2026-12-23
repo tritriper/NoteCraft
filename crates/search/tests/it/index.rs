@@ -106,6 +106,18 @@ fn titles_only_ignores_bodies_and_the_limit_and_the_filter_hold() {
     assert_eq!(keys(&kept), ["c"]);
 }
 
+#[test]
+fn inline_code_is_text_as_it_is_written() {
+    let body = "see `arr[i]`, `Vec<String>`, `a*b` and ``x ` y`` then **bold**\n";
+    let ix = index(&[("p", "A", body)]);
+    let hit = &find(&ix, "see")[0];
+    for code in ["arr[i]", "Vec<String>", "a*b", "x ` y"] {
+        assert!(hit.snippet.contains(code), "{code} not in {}", hit.snippet);
+    }
+    assert!(!hit.snippet.contains("**"), "{}", hit.snippet);
+    assert_eq!(keys(&find(&ix, "string")), ["p"]);
+}
+
 /// AT-L1-10-d, the part a test can hold without a clock: on ten times as many pages, the text
 /// read to build the results stays that of the results asked for. `cargo xtask bench --search`
 /// prints the time on 10,000 pages.

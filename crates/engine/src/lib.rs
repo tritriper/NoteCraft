@@ -39,4 +39,5 @@ pub use notecraft_store::{ACTOR_NAME_MAX, Actor, ActorKind};
 pub use registry::{CommandInfo, CommandSpec, Handler, Lifecycle, Registry};
 pub use roots::Roots;
 pub use schema::{Field, Kind, ParamsSchema};
+pub use search::IndexStatus;
 pub use session::Session;

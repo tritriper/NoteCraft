@@ -1,9 +1,12 @@
-//! Acceptance tests of US-L1-10 and US-L1-20: `search.query` and `workspace.rescan`.
+//! Acceptance tests of US-L1-10 and US-L1-20: `search.query` and its index.
 
-use notecraft_engine::{Actor, ErrorCode, Registry, Session};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use notecraft_engine::{Actor, DirEntry, ErrorCode, FileError, Files, IndexStatus, Registry, Session};
 use serde_json::{Value, json};
 
-use crate::support::TempDir;
+use crate::support::{DirFiles, TempDir};
 
 fn run(s: &mut Session, id: &str, params: Value) -> Value {
     s.run(id, &params, &Actor::app()).unwrap_or_else(|e| panic!("{id}: {e:?}"))
@@ -54,47 +57,27 @@ fn at_l1_10_a_the_title_match_ranks_first_and_the_body_match_has_a_highlighted_s
     assert!(results[0]["score"].as_u64() > results[1]["score"].as_u64());
 }
 
+/// AT-L1-10-b. There is no rescan command before US-L1-17: the test drives the reload hook that the
+/// rescan will call, `Session::mark_search_stale`.
 #[test]
-fn at_l1_10_b_a_file_changed_outside_is_found_as_it_is_after_the_rescan() {
+fn at_l1_10_b_a_file_changed_outside_is_found_as_it_is_after_the_reload() {
     let (dir, mut s) = workspace();
     let id = page(&mut s, "Diary", "about herons\n");
-    let gone = page(&mut s, "Gone", "about crows\n");
+    page(&mut s, "Gone", "about crows\n");
     assert_eq!(items(&search(&mut s, json!({ "text": "herons" }))), [id.as_str()]);
-    let file = file_of(&dir, "diary");
+    let (file, gone) = (file_of(&dir, "diary"), file_of(&dir, "gone"));
+    let relative = |p: &std::path::Path| format!("pages/{}", p.file_name().unwrap().to_string_lossy());
     let changed = std::fs::read_to_string(&file).unwrap().replace("herons", "kingfishers");
     std::fs::write(&file, changed).unwrap();
-    std::fs::remove_file(file_of(&dir, "gone")).unwrap();
+    std::fs::remove_file(&gone).unwrap();
     std::fs::write(file.with_file_name("by-hand.md"), "about swifts\n").unwrap();
 
-    let report = run(&mut s, "workspace.rescan", json!({}));
-    assert_eq!(report["changed"], json!([id]));
-    assert_eq!(report["removed"], json!([gone]));
-    assert_eq!(report["added"].as_array().unwrap().len(), 1);
+    let paths = [relative(&file), relative(&gone), "pages/by-hand.md".to_owned(), "../outside.md".to_owned()];
+    s.mark_search_stale(&paths.iter().map(String::as_str).collect::<Vec<_>>());
     assert_eq!(items(&search(&mut s, json!({ "text": "kingfishers" }))), [id.as_str()]);
     assert_eq!(search(&mut s, json!({ "text": "swifts" })).len(), 1);
     assert!(search(&mut s, json!({ "text": "herons" })).is_empty());
     assert!(search(&mut s, json!({ "text": "crows" })).is_empty());
-    // The undo steps of the reloaded pages are dropped: undo never writes over the outside change.
-    assert!(s.history().is_empty());
-}
-
-#[test]
-fn a_rescan_of_given_paths_reloads_only_those() {
-    let (dir, mut s) = workspace();
-    let a = page(&mut s, "Aye", "one\n");
-    page(&mut s, "Bee", "one\n");
-    assert_eq!(search(&mut s, json!({ "text": "one" })).len(), 2);
-    for slug in ["aye", "bee"] {
-        let file = file_of(&dir, slug);
-        std::fs::write(&file, std::fs::read_to_string(&file).unwrap().replace("one", "two")).unwrap();
-    }
-    let path = format!("pages/{}", file_of(&dir, "aye").file_name().unwrap().to_string_lossy());
-    assert_eq!(run(&mut s, "workspace.rescan", json!({ "paths": [path] }))["changed"], json!([a]));
-    assert_eq!(items(&search(&mut s, json!({ "text": "two" }))), [a.as_str()]);
-    for bad in ["../x.md", "/etc/passwd", "workspace.json"] {
-        let e = s.run("workspace.rescan", &json!({ "paths": [bad] }), &Actor::app()).unwrap_err();
-        assert_eq!(e.code, ErrorCode::InvalidParams, "{bad}");
-    }
 }
 
 #[test]
@@ -175,9 +158,105 @@ fn a_search_inside_a_batch_sees_what_the_batch_staged() {
 }
 
 #[test]
-fn without_a_workspace_search_and_rescan_are_disabled() {
+fn without_a_workspace_search_is_disabled() {
     let mut s = Session::new(Registry::builtin());
-    for (id, params) in [("search.query", json!({ "text": "a" })), ("workspace.rescan", json!({}))] {
-        assert_eq!(s.run(id, &params, &Actor::app()).unwrap_err().code, ErrorCode::Disabled, "{id}");
+    let e = s.run("search.query", &json!({ "text": "a" }), &Actor::app()).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Disabled);
+}
+
+/// The port of a folder that counts the pages read whole, as the index reads them.
+struct Counting(DirFiles, Arc<AtomicUsize>);
+
+impl Files for Counting {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+        self.0.read(path)
     }
+    fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
+        if max == 10 << 20 {
+            self.1.fetch_add(1, Ordering::SeqCst);
+        }
+        self.0.read_head(path, max)
+    }
+    fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        self.0.list(folder)
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+        self.0.write(path, bytes)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.0.remove(path)
+    }
+}
+
+#[test]
+fn a_search_after_a_staged_write_reads_again_only_what_was_written() {
+    let dir = TempDir::new();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut s = Session::with_files(Registry::builtin(), Box::new(Counting(DirFiles(dir.path().to_path_buf()), Arc::clone(&reads))));
+    for title in ["One", "Two", "Three", "Four"] {
+        page(&mut s, title, "shared\n");
+    }
+    assert_eq!(search(&mut s, json!({ "text": "shared" })).len(), 4);
+    let before = reads.load(Ordering::SeqCst);
+    let calls = vec![
+        ("page.create".to_string(), json!({ "title": "Five", "markdown": "shared\n" })),
+        ("search.query".to_string(), json!({ "text": "shared" })),
+    ];
+    let results = s.batch(&calls, &Actor::app()).unwrap();
+    assert_eq!(results[1]["results"].as_array().unwrap().len(), 5);
+    assert_eq!(reads.load(Ordering::SeqCst), before, "no page on disk is read again");
+}
+
+#[test]
+fn a_failed_batch_leaves_nothing_of_what_it_staged_in_the_index() {
+    for searched_before in [false, true] {
+        let (_dir, mut s) = workspace();
+        page(&mut s, "Seed", "");
+        if searched_before {
+            search(&mut s, json!({ "text": "seed" }));
+        }
+        let calls = vec![
+            ("page.create".to_string(), json!({ "title": "Ghost" })),
+            ("search.query".to_string(), json!({ "text": "ghost" })),
+            ("search.query".to_string(), json!({ "text": " " })),
+        ];
+        assert!(s.batch(&calls, &Actor::app()).is_err());
+        assert!(search(&mut s, json!({ "text": "ghost" })).is_empty(), "searched before: {searched_before}");
+        assert_eq!(search(&mut s, json!({ "text": "seed" })).len(), 1);
+    }
+}
+
+fn wait_until_indexed(s: &mut Session) {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while s.index_status() == IndexStatus::Building && std::time::Instant::now() < end {
+        s.poll_index();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn an_open_workspace_is_indexed_in_the_background_without_a_query() {
+    let (dir, mut s) = workspace();
+    page(&mut s, "Seed", "about herons\n");
+    run(&mut s, "workspace.close", json!({}));
+    s.index_in_background();
+    assert_eq!(s.index_status(), IndexStatus::Absent, "nothing to index without a workspace");
+    run(&mut s, "workspace.open", json!({ "path": dir.path().to_str().unwrap() }));
+    assert_ne!(s.index_status(), IndexStatus::Absent, "opening starts the build");
+    // What changes while the index is being built is in it too.
+    page(&mut s, "Late", "about swifts\n");
+    wait_until_indexed(&mut s);
+    assert_eq!(s.index_status(), IndexStatus::Ready);
+    for word in ["herons", "swifts"] {
+        assert_eq!(search(&mut s, json!({ "text": word })).len(), 1, "{word}");
+    }
+}
+
+#[test]
+fn a_query_during_the_background_build_answers_in_full() {
+    let (_dir, mut s) = workspace();
+    page(&mut s, "Seed", "about herons\n");
+    s.index_in_background();
+    assert_eq!(search(&mut s, json!({ "text": "herons" })).len(), 1);
+    assert_eq!(s.index_status(), IndexStatus::Ready);
 }

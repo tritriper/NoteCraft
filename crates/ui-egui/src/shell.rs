@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use egui::accesskit::Role;
 use egui::{Align, Align2, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
-use notecraft_engine::Actor;
+use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
@@ -510,8 +510,9 @@ impl NotecraftApp {
     }
 
     /// Pages mode: the live pages for the typed text, at any depth. The title search comes first,
-    /// best match first; then the titles that only hold the typed letters in order. Without text,
-    /// every page in tree order (there is no list of recent pages yet).
+    /// best match first; then the titles that only hold the typed letters in order. While the text
+    /// is being indexed there is no search yet: the letters alone find, the closest titles first.
+    /// Without text, every page in tree order (there is no list of recent pages yet).
     fn palette_pages(&mut self, pal: &mut Palette) -> Vec<(String, String)> {
         if let Some((query, found)) = &pal.found
             && *query == pal.query
@@ -527,6 +528,15 @@ impl NotecraftApp {
         let mut all = Vec::new();
         walk(&self.tree.roots, &mut all);
         let found = if pal.query.trim().is_empty() {
+            all
+        } else if self.session.index_status() == IndexStatus::Building {
+            // A search would wait for the build and hold the frame.
+            let typed = fold(pal.query.trim());
+            all.retain(|(_, title)| palette::subsequence(&pal.query, title));
+            all.sort_by_cached_key(|(_, title)| {
+                let title = fold(title);
+                (title != typed, !title.starts_with(&typed), !title.contains(&typed))
+            });
             all
         } else {
             let params = json!({ "text": pal.query, "scope": "titles", "limit": 200 });
@@ -619,6 +629,10 @@ impl NotecraftApp {
                             pal.selected = 0;
                             ctx.request_repaint();
                         }
+                    }
+                    if pal.mode == Mode::Pages && self.session.index_status() == IndexStatus::Building {
+                        let said = ui.label(tr("The text is being indexed; only titles are searched so far"));
+                        ctx.accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
                     }
                     let n = count;
                     if down && n > 0 {

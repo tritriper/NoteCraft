@@ -2,6 +2,8 @@
 //! snippets show. Markup and link targets are dropped; the file names of attachments are kept.
 //! One pass over each line: no input makes it re-scan the same text again and again.
 
+use std::collections::HashMap;
+
 use notecraft_md::{BlockKind, Document};
 
 /// A block's text on one line.
@@ -94,12 +96,30 @@ fn entity(rest: &str) -> Option<(usize, char)> {
         .find_map(|(name, c)| rest.starts_with(name).then_some((name.len(), c)))
 }
 
-/// The line without inline markup.
+/// The runs of backticks of a line: their starts, by length, in order.
+fn backtick_runs(line: &str) -> HashMap<usize, Vec<usize>> {
+    let mut runs: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut start = None;
+    for (at, b) in line.bytes().chain([0]).enumerate() {
+        match (b == b'`', start) {
+            (true, None) => start = Some(at),
+            (false, Some(s)) => {
+                runs.entry(at - s).or_default().push(s);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    runs
+}
+
+/// The line without inline markup; what inline code holds is kept as written.
 fn inline(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut comment = Closer { close: "-->", absent: false };
     let mut tag = Closer { close: ">", absent: false };
     let mut target = Closer { close: ")", absent: false };
+    let runs = backtick_runs(line);
     let mut at = 0;
     while let Some(rest) = line.get(at..) {
         let mut chars = rest.chars();
@@ -119,7 +139,16 @@ fn inline(line: &str) -> String {
                 None => out.push(c),
             },
             '!' if next == Some('[') => {}
-            '[' | '*' | '`' | '~' => {}
+            '`' => {
+                used = rest.bytes().take_while(|b| *b == b'`').count();
+                // The next run of the same length closes the span; without one the run is dropped.
+                let close = runs.get(&used).and_then(|starts| starts.get(starts.partition_point(|s| *s < at + used)));
+                if let Some(&close) = close {
+                    out.push_str(line.get(at + used..close).unwrap_or_default());
+                    used = close + used - at;
+                }
+            }
+            '[' | '*' | '~' => {}
             ']' if next == Some('(') => {
                 if let Some(end) = target.find(rest) {
                     let destination = rest.get(2..end).unwrap_or("");

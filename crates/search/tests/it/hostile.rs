@@ -19,6 +19,8 @@ fn hostile_text_and_queries_never_panic_and_ranges_stay_inside_the_snippet() {
         "日本語のテキスト".repeat(100),
         "&nbsp;&nbsp;&".into(),
         "\\".repeat(1_000),
+        "` `` ``` ".repeat(20_000),
+        (1..600).map(|n| "`".repeat(n) + " ").collect(),
         long.clone(),
         format!("{long} {long}"),
     ];

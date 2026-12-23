@@ -15,7 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use notecraft_md::Document;
+use notecraft_md::{BlockKind, Document};
 use notecraft_search::{Options as SearchOptions, Query, fold};
 use notecraft_store::{Journal, JournalOp, OpKind, OpenMode, Project, RelPath, Workspace, digest, journal_path};
 
@@ -113,7 +113,9 @@ fn search_timing() -> Result<(), String> {
     let texts = instr::pages(SEARCH_PAGES, SEED)?;
     let start = Instant::now();
     let index = instr::index_of(&texts);
-    println!("bench: {} pages indexed in {:.0} ms (informational)", index.len(), start.elapsed().as_secs_f64() * 1000.0);
+    let built = start.elapsed().as_secs_f64() * 1000.0;
+    println!("bench: {} pages indexed in {built:.0} ms (informational)", index.len());
+    println!("bench: ENF-04 holds on a built index only: a search that has to build it first takes that long as well");
     for text in instr::QUERIES {
         let start = Instant::now();
         let found = index.search(&Query::parse(text), SearchOptions { titles_only: false, limit: 20 }, &|_| true);
@@ -123,7 +125,8 @@ fn search_timing() -> Result<(), String> {
     Ok(())
 }
 
-/// Parse each page, replace its first block and write it back.
+/// Parse each page, replace its first block after the front matter (which cannot be replaced) and
+/// write it back.
 fn md_round_trip(texts: &[String], m: &mut Metrics) {
     let extra = regress_percent();
     let (mut pages, mut blocks, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
@@ -134,8 +137,9 @@ fn md_round_trip(texts: &[String], m: &mut Metrics) {
     });
     for text in runs {
         let mut doc = Document::parse(text);
-        let first = doc.block_text(0).unwrap_or("").to_owned();
-        doc.replace_block(0, &format!("{first} edited"));
+        let at = doc.blocks().iter().position(|b| b.kind != BlockKind::FrontMatter).unwrap_or(0);
+        let first = doc.block_text(at).unwrap_or("").trim_end().to_owned();
+        doc.replace_block(at, &format!("{first} edited"));
         pages += 1;
         blocks += count(doc.blocks().len());
         bytes_in += count(text.len());

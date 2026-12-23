@@ -21,6 +21,16 @@ fn diacritic(c: char) -> bool {
     matches!(c, '\u{300}'..='\u{36F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}' | '\u{20D0}'..='\u{20FF}' | '\u{FE20}'..='\u{FE2F}')
 }
 
+/// Whether `mark` on the Cyrillic letter `base` is only an accent: the stress marks of a vowel, and
+/// the dots of the io. The short i, the yi, the gje and the kje are letters of their own.
+fn cyrillic_accent(base: char, mark: char) -> bool {
+    match mark {
+        '\u{300}' | '\u{301}' => matches!(base, 'а' | 'е' | 'и' | 'о' | 'у' | 'ы' | 'э' | 'ю' | 'я' | 'і' | 'ѵ'),
+        '\u{308}' => base == 'е',
+        _ => false,
+    }
+}
+
 /// Letters that no decomposition splits into a plain letter and a mark.
 fn whole_letter(c: char) -> Option<&'static str> {
     Some(match c {
@@ -51,8 +61,7 @@ pub fn fold(text: &str) -> String {
     let mut base = ' ';
     for c in lowered.nfd() {
         if is_combining_mark(c) {
-            let cyrillic_io = base == 'е' && c == '\u{308}';
-            if (diacritic(c) && latin_or_greek(base)) || cyrillic_io {
+            if (diacritic(c) && latin_or_greek(base)) || cyrillic_accent(base, c) {
                 continue;
             }
             out.push(c);

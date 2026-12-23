@@ -25,7 +25,6 @@ pub enum Lifecycle {
     Create,
     Open,
     Close,
-    Rescan,
 }
 
 /// One user-visible action.

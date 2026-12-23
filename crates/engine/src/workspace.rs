@@ -28,7 +28,6 @@ pub(crate) struct Opened {
 
 pub(crate) fn run(session: &mut Session, which: Lifecycle, params: &Map<String, Value>) -> CmdResult {
     match which {
-        Lifecycle::Rescan => crate::search::rescan(session, params),
         Lifecycle::Create => create(session, params),
         Lifecycle::Open => open(session, params),
         Lifecycle::Close => {

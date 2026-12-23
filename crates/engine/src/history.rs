@@ -1,6 +1,6 @@
 //! Undo and redo stacks of file snapshots (ADR 0003 #5, #7).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 use notecraft_store::Actor;
 
@@ -67,13 +67,6 @@ impl History {
                 None => last.changes.push(c),
             }
         }
-    }
-
-    /// Drops the undo and redo steps that changed one of `paths`.
-    pub fn drop_touching(&mut self, paths: &HashSet<String>) {
-        let keep = |s: &Step| !s.changes.iter().any(|c| paths.contains(&c.path));
-        self.undo.retain(keep);
-        self.redo.retain(keep);
     }
 
     /// Moves the newest undo step to redo.
