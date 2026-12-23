@@ -186,6 +186,7 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut created: Vec<String> = Vec::new();
     let mut notices: Vec<Value> = Vec::new();
     let mut root_rev = String::new();
+    let mut dropped = 0usize;
     for ((q, new, _), path) in planned.iter().zip(&paths) {
         let too_large = || {
             CmdError::new(ErrorCode::Io, format!("{} is too large to copy", q.path))
@@ -207,7 +208,9 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             root_rev = rev_of(out.as_bytes());
         }
         let broken = left_behind(ctx, &tree, &text, &q.path, path)?;
-        if broken > 0 && notices.len() < NOTICES_MAX {
+        if broken > 0 && notices.len() >= NOTICES_MAX {
+            dropped += 1;
+        } else if broken > 0 {
             notices.push(json!({
                 "code": "links_not_rewritten",
                 "message": "Some links in this copy point by path to files that were not copied, and do not work from the copy",
@@ -217,6 +220,10 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
         ctx.write(path, out.as_bytes());
         created.push(new.to_string());
+    }
+
+    if dropped > 0 {
+        notices.push(json!({ "code": "notices_truncated", "message": "More pages have links that do not work from the copy than are listed", "count": dropped }));
     }
 
     // Neighbours that had to get a key of their own.

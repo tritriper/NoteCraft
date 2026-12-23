@@ -58,6 +58,17 @@ fn titled(icon: Option<&str>, title: &str) -> String {
     }
 }
 
+/// Said of an icon that is not drawn (US-L1-16): the fonts have no glyph for it.
+const NO_EMOJI_FONT: &str = "emoji font not available yet";
+
+/// Whether the icon can be drawn without a replacement box. On the web the browser draws what the
+/// installed fonts lack, and egui's check does not count it.
+fn drawable(ctx: &egui::Context, icon: &str) -> bool {
+    // A variation selector has no glyph of its own in a font: the shaper takes it with its base.
+    let font = egui::FontId::proportional(1.0);
+    cfg!(target_arch = "wasm32") || ctx.fonts_mut(|f| icon.chars().all(|c| c == '\u{FE0F}' || f.has_glyph(&font, c)))
+}
+
 /// What a panel asks for; applied after the frame's widgets are drawn.
 enum Act {
     Step(Step),
@@ -177,7 +188,12 @@ impl NotecraftApp {
                 }
                 let resp = ui.interact(rect, row_id(&row.id), sense);
                 resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, titled(row.icon.as_deref(), &row.title)));
+                let undrawn = row.icon.as_deref().is_some_and(|i| !drawable(ui.ctx(), i));
+                let resp = if undrawn { resp.on_hover_text(tr(NO_EMOJI_FONT)) } else { resp };
                 ui.ctx().accesskit_node_builder(resp.id, |n| {
+                    if undrawn {
+                        n.set_description(tr(NO_EMOJI_FONT));
+                    }
                     n.set_role(Role::TreeItem);
                     n.set_level(row.depth + 1);
                     n.set_selected(open.as_deref() == Some(row.id.as_str()));
@@ -282,7 +298,16 @@ impl NotecraftApp {
         }
         let font = egui::FontId::proportional(m.body_size);
         let weight_marker = if is_open { Stroke::new(m.stroke_thin, text_colour) } else { Stroke::NONE };
-        p.text(pos2(x + m.indent, rect.center().y), Align2::LEFT_CENTER, titled(row.icon.as_deref(), &row.title), font, text_colour);
+        let mut at = pos2(x + m.indent, rect.center().y);
+        let label = match row.icon.as_deref() {
+            Some(icon) if !drawable(ui.ctx(), icon) => {
+                self.paint_icon_marker(ui, p, pos2(at.x + m.indent / 2.0, at.y));
+                at.x += m.indent;
+                shown(&row.title)
+            }
+            icon => titled(icon, &row.title),
+        };
+        p.text(at, Align2::LEFT_CENTER, label, font, text_colour);
         if is_open {
             // The open page is also marked by a bar, not by colour alone.
             p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(m.focus_width, weight_marker.color));
@@ -295,6 +320,12 @@ impl NotecraftApp {
                 StrokeKind::Inside,
             );
         }
+    }
+
+    /// Stands for an icon the fonts cannot draw: a small ring, not a glyph.
+    fn paint_icon_marker(&self, ui: &Ui, painter: &egui::Painter, centre: egui::Pos2) {
+        let colour = self.colour(craft_theme::ColorToken::TextNormal, ui.visuals().text_color());
+        painter.circle_stroke(centre, self.metrics.indent / 4.0, Stroke::new(self.metrics.stroke_thin, colour));
     }
 
     fn apply(&mut self, act: Act) {
@@ -366,11 +397,18 @@ impl NotecraftApp {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
         };
-        let title = titled(self.tree.icon_of(&page.id), &page.title);
+        let icon = self.tree.icon_of(&page.id);
+        let title = titled(icon, &page.title);
+        let undrawn = icon.is_some_and(|i| !drawable(ui.ctx(), i));
         let region = ui.available_rect_before_wrap();
         let resp = ui.interact(region, page_id(), Sense::focusable_noninteractive());
         resp.widget_info(|| WidgetInfo::labeled(Role::Document, true, title.clone()));
-        ui.ctx().accesskit_node_builder(resp.id, |n| n.set_read_only());
+        ui.ctx().accesskit_node_builder(resp.id, |n| {
+            n.set_read_only();
+            if undrawn {
+                n.set_description(tr(NO_EMOJI_FONT));
+            }
+        });
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 region,
@@ -379,7 +417,16 @@ impl NotecraftApp {
                 StrokeKind::Inside,
             );
         }
-        ui.heading(&title);
+        if undrawn {
+            ui.horizontal(|ui| {
+                let (slot, marker) = ui.allocate_exact_size(vec2(m.indent, m.row_height), Sense::hover());
+                self.paint_icon_marker(ui, ui.painter(), slot.center());
+                marker.on_hover_text(tr(NO_EMOJI_FONT));
+                ui.heading(shown(&page.title)).on_hover_text(tr(NO_EMOJI_FONT));
+            });
+        } else {
+            ui.heading(&title);
+        }
         ui.label(tr("This page is read-only until block editing arrives."));
         ui.add_space(m.gap);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &page.body {

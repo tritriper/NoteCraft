@@ -233,6 +233,7 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // parameters win. A value that would not be valid as a parameter is ignored.
     let given = given.unwrap_or_default();
     let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
+    let icon_dropped = icon.is_none() && given.icon.as_deref().is_some_and(|i| !emoji::is_single_emoji(i));
     let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| emoji::is_single_emoji(i)) };
     let tree = scan(ctx)?;
     let (parent_id, after_id) = (resolved(&tree, parent_ref.as_ref(), "parent")?, resolved(&tree, after_ref.as_ref(), "after")?);
@@ -267,10 +268,12 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     ctx.write(&path, text.as_bytes());
     let mut result = json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path });
     if dropped && let Some(o) = result.as_object_mut() {
-        let notice = json!({
-            "code": "front_matter_ignored",
-            "message": "The front matter in the Markdown was not kept, except its title and icon, and the parameters you gave win",
-        });
+        let message = if icon_dropped {
+            "The front matter in the Markdown was not kept, except its title; its icon is not one emoji and was not kept, and the parameters you gave win"
+        } else {
+            "The front matter in the Markdown was not kept, except its title and icon, and the parameters you gave win"
+        };
+        let notice = json!({ "code": "front_matter_ignored", "message": message });
         o.insert("notices".to_string(), json!([notice]));
     }
     Ok(result)

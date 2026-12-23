@@ -2,7 +2,8 @@
 //! our own, from the `Emoji` and `Emoji_Modifier_Base` properties of Unicode 16.0 (UTS #51,
 //! `emoji-data.txt`), in place of a segmentation crate: one emoji is one extended grapheme
 //! cluster written as a single emoji sequence (a character with its selector or skin tone, a
-//! keycap, a flag, a tag flag, or elements joined by ZERO WIDTH JOINER).
+//! keycap, a flag, a tag flag, or elements joined by ZERO WIDTH JOINER). One rule for the
+//! characters that are text by default: without U+FE0F (or a skin tone) they are refused.
 
 /// The most characters an icon may have (the longest sequence in use has about ten).
 pub(crate) const MAX_CHARS: usize = 32;
@@ -127,6 +128,70 @@ const BMP_TEXT_EMOJI: &[(u32, u32)] = &[
     (0x3299, 0x3299),
 ];
 
+/// The regions that have a flag (`RGI_Emoji_Flag_Sequence`), as the letters of the two indicators.
+const FLAGS: &str = "\
+AC AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ \
+BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ \
+CA CC CD CF CG CH CI CK CL CM CN CO CP CQ CR CU CV CW CX CY CZ \
+DE DG DJ DK DM DO DZ EA EC EE EG EH ER ES ET EU \
+FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY \
+HK HM HN HR HT HU IC ID IE IL IM IN IO IQ IR IS IT JE JM JO JP \
+KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY \
+MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ \
+NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY \
+QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ \
+TA TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM UN US UY UZ \
+VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW";
+
+/// Supplementary characters that are text unless a selector (or a skin tone) asks for the emoji
+/// form. They also lie in [`SUPPLEMENTARY_EMOJI`].
+const SUPPLEMENTARY_TEXT_EMOJI: &[(u32, u32)] = &[
+    (0x1F170, 0x1F171),
+    (0x1F17E, 0x1F17F),
+    (0x1F202, 0x1F202),
+    (0x1F237, 0x1F237),
+    (0x1F321, 0x1F321),
+    (0x1F324, 0x1F32C),
+    (0x1F336, 0x1F336),
+    (0x1F37D, 0x1F37D),
+    (0x1F396, 0x1F397),
+    (0x1F399, 0x1F39B),
+    (0x1F39E, 0x1F39F),
+    (0x1F3CB, 0x1F3CE),
+    (0x1F3D4, 0x1F3DF),
+    (0x1F3F3, 0x1F3F3),
+    (0x1F3F5, 0x1F3F5),
+    (0x1F3F7, 0x1F3F7),
+    (0x1F43F, 0x1F43F),
+    (0x1F441, 0x1F441),
+    (0x1F4FD, 0x1F4FD),
+    (0x1F549, 0x1F54A),
+    (0x1F56F, 0x1F570),
+    (0x1F573, 0x1F579),
+    (0x1F587, 0x1F587),
+    (0x1F58A, 0x1F58D),
+    (0x1F590, 0x1F590),
+    (0x1F5A5, 0x1F5A5),
+    (0x1F5A8, 0x1F5A8),
+    (0x1F5B1, 0x1F5B2),
+    (0x1F5BC, 0x1F5BC),
+    (0x1F5C2, 0x1F5C4),
+    (0x1F5D1, 0x1F5D3),
+    (0x1F5DC, 0x1F5DE),
+    (0x1F5E1, 0x1F5E1),
+    (0x1F5E3, 0x1F5E3),
+    (0x1F5E8, 0x1F5E8),
+    (0x1F5EF, 0x1F5EF),
+    (0x1F5F3, 0x1F5F3),
+    (0x1F5FA, 0x1F5FA),
+    (0x1F6CB, 0x1F6CB),
+    (0x1F6CD, 0x1F6CF),
+    (0x1F6E0, 0x1F6E5),
+    (0x1F6E9, 0x1F6E9),
+    (0x1F6F0, 0x1F6F0),
+    (0x1F6F3, 0x1F6F3),
+];
+
 /// Emoji of the supplementary planes, without the regional indicators (they only make flags).
 const SUPPLEMENTARY_EMOJI: &[(u32, u32)] = &[
     (0x1F004, 0x1F004),
@@ -247,13 +312,20 @@ fn is_regional_indicator(c: char) -> bool {
     ('\u{1F1E6}'..='\u{1F1FF}').contains(&c)
 }
 
+fn is_flag(a: char, b: char) -> bool {
+    let letter = |c: char| char::from_u32(u32::from(c).checked_sub(0x1F1E6)? + u32::from('A'));
+    let (Some(a), Some(b)) = (letter(a), letter(b)) else { return false };
+    FLAGS.split(' ').any(|f| f.chars().eq([a, b]))
+}
+
 /// One element of a ZWJ sequence (a whole emoji on its own): an emoji character, followed by at
 /// most a selector or, on a base that takes one, a skin tone.
 fn is_element(chars: &[char]) -> bool {
     let emoji = |c: char| within(BMP_EMOJI, c) || within(SUPPLEMENTARY_EMOJI, c);
     match chars {
-        [c] => emoji(*c),
-        [c, VS16] => emoji(*c) || within(BMP_TEXT_EMOJI, *c),
+        // On its own: not a text-style character, and not a skin tone without its base.
+        [c] => emoji(*c) && !within(SUPPLEMENTARY_TEXT_EMOJI, *c) && !is_modifier(*c),
+        [c, VS16] => (emoji(*c) && !is_modifier(*c)) || within(BMP_TEXT_EMOJI, *c),
         [c, m] => is_modifier(*m) && within(MODIFIER_BASES, *c),
         _ => false,
     }
@@ -267,8 +339,9 @@ pub(crate) fn is_single_emoji(text: &str) -> bool {
         return false;
     }
     match chars.as_slice() {
-        ['0'..='9' | '#' | '*', KEYCAP] | ['0'..='9' | '#' | '*', VS16, KEYCAP] => true,
-        [a, b] if is_regional_indicator(*a) && is_regional_indicator(*b) => true,
+        // A keycap starts from a text character: it needs the selector like any other.
+        ['0'..='9' | '#' | '*', VS16, KEYCAP] => true,
+        [a, b] if is_regional_indicator(*a) => is_flag(*a, *b),
         [BLACK_FLAG, tags @ .., CANCEL_TAG] => !tags.is_empty() && tags.iter().all(|c| ('\u{E0020}'..='\u{E007E}').contains(c)),
         all => all.split(|c| *c == ZWJ).all(is_element),
     }

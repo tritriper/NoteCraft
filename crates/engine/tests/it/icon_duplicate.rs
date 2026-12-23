@@ -147,8 +147,10 @@ fn every_kind_of_single_emoji_is_accepted() {
         "🇫🇷",
         "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}",
         "1\u{FE0F}\u{20E3}",
-        "#\u{20E3}",
+        "#\u{FE0F}\u{20E3}",
         "❤\u{FE0F}",
+        "🗑\u{FE0F}",
+        "☝🏽",
         "🏳\u{FE0F}\u{200D}🌈",
         "✅",
         "⭐",
@@ -188,6 +190,19 @@ fn an_icon_that_is_not_a_single_emoji_is_invalid_params_and_writes_nothing() {
         "a\u{FE0F}\u{20E3}",
         "🎬🏽",
         "text",
+        // Text-style without U+FE0F, in any plane, and the bare keycap.
+        "\u{2764}",
+        "\u{1F5D1}",
+        "\u{1F3F3}",
+        "#\u{20E3}",
+        "1\u{20E3}",
+        "\u{1F3F3}\u{200D}🌈",
+        // A skin tone on its own.
+        "\u{1F3FD}",
+        "\u{1F3FD}\u{FE0F}",
+        // Regional indicators that spell no flag.
+        "\u{1F1FD}\u{1F1FD}",
+        "\u{1F1E6}\u{1F1E6}",
     ];
     for icon in bad {
         let e = w.err("page.setIcon", json!({ "page": id, "icon": icon }));
@@ -391,4 +406,58 @@ fn siblings_with_equal_keys_still_get_the_copy_right_after_the_original() {
     assert_eq!(after[0], before[0]);
     assert_eq!(json!(after[1]), r["page"]);
     assert_eq!(&after[2..], &before[1..]);
+}
+
+// Review R3: the notice does not claim to have kept an icon it dropped.
+#[test]
+fn the_notice_says_when_the_icon_of_the_front_matter_was_dropped() {
+    let mut w = W::new();
+    let mut message = |w: &mut W, params: Value| w.ok("page.create", params)["notices"][0]["message"].as_str().unwrap().to_string();
+    let kept = message(&mut w, json!({ "markdown": "---\ntitle: A\nicon: 🎬\n---\nx\n" }));
+    let dropped = message(&mut w, json!({ "markdown": "---\ntitle: B\nicon: \u{2764}\n---\nx\n" }));
+    assert!(!kept.contains("not one emoji"), "{kept}");
+    assert!(dropped.contains("icon is not one emoji and was not kept"), "{dropped}");
+    assert!(w.items(None)[1].get("icon").is_none());
+}
+
+// Review R4: the cap on notices is said.
+#[test]
+fn notices_over_the_cap_end_with_how_many_were_left_out() {
+    let mut w = W::new();
+    let (root, path) = w.create(json!({ "title": "Root" }));
+    let dir = path.strip_suffix(".md").unwrap().to_string();
+    w.put(&format!("{dir}/loose.txt"), "x");
+    for n in 0..205 {
+        w.put(&format!("{dir}/n{n}.md"), &format!("---\nid: 01KB0A1B2C3D4E5F6G7H{n:06}\ntitle: N{n}\n---\n[f](loose.txt)\n"));
+    }
+    let r = w.ok("page.duplicate", json!({ "page": root, "withChildren": true }));
+    let notices = r["notices"].as_array().unwrap();
+    let (last, listed) = notices.split_last().unwrap();
+    assert_eq!(last["code"], json!("notices_truncated"));
+    assert_eq!(listed.len() as u64 + last["count"].as_u64().unwrap(), 205);
+    assert!(listed.iter().all(|n| n["code"] == json!("links_not_rewritten")));
+}
+
+// Review R6: an original without an order key gets one, and the result says which pages changed.
+#[test]
+fn an_original_without_an_order_key_is_keyed_and_reported() {
+    let mut w = W::new();
+    for (tail, title) in [("aaaaaaaa", "A"), ("bbbbbbbb", "B"), ("cccccccc", "C")] {
+        w.put(&format!("pages/x-{tail}.md"), &format!("---\nid: 01JDX3Q5A0Z9V8K3F9{}\ntitle: {title}\n---\nbody\n", tail.to_uppercase()));
+    }
+    let before = w.ids(None);
+    let files = w.tree();
+    let r = w.ok("page.duplicate", json!({ "page": before[1] }));
+    let copy = r["page"].as_str().unwrap().to_string();
+    assert_eq!(w.ids(None), [before[0].clone(), before[1].clone(), copy, before[2].clone()]);
+    let updated: Vec<&str> = r["updatedOrder"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(updated.contains(&before[1].as_str()), "{r}");
+    for id in &before {
+        let path = w.path_of(id);
+        let changed = w.tree().get(&path) != files.get(&path);
+        assert_eq!(changed, updated.contains(&id.as_str()), "{path}");
+        assert!(!changed || line(&w.read(&path), "order").is_some(), "{path}");
+    }
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.tree(), files);
 }
