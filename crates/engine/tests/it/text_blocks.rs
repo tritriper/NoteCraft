@@ -128,6 +128,20 @@ fn page_get_on_a_missing_page_is_not_found() {
     assert_eq!(w.err("page.get", json!({ "page": "01JDX3Q5A0Z9V8K3F9AAAAAAAA" })).code.as_str(), "not_found");
 }
 
+/// A block inserted or deleted next to an indented code block leaves the code indented.
+#[test]
+fn inserting_and_deleting_around_indented_code_keeps_its_indentation() {
+    let mut w = W::new("x\n\n    code\n");
+    let x = w.block(0);
+    let before = w.file();
+    w.ok("block.insert", json!({ "page": w.page, "type": "paragraph", "after": x, "markdown": "new" }));
+    assert_eq!(w.file(), before.replace("x\n\n", "x\n\nnew\n\n"));
+    let new = w.block(1);
+    w.ok("block.delete", json!({ "page": w.page, "block": new }));
+    assert_eq!(w.file(), before);
+    assert_eq!(w.blocks()[1]["markdown"], "    code");
+}
+
 // ---- AT-L1-03-a ----
 
 #[test]
