@@ -255,7 +255,10 @@ fn at_l1_01_c_restore_puts_the_page_back_with_the_same_bytes_under_the_same_pare
     w.ok("page.trash", json!({ "page": a }));
     w.ok("page.restore", json!({ "page": a }));
     assert_eq!(w.ok("edit.undo", json!({}))["undone"], json!("page.restore"));
-    assert_eq!(w.read(&a_path), trashed.replace(&key(&trashed, "trashed").unwrap(), &key(&w.read(&a_path), "trashed").unwrap()));
+    // Replace the whole `trashed:` line: a bare timestamp replace would also hit `created` when both fall in the same second.
+    let now = w.read(&a_path);
+    let line = |text: &str| format!("trashed: {}", key(text, "trashed").unwrap());
+    assert_eq!(now, trashed.replace(&line(&trashed), &line(&now)));
 }
 
 // AT-L1-01-c
