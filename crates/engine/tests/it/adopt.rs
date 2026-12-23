@@ -193,6 +193,69 @@ fn a_folder_without_a_page_can_be_moved_with_its_content() {
     assert!(!w.ws.join("pages/Loose").exists());
 }
 
+#[test]
+fn a_folder_node_never_writes_over_a_file_whose_name_differs_only_in_case() {
+    let mut w = W::new();
+    let parent = w.ok("page.create", json!({ "title": "Parent" }));
+    let child = w.ok("page.create", json!({ "title": "Child", "parent": parent["page"] }));
+    w.put("pages/notes.md", b"mine\n");
+    w.put("pages/Notes/x.md", b"x\n");
+    w.reopen();
+    // On a case-insensitive file system `pages/Notes.md` is `pages/notes.md`.
+    let node = w.id_of("Notes.md");
+    assert_eq!(w.tree()["Notes"].0, node);
+    assert_eq!(w.ok("page.get", json!({ "page": node }))["markdown"], json!(""));
+    let before = w.files();
+    for (id, params) in [
+        ("page.rename", json!({ "page": node, "title": "Other" })),
+        ("page.trash", json!({ "page": node })),
+        ("page.append", json!({ "page": node, "markdown": "more" })),
+        ("page.move", json!({ "page": node, "parent": parent["page"] })),
+    ] {
+        let e = w.err(id, params);
+        assert_eq!((e.code.as_str(), e.details["reason"].as_str()), ("io", Some("exists")), "{id}: {e}");
+    }
+    assert_eq!(w.files(), before, "nothing was written");
+    w.ok("page.move", json!({ "page": child["page"], "parent": null }));
+    assert!(!w.ws.join("pages/Notes.md").exists(), "a move next to the node leaves it alone");
+    assert_eq!(w.text("pages/notes.md").lines().last(), Some("mine"));
+}
+
+#[test]
+fn a_folder_named_database_does_not_stop_a_move_next_to_it() {
+    for name in ["database", "Database"] {
+        let mut w = W::new();
+        let parent = w.ok("page.create", json!({ "title": "Parent" }));
+        let child = w.ok("page.create", json!({ "title": "Child", "parent": parent["page"] }));
+        w.put(&format!("pages/{name}/notes.md"), b"notes\n");
+        w.reopen();
+        let moved = w.ok("page.move", json!({ "page": child["page"], "parent": null }));
+        assert!(w.ws.join(moved["path"].as_str().unwrap()).exists());
+        assert!(!w.ws.join(format!("pages/{name}.md")).exists(), "{name}");
+        let node = w.id_of(&format!("{name}.md"));
+        let e = w.err("page.move", json!({ "page": child["page"], "after": node }));
+        assert_eq!(e.details["reason"].as_str(), Some("reserved_name"), "{e}");
+    }
+}
+
+/// Names the store refuses can only be made where the file system allows them.
+#[cfg(unix)]
+#[test]
+fn foreign_names_the_store_refuses_do_not_break_the_tree() {
+    let mut w = W::new();
+    w.put("pages/fine.md", b"fine\n");
+    for name in ["Meeting: notes", "con", "trailing."] {
+        w.put(&format!("pages/{name}/inside.md"), b"inside\n");
+    }
+    w.put("pages/Re: plan.md", b"plan\n");
+    let before = w.files();
+    w.reopen();
+    assert_eq!(w.tree().keys().collect::<Vec<_>>(), ["fine"]);
+    let r = w.ok("workspace.rescan", json!({}));
+    assert_eq!((&r["added"], &r["changed"]), (&json!([]), &json!([])), "{r}");
+    assert_eq!(w.files(), before);
+}
+
 // ---- AT-L1-17-b ----
 
 /// A three-way merge by lines, as a line-based `git merge` does it: each side is its changes to
@@ -317,6 +380,11 @@ fn at_l1_17_c_dot_folders_are_never_listed_written_or_removed() {
             kept.extend([rel, temp]);
         }
     }
+    let dot_files = |w: &W| -> BTreeMap<String, Vec<u8>> {
+        w.files().into_iter().filter(|(p, _)| p.split('/').any(|part| DOT.contains(&part))).collect()
+    };
+    let hidden = dot_files(&w);
+    assert_eq!(hidden.len(), kept.len(), "{:?}", hidden.keys());
     w.reopen();
     let tree = w.tree();
     assert!(!tree.contains_key("hidden") && !tree.contains_key("Only Dot"), "{tree:?}");
@@ -330,9 +398,7 @@ fn at_l1_17_c_dot_folders_are_never_listed_written_or_removed() {
     w.ok("page.trash", json!({ "page": other["page"] }));
     w.ok("page.delete", json!({ "page": other["page"] }));
     w.reopen();
-    for rel in &kept {
-        assert!(w.ws.join(rel).exists(), "{rel} was removed");
-    }
+    assert_eq!(dot_files(&w), hidden, "nothing in a dot folder is added, removed or changed");
     assert!(!w.ws.join(format!("{folder}/child.md")).exists(), "the child went");
     assert!(w.ws.join(&folder).is_dir(), "the folder of the parent stays with its dot folders");
 }
@@ -400,6 +466,18 @@ fn rescan_of_some_paths_leaves_the_others_for_later() {
     }
     w.ok("workspace.close", json!({}));
     assert_eq!(w.err("workspace.rescan", json!({})).code.as_str(), "disabled");
+}
+
+#[test]
+fn rescan_ignores_a_new_modification_time_on_the_same_bytes() {
+    let mut w = W::new();
+    let made = w.ok("page.create", json!({ "title": "Mine" }));
+    let file = w.ws.join(made["path"].as_str().unwrap());
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(3_600);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(later).unwrap();
+    assert_eq!(w.ok("workspace.rescan", json!({}))["changed"], json!([]));
+    w.ok("edit.undo", json!({}));
+    assert!(!file.exists(), "the undo step is still there");
 }
 
 // ---- hostile foreign files (SPEC 5.0.4) ----
