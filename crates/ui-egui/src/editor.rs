@@ -88,6 +88,10 @@ pub(crate) struct EditorState {
     seen: Option<(usize, usize, usize)>,
     /// Width the block text was last wrapped at (for up and down).
     wrap: f32,
+    /// The (block, caret) shown at the end of the row it closes. At a soft wrap one offset is both
+    /// that end and the start of the next row (egui's `prefer_next_row`); anywhere else, and
+    /// whenever this does not match the session's caret, the caret is on the next row.
+    row_end: Option<(usize, usize)>,
 }
 
 /// Where a block is drawn.
@@ -100,10 +104,17 @@ struct Placed {
 /// What a block shows besides its text.
 struct Shown {
     /// The selection to draw, in the block with the caret.
-    selection: Option<(usize, usize)>,
+    selection: Option<(CCursor, CCursor)>,
     focused: bool,
     /// The caret moved since the last frame: scroll to it.
     moved: bool,
+}
+
+/// A cursor that, at a soft wrap, is at the start of the next row.
+fn next_row(at: usize) -> CCursor {
+    let mut cursor = CCursor::new(at);
+    cursor.prefer_next_row = true;
+    cursor
 }
 
 /// The id of block `n` of `page`.
@@ -368,8 +379,18 @@ impl NotecraftApp {
     /// One key or text in the focused block. `false` leaves the editor.
     fn edit_key(&mut self, ui: &Ui, input: Input) -> bool {
         let Some(n) = self.editor.focused else { return true };
+        // Only a move of the caret chooses a row; what edits the text puts it on the next one.
+        if !matches!(input, Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, _)) {
+            self.editor.row_end = None;
+        }
         let not_yet = match input {
             Input::NotYet(why) => Some(why),
+            Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, mods) if mods.shift => {
+                Some("Selecting with Shift and the arrows is not available yet.")
+            }
+            Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, mods) if mods.command || mods.ctrl || mods.alt => {
+                Some("Moving by word or paragraph with the arrows is not available yet.")
+            }
             Input::Key(Key::Enter, mods) if mods.shift => Some("A line break inside a block is not available yet."),
             _ => None,
         };
@@ -479,6 +500,20 @@ impl NotecraftApp {
         }
     }
 
+    /// The session's caret in block `n` as egui places it: on which row at a soft wrap.
+    fn cursor(&self, n: usize, at: usize) -> CCursor {
+        let mut cursor = CCursor::new(at);
+        cursor.prefer_next_row = self.editor.row_end != Some((n, at));
+        cursor
+    }
+
+    /// Puts the caret in block `n` where `cursor` is, keeping the row it is on.
+    fn place(&mut self, n: usize, cursor: CCursor) {
+        let at = cursor.index.0;
+        self.editor.row_end = (!cursor.prefer_next_row).then_some((n, at));
+        self.select(n, at, at);
+    }
+
     /// Arrows, Home and End.
     fn move_caret(&mut self, ui: &Ui, n: usize, key: Key, mods: Modifiers) {
         let count = self.blocks().map_or(0, |(_, b)| b.len());
@@ -492,38 +527,38 @@ impl NotecraftApp {
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
         let chars: Vec<char> = block.text.chars().collect();
         let galley = layout(self, ui, Some(&block), self.editor.wrap);
-        let here = CCursor::new(to);
+        let here = self.cursor(n, to);
         let line = galley.pos_from_cursor(here);
         let whole = mods.command;
         let at = match key {
-            Key::ArrowLeft if from < to => from,
-            Key::ArrowRight if from < to => to,
+            Key::ArrowLeft if from < to => next_row(from),
+            Key::ArrowRight if from < to => next_row(to),
             Key::ArrowLeft if to == 0 => return self.step_to(n, false),
             Key::ArrowRight if to >= chars.len() => return self.step_to(n, true),
-            Key::ArrowLeft => cluster_start(&chars, to),
-            Key::ArrowRight => cluster_end(&chars, to),
-            Key::Home if whole => 0,
-            Key::End if whole => chars.len(),
-            Key::Home => galley.cursor_begin_of_row(&here).index.0,
-            Key::End => galley.cursor_end_of_row(&here).index.0,
+            Key::ArrowLeft => next_row(cluster_start(&chars, to)),
+            Key::ArrowRight => next_row(cluster_end(&chars, to)),
+            Key::Home if whole => galley.begin(),
+            Key::End if whole => galley.end(),
+            Key::Home => galley.cursor_begin_of_row(&here),
+            Key::End => galley.cursor_end_of_row(&here),
             Key::ArrowUp | Key::ArrowDown => {
                 let down = key == Key::ArrowDown;
-                let edge = galley.pos_from_cursor(CCursor::new(if down { chars.len() } else { 0 }));
+                let edge = galley.pos_from_cursor(if down { galley.end() } else { galley.begin() });
                 let outer_row = if down { line.min.y >= edge.min.y - 0.5 } else { line.min.y <= edge.min.y + 0.5 };
                 if !outer_row {
                     let y = if down { line.max.y + line.height() / 2.0 } else { line.min.y - line.height() / 2.0 };
-                    galley.cursor_from_pos(vec2(line.min.x, y)).index.0
+                    galley.cursor_from_pos(vec2(line.min.x, y))
                 } else if let Some(other) = self.neighbour(n, down) {
                     return self.enter_at_column(ui, other, line.min.x + lead(self, Some(&block)), down);
                 } else if down {
-                    chars.len()
+                    galley.end()
                 } else {
-                    0
+                    galley.begin()
                 }
             }
             _ => return,
         };
-        self.select(n, at, at);
+        self.place(n, at);
     }
 
     /// The caret goes to block `n`'s first (`down`) or last row, under the column `x` of the page.
@@ -531,9 +566,9 @@ impl NotecraftApp {
         self.editor.focused = Some(n);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
         let galley = layout(self, ui, Some(&block), self.editor.wrap);
-        let row = galley.pos_from_cursor(CCursor::new(if down { 0 } else { block.text.chars().count() }));
-        let at = galley.cursor_from_pos(vec2(x - lead(self, Some(&block)), row.center().y)).index.0;
-        self.select(n, at, at);
+        let row = galley.pos_from_cursor(if down { galley.begin() } else { galley.end() });
+        let at = galley.cursor_from_pos(vec2(x - lead(self, Some(&block)), row.center().y));
+        self.place(n, at);
     }
 
     /// The open page's blocks, one widget each. `focus` is the block that must have focus.
@@ -546,7 +581,7 @@ impl NotecraftApp {
         let extra = usize::from(self.new_line());
         let wrap = (ui.available_width() - 2.0 * m.gap).max(1.0);
         self.editor.wrap = wrap;
-        let mut clicked: Option<(usize, Option<usize>)> = None;
+        let mut clicked: Option<(usize, Option<CCursor>)> = None;
         let mut ticked: Option<usize> = None;
         for n in 0..blocks.len() + extra {
             let block = blocks.get(n);
@@ -575,10 +610,10 @@ impl NotecraftApp {
                 ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
             }
             if resp.clicked() {
-                let at = block.and(resp.interact_pointer_pos()).map(|p| galley.cursor_from_pos(p - origin).index.0);
+                let at = block.and(resp.interact_pointer_pos()).map(|p| galley.cursor_from_pos(p - origin));
                 clicked = Some((n, at));
             }
-            let selection = caret.filter(|c| c.0 == n && focused).map(|c| (c.1, c.2));
+            let selection = caret.filter(|c| c.0 == n && focused).map(|c| (next_row(c.1), self.cursor(n, c.2)));
             let moved = caret != self.editor.seen;
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
             if let Some(b) = block
@@ -600,10 +635,9 @@ impl NotecraftApp {
         } else if let Some((n, at)) = clicked {
             self.editor.focused = Some(n);
             match at {
-                Some(at) => {
-                    self.select(n, at, at);
-                }
+                Some(at) => self.place(n, at),
                 None => {
+                    self.editor.row_end = None;
                     self.select_end(n);
                 }
             }
@@ -679,9 +713,9 @@ impl NotecraftApp {
             let line = self.colour(C::LineFocus, ui.visuals().selection.stroke.color);
             ui.painter().rect_stroke(rect, m.radius, Stroke::new(m.stroke_thin, line), StrokeKind::Inside);
         }
-        let caret = selection.map(|(_, to)| galley.pos_from_cursor(CCursor::new(to)).translate(origin.to_vec2()));
-        if let Some((from, to)) = selection.filter(|(a, b)| a < b) {
-            let range = egui::text_selection::CCursorRange::two(CCursor::new(from), CCursor::new(to));
+        let caret = selection.map(|(_, to)| galley.pos_from_cursor(to).translate(origin.to_vec2()));
+        if let Some((from, to)) = selection.filter(|(a, b)| a.index < b.index) {
+            let range = egui::text_selection::CCursorRange::two(from, to);
             egui::text_selection::visuals::paint_text_selection(&mut galley, ui.visuals(), &range, None);
         }
         if block.is_none() {
