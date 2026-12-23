@@ -49,6 +49,15 @@ fn shown(title: &str) -> String {
     if title.is_empty() { tr("Untitled").to_owned() } else { title.to_owned() }
 }
 
+/// The title as shown, after the page's icon when it has one (the accessible name starts with what
+/// is drawn).
+fn titled(icon: Option<&str>, title: &str) -> String {
+    match icon {
+        Some(icon) => format!("{icon} {}", shown(title)),
+        None => shown(title),
+    }
+}
+
 /// What a panel asks for; applied after the frame's widgets are drawn.
 enum Act {
     Step(Step),
@@ -167,7 +176,7 @@ impl NotecraftApp {
                     sense |= Sense::FOCUSABLE;
                 }
                 let resp = ui.interact(rect, row_id(&row.id), sense);
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, shown(&row.title)));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, titled(row.icon.as_deref(), &row.title)));
                 ui.ctx().accesskit_node_builder(resp.id, |n| {
                     n.set_role(Role::TreeItem);
                     n.set_level(row.depth + 1);
@@ -273,7 +282,7 @@ impl NotecraftApp {
         }
         let font = egui::FontId::proportional(m.body_size);
         let weight_marker = if is_open { Stroke::new(m.stroke_thin, text_colour) } else { Stroke::NONE };
-        p.text(pos2(x + m.indent, rect.center().y), Align2::LEFT_CENTER, shown(&row.title), font, text_colour);
+        p.text(pos2(x + m.indent, rect.center().y), Align2::LEFT_CENTER, titled(row.icon.as_deref(), &row.title), font, text_colour);
         if is_open {
             // The open page is also marked by a bar, not by colour alone.
             p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(m.focus_width, weight_marker.color));
@@ -357,7 +366,7 @@ impl NotecraftApp {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
         };
-        let title = shown(&page.title);
+        let title = titled(self.tree.icon_of(&page.id), &page.title);
         let region = ui.available_rect_before_wrap();
         let resp = ui.interact(region, page_id(), Sense::focusable_noninteractive());
         resp.widget_info(|| WidgetInfo::labeled(Role::Document, true, title.clone()));
@@ -552,12 +561,18 @@ impl NotecraftApp {
                 .show(ui, |ui| {
                     ui.set_width(width - 2.0 * m.pad);
                     let idle = if pal.mode == Mode::Pages { tr("Search pages") } else { tr("Search commands") };
-                    let name = pal
+                    let removable =
+                        pal.prompt.as_ref().is_some_and(|p| p.pending.first().is_some_and(|f| palette::nullable(&self.registry, p.command, f)));
+                    let heading = pal
                         .prompt
                         .as_ref()
-                        .map_or_else(|| idle.to_owned(), |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")));
-                    if let Some(p) = &pal.prompt {
-                        ui.label(tr(p.label));
+                        .map(|p| if removable { format!("{} ({})", tr(p.label), tr("leave empty to remove")) } else { tr(p.label).to_owned() });
+                    let name = match (&pal.prompt, &heading) {
+                        (Some(p), Some(heading)) => format!("{heading}: {}", p.pending.first().copied().unwrap_or("")),
+                        _ => idle.to_owned(),
+                    };
+                    if let Some(heading) = &heading {
+                        ui.label(heading);
                     }
                     let (down, up) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
                     let edit = egui::TextEdit::singleline(&mut pal.query).id(palette_input_id()).hint_text(&name).desired_width(f32::INFINITY);
@@ -640,13 +655,19 @@ impl NotecraftApp {
                             Invocation::Disabled(_) => {}
                         }
                     }
-                    // An Enter on an empty prompt does nothing.
+                    // An Enter on an empty prompt does nothing, unless empty means "remove".
                     if enter
-                        && !pal.query.trim().is_empty()
+                        && (removable || !pal.query.trim().is_empty())
                         && let Some(p) = pal.prompt.as_mut()
                     {
                         if let Some(field) = p.pending.first().copied() {
-                            p.params.insert(field.to_owned(), Value::String(std::mem::take(&mut pal.query)));
+                            let typed = std::mem::take(&mut pal.query);
+                            let value = match typed.trim() {
+                                "" if removable => Value::Null,
+                                trimmed if removable => Value::String(trimmed.to_owned()),
+                                _ => Value::String(typed),
+                            };
+                            p.params.insert(field.to_owned(), value);
                             p.pending.remove(0);
                         }
                         if p.pending.is_empty() {

@@ -7,13 +7,27 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use notecraft_ui_egui::{NotecraftApp, UI_OPEN_PAGE};
 use serde_json::json;
 
-use crate::shell::{CMD_SHIFT, Scratch, harness_sized, item, open, press, registry, titles, workspace};
+use crate::shell::{CMD_SHIFT, Scratch, item, open, press, registry, titles, workspace};
 
 fn app_with(s: &Scratch) -> (NotecraftApp, Vec<String>) {
     let (project, ids) = workspace(s, &["Alpha", "Beta"]);
     let mut app = NotecraftApp::new(registry());
     open(&mut app, &project);
     (app, ids)
+}
+
+/// A harness that draws a missing glyph as a box, as the app does (egui_kittest panics on one by
+/// default, and the installed fonts have no emoji).
+fn harness_sized(app: NotecraftApp, size: egui::Vec2) -> Harness<'static, NotecraftApp> {
+    let mut h = Harness::builder().with_size(size).build_ui_state(
+        |ui, app: &mut NotecraftApp| {
+            ui.ctx().set_missing_glyph_policy(egui::epaint::text::MissingGlyphPolicy::Tofu);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run();
+    h
 }
 
 /// Runs a command from the palette, on the page under the tree's cursor.

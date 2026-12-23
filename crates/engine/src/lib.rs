@@ -13,6 +13,7 @@ mod blocks;
 pub mod catalog;
 mod commands;
 mod ctx;
+mod emoji;
 mod error;
 mod files;
 mod history;

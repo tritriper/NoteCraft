@@ -13,6 +13,8 @@ pub const DEPTH: usize = 64;
 pub struct Node {
     pub id: String,
     pub title: String,
+    /// The page's emoji, when it has one.
+    pub icon: Option<String>,
     pub trashed: bool,
     pub children: Vec<Node>,
 }
@@ -22,6 +24,7 @@ pub struct Node {
 pub struct Row {
     pub id: String,
     pub title: String,
+    pub icon: Option<String>,
     pub depth: usize,
     pub has_children: bool,
     pub expanded: bool,
@@ -79,6 +82,7 @@ fn nodes(items: &Value, depth: usize) -> Vec<Node> {
                     Some(Node {
                         id: i.get("id")?.as_str()?.to_owned(),
                         title: i.get("title").and_then(Value::as_str).unwrap_or("").to_owned(),
+                        icon: i.get("icon").and_then(Value::as_str).map(str::to_owned),
                         trashed: i.get("trashed").and_then(Value::as_bool).unwrap_or(false),
                         children: i.get("children").map(|c| nodes(c, depth + 1)).unwrap_or_default(),
                     })
@@ -131,6 +135,10 @@ impl Tree {
         find(&self.roots, id).map(|n| n.title.as_str())
     }
 
+    pub fn icon_of(&self, id: &str) -> Option<&str> {
+        find(&self.roots, id).and_then(|n| n.icon.as_deref())
+    }
+
     /// The page named by a full id, or by a short id (8 or more characters at either end).
     pub fn resolve(&self, query: &str) -> Option<String> {
         let q = query.to_ascii_lowercase();
@@ -160,6 +168,7 @@ impl Tree {
                 out.push(Row {
                     id: n.id.clone(),
                     title: n.title.clone(),
+                    icon: n.icon.clone(),
                     depth,
                     has_children: !n.children.is_empty(),
                     expanded: open,

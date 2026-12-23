@@ -10,6 +10,7 @@ use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
 use crate::ctx::Ctx;
+use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, scan};
@@ -21,8 +22,10 @@ use crate::session::Session;
 const TITLE_MAX: usize = 1_000;
 /// Whole-page Markdown, in bytes (commands.md §1.0: the page file limit, file-format §10).
 const MARKDOWN_MAX: usize = 10 << 20;
-/// An icon: one emoji, with room for joiners and modifiers.
-const ICON_MAX: usize = 32;
+/// The longest icon parameter, in characters (one emoji sequence).
+const ICON_MAX: usize = emoji::MAX_CHARS;
+/// What a refused icon is told.
+const NOT_AN_EMOJI: &str = "an icon is one emoji";
 /// The most folders a file may sit in below `pages/` (file-format §10).
 pub(super) const FOLDER_DEPTH_MAX: usize = 32;
 /// The most files one delete stages.
@@ -46,6 +49,16 @@ static RENAME_FIELDS: [Field; 3] = [
     },
 ];
 static PAGE_FIELD: [Field; 1] = [Field { name: "page", kind: Kind::Id, required: true, description: "the page" }];
+static SET_ICON_FIELDS: [Field; 3] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "icon", kind: Kind::StringOrNull { max_len: ICON_MAX }, required: true, description: "one emoji; null removes the icon" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
 static DELETE_FIELDS: [Field; 2] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page; it must be in the trash" },
     Field {
@@ -104,10 +117,6 @@ fn title_param(p: &Map<String, Value>) -> Result<String, CmdError> {
     Ok(title.to_string())
 }
 
-fn usable_icon(i: &str) -> bool {
-    !(i.is_empty() || i.chars().count() > ICON_MAX || i.chars().any(|c| c.is_control() || c.is_whitespace()))
-}
-
 fn usable_title(t: &str) -> bool {
     t.chars().count() <= TITLE_MAX && !t.chars().any(char::is_control)
 }
@@ -116,7 +125,7 @@ pub(super) fn rev_of(bytes: &[u8]) -> String {
     digest(bytes).chars().take(10).collect()
 }
 
-fn timestamp(ms: u64) -> Result<String, CmdError> {
+pub(super) fn timestamp(ms: u64) -> Result<String, CmdError> {
     format_created(ms).ok_or_else(|| CmdError::new(ErrorCode::Io, "the clock is outside the years 0 to 9999").with_detail("reason", "clock"))
 }
 
@@ -213,9 +222,9 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = title_param(p)?;
     let icon = p.get("icon").and_then(Value::as_str);
     if let Some(i) = icon
-        && !usable_icon(i)
+        && !emoji::is_single_emoji(i)
     {
-        return Err(invalid("icon", "an icon is one emoji, without spaces or control characters"));
+        return Err(invalid("icon", NOT_AN_EMOJI));
     }
     let (parent_ref, after_ref) = (id_param(p, "parent")?, id_param(p, "after")?);
     let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
@@ -224,7 +233,7 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // parameters win. A value that would not be valid as a parameter is ignored.
     let given = given.unwrap_or_default();
     let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
-    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| usable_icon(i)) };
+    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| emoji::is_single_emoji(i)) };
     let tree = scan(ctx)?;
     let (parent_id, after_id) = (resolved(&tree, parent_ref.as_ref(), "parent")?, resolved(&tree, after_ref.as_ref(), "after")?);
     let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
@@ -267,12 +276,8 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(result)
 }
 
-fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let title = title_param(p)?;
-    let given = required_id(p, "page")?;
-    let tree = scan(ctx)?;
-    let id = tree.resolve(&given, "page")?;
-    let page = tree.live(id, Some("page"))?;
+/// The page's text and revision; `conflict` when `expectedRev` names another revision.
+fn read_expected(ctx: &Ctx<'_>, page: &Page, p: &Map<String, Value>) -> Result<(String, String), CmdError> {
     let (text, bytes) = read_text(ctx, page)?;
     let current = rev_of(&bytes);
     if let Some(want) = p.get("expectedRev").and_then(Value::as_str)
@@ -282,6 +287,36 @@ fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .with_detail("currentRev", current)
             .with_detail("path", page.path.as_str()));
     }
+    Ok((text, current))
+}
+
+fn set_icon(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let icon = p.get("icon").and_then(Value::as_str);
+    if icon.is_some_and(|i| !emoji::is_single_emoji(i)) {
+        return Err(invalid("icon", NOT_AN_EMOJI));
+    }
+    let given = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (text, current) = read_expected(ctx, page, p)?;
+    // Nothing to write when the page already has that icon, or has no `icon` line to remove.
+    let has = frontmatter::read_entries(&text).is_ok_and(|e| e.iter().any(|e| e.key == "icon"));
+    let same = match icon {
+        Some(i) => frontmatter::read_meta(&text).ok().and_then(|m| m.icon).is_some_and(|have| have == i),
+        None => !has && page.unreadable().is_none(),
+    };
+    let rev = if same { current } else { stage_key(ctx, page, &text, "icon", icon.map(frontmatter::scalar).as_deref())? };
+    Ok(json!({ "page": id.to_string(), "rev": rev }))
+}
+
+fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let title = title_param(p)?;
+    let given = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (text, current) = read_expected(ctx, page, p)?;
     let same = frontmatter::read_meta(&text).ok().and_then(|m| m.title).is_some_and(|t| t == title);
     let rev = if same { current } else { stage_key(ctx, page, &text, "title", Some(&frontmatter::scalar(&title)))? };
     // No page mentions another until the link index exists (US-L1-09).
@@ -419,7 +454,7 @@ fn empty_trash(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "deleted": deleted }))
 }
 
-pub(crate) fn specs() -> [CommandSpec; 6] {
+pub(crate) fn specs() -> [CommandSpec; 7] {
     let spec = |id, label, location, params, run| CommandSpec { id, label, location, shortcut: None, params, mutates: true, enabled, run };
     [
         CommandSpec {
@@ -427,6 +462,7 @@ pub(crate) fn specs() -> [CommandSpec; 6] {
             ..spec("page.create", "New page", "Page › New page", ParamsSchema(&CREATE_FIELDS), Handler::Apply(create))
         },
         spec("page.rename", "Rename page", "Page › Rename", ParamsSchema(&RENAME_FIELDS), Handler::Apply(rename)),
+        spec("page.setIcon", "Set page icon", "Page › Icon", ParamsSchema(&SET_ICON_FIELDS), Handler::Apply(set_icon)),
         spec("page.trash", "Move page to trash", "Page › Move to trash", ParamsSchema(&PAGE_FIELD), Handler::Apply(trash)),
         spec("page.restore", "Restore page", "Trash › Restore", ParamsSchema(&PAGE_FIELD), Handler::Apply(restore)),
         spec("page.delete", "Delete page permanently", "Trash › Delete permanently", ParamsSchema(&DELETE_FIELDS), Handler::Apply(delete)),
