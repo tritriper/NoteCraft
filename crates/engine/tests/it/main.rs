@@ -15,6 +15,7 @@ mod pages_crash;
 mod pages_review;
 mod params;
 mod registry;
+mod section;
 mod roundtrip;
 mod support;
 mod text_blocks;

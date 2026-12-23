@@ -12,6 +12,7 @@ use notecraft_store::digest;
 use serde_json::{Map, Value, json};
 
 use super::page::{invalid, keyed_text, read_text, required_id, rev_of, unreadable};
+use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -23,9 +24,11 @@ use crate::session::Session;
 /// Markdown of one block, in bytes (commands.md §1.0: any string).
 const MARKDOWN_MAX: usize = 1 << 20;
 
-static PAGE_GET_FIELDS: [Field; 2] = [
+static PAGE_GET_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
-    Field { name: "format", kind: Kind::Enum(&["markdown", "blocks"]), required: false, description: "markdown (default) or blocks" },
+    Field { name: "format", kind: Kind::Enum(&["markdown", "blocks", "outline"]), required: false, description: "markdown (default), blocks or outline (headings only)" },
+    Field { name: "section", kind: Kind::String { max_len: HEADING_MAX }, required: false, description: "only the section under the heading with this text" },
+    Field { name: "headingIndex", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: false, description: "only the section under this heading, counted from 0" },
 ];
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
@@ -122,10 +125,12 @@ fn no_caret(id: &str) -> CmdError {
 
 /// A page's file read for block commands: the text, the parsed document and the block ids of the
 /// body (the blocks after a front matter), parallel to the body blocks of the document.
-struct Open {
-    page: Page,
-    text: String,
-    doc: Document,
+pub(super) struct Open {
+    pub page: Page,
+    pub text: String,
+    /// The text to write instead of the document's, for a command that splices the file itself.
+    pub text_after: Option<String>,
+    pub doc: Document,
     ids: Vec<Id>,
     /// 1 when the document starts with the front matter.
     off: usize,
@@ -197,10 +202,10 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
             fresh
         }
     };
-    Ok(Open { page, text, doc, ids, off })
+    Ok(Open { page, text, text_after: None, doc, ids, off })
 }
 
-fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
+pub(super) fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
     let r = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&r, "page")?;
@@ -218,8 +223,8 @@ fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open
 
 /// The file text after the document's changes; an adopted file gets its front matter with its
 /// first write (ADR 0015).
-fn final_text(ctx: &Ctx<'_>, open: &Open) -> Result<String, CmdError> {
-    let body = open.doc.write();
+pub(super) fn final_text(ctx: &Ctx<'_>, open: &Open) -> Result<String, CmdError> {
+    let body = open.text_after.clone().unwrap_or_else(|| open.doc.write());
     if body == open.text || open.page.adopted.is_none() {
         return Ok(body);
     }
@@ -289,14 +294,49 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         "path": open.page.path,
         "rev": rev_of(open.text.as_bytes()),
     });
-    let blocks = p.get("format").and_then(Value::as_str) == Some("blocks");
-    if let Some(o) = out.as_object_mut() {
-        if blocks {
-            let list: Vec<Value> = (0..open.ids.len()).map(|i| block_json(&open, i)).collect();
+    let format = p.get("format").and_then(Value::as_str);
+    let wanted = p.contains_key("section") || p.contains_key("headingIndex");
+    if wanted && format == Some("outline") {
+        return Err(invalid("format", "the outline is of the whole page; ask for a section or for the outline"));
+    }
+    let Some(o) = out.as_object_mut() else { return Err(CmdError::internal()) };
+    let mut part = None;
+    if wanted {
+        let list = sections(&open.text);
+        let i = find(&list, p, "section")?;
+        if let Some(s) = list.get(i) {
+            o.insert("heading".to_string(), json!(s.heading.text));
+            o.insert("level".to_string(), json!(s.heading.level));
+            o.insert("headingIndex".to_string(), json!(i));
+            part = Some(s.range());
+        }
+    }
+    match format {
+        Some("outline") => {
+            let list: Vec<Value> = sections(&open.text)
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let size = open.text.get(s.range()).map_or(0, |t| t.chars().count());
+                    json!({ "level": s.heading.level, "text": s.heading.text, "headingIndex": i, "size": size })
+                })
+                .collect();
+            o.insert("headings".to_string(), Value::Array(list));
+        }
+        Some("blocks") => {
+            let inside = |i: usize| {
+                let span = open.doc.blocks().get(open.off + i).map(|b| b.span.start);
+                part.as_ref().is_none_or(|r| span.is_some_and(|at| r.contains(&at)))
+            };
+            let list: Vec<Value> = (0..open.ids.len()).filter(|i| inside(*i)).map(|i| block_json(&open, i)).collect();
             o.insert("blocks".to_string(), Value::Array(list));
-        } else {
-            let body = frontmatter::split_front_matter(&open.text).1;
-            o.insert("markdown".to_string(), json!(body));
+        }
+        _ => {
+            let markdown = match part {
+                Some(r) => open.text.get(r).unwrap_or(""),
+                None => frontmatter::split_front_matter(&open.text).1,
+            };
+            o.insert("markdown".to_string(), json!(markdown));
         }
     }
     Ok(out)
