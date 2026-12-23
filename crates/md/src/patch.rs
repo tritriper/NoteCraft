@@ -250,6 +250,10 @@ fn patched(sources: &Sources, items: &[(ListItem, Origin)], empty: &str) -> Resu
 /// back to the canonical form when keeping the source would read as something else.
 pub fn rewrite_list(sources: &[&str], items: &[(ListItem, Origin)]) -> Result<String, TextError> {
     let sources = Sources(sources.iter().map(|s| written_items(&s.replace("\r\n", "\n"))).collect());
+    // A source whose items cannot be told apart leaves nothing to keep (and nothing to search).
+    if sources.0.is_empty() || sources.0.iter().any(Option::is_none) {
+        return render_list(&items.iter().map(|x| x.0.clone()).collect::<Vec<_>>());
+    }
     let wanted: Vec<ListItem> = items.iter().map(|x| x.0.clone()).collect();
     for empty in ["", "&nbsp;"] {
         let out = patched(&sources, items, empty)?;
