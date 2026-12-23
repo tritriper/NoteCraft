@@ -377,10 +377,10 @@ fn empty_trash_removes_every_trashed_page() {
     assert!(all["items"].as_array().unwrap().is_empty(), "{all}");
 }
 
-// ---- the page, read-only ----
+// ---- the page ----
 
 #[test]
-fn an_open_page_is_read_only_and_says_so_until_block_editing() {
+fn an_open_page_is_not_marked_read_only_and_offers_a_line_to_type_on() {
     let s = Scratch::new("page");
     let (project, ids) = workspace(&s, &["Alpha"]);
     let mut app = NotecraftApp::new(registry());
@@ -388,8 +388,10 @@ fn an_open_page_is_read_only_and_says_so_until_block_editing() {
     app.run_command(UI_OPEN_PAGE, &json!({ "page": ids[0] })).unwrap();
     let h = harness_sized(app, vec2(1000.0, 640.0));
     let doc = item(&h, Role::Document, "Alpha");
-    assert!(doc.accesskit_node().is_read_only(), "no fake editing");
-    h.get_by_label_contains("read-only until block editing");
+    // A document node is read-only by default for assistive technology; the line inside says it can be typed on.
+    assert!(!doc.accesskit_node().data().is_read_only(), "no read-only flag");
+    let line = h.get_by_role_and_label(Role::Paragraph, "New paragraph");
+    assert_eq!(line.accesskit_node().description().as_deref(), Some("Editable text"));
 }
 
 #[test]

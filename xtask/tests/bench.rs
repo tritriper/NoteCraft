@@ -153,3 +153,42 @@ fn at_l0_12_b_the_committed_baseline_holds() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(!bench(&["--check"], Some("20")).status.success());
 }
+
+// AT-L1-10-e
+#[test]
+fn at_l1_10_e_more_work_in_folding_parsing_or_the_query_fails_the_check() {
+    let dir = scratch("search");
+    let baseline = dir.join("baseline.json");
+    let baseline = baseline.to_str().unwrap();
+    assert!(bench(&["--update", "--baseline", baseline], None).status.success());
+    let slow = bench(&["--check", "--baseline", baseline], Some("12"));
+    let said = String::from_utf8_lossy(&slow.stderr);
+    assert!(!slow.status.success(), "12 % more work is over the 10 % budget");
+    for metric in ["fold.", "md.", "search."] {
+        assert!(said.contains(metric), "{metric} is not named in {said}");
+    }
+    // The instruction counts gain whole probe rounds, from 20 % on; they need valgrind.
+    if Command::new("valgrind").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let slower = bench(&["--check", "--baseline", baseline], Some("20"));
+        let said = String::from_utf8_lossy(&slower.stderr);
+        for probe in ["instr.fold", "instr.md_parse", "instr.search_query"] {
+            assert!(said.contains(probe), "{probe} is not named in {said}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The Markdown round trip edits a block that can be replaced, so writing back an edit is measured.
+#[test]
+fn the_markdown_benchmark_writes_back_an_edit() {
+    let dir = scratch("writeback");
+    let baseline = dir.join("baseline.json");
+    assert!(bench(&["--update", "--baseline", baseline.to_str().unwrap()], None).status.success());
+    let text = std::fs::read_to_string(&baseline).unwrap();
+    let metric = |name: &str| -> u64 {
+        let rest = text.split(&format!("\"{name}\": ")).nth(1).unwrap();
+        rest.split(|c: char| !c.is_ascii_digit()).next().unwrap().parse().unwrap()
+    };
+    assert!(metric("md.bytes_out") > metric("md.bytes_in"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

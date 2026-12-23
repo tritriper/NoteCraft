@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use craft_theme::{Appearance, ColorToken, Contrast, Mode, SUITE_DEFAULT, Size, TextSize, Tokens, builtins, resolve};
 use egui::{Color32, Ui};
-use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, Registry, Session};
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, IndexStatus, Registry, Session};
 use serde_json::{Value, json};
 
 use crate::b64;
@@ -17,6 +17,7 @@ use crate::commands::{
     UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
     UI_TRASH,
 };
+use crate::editor::{Block, EditorState};
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
 use crate::shell::ShellLayout;
@@ -27,6 +28,8 @@ pub const EMPTY_STATE_TITLE: &str = "Open or create a workspace";
 
 /// How long a command run for the window waits for another writer.
 const LOCK_WAIT: Duration = Duration::from_millis(200);
+/// How often a frame looks whether the background index is built.
+const INDEX_POLL: Duration = Duration::from_millis(100);
 /// Most bytes of PNG `ui.screenshot` returns inline.
 const INLINE_PNG_MAX: usize = 4 << 20;
 
@@ -72,7 +75,7 @@ pub(crate) struct OpenPage {
 }
 
 pub(crate) enum Body {
-    Text(String),
+    Blocks(Vec<Block>),
     /// Why the text is not shown (rule 15).
     Missing(String),
 }
@@ -112,12 +115,14 @@ pub struct NotecraftApp {
     pub(crate) layout: ShellLayout,
     pub(crate) preview: bool,
     pub(crate) drag: Option<String>,
+    pub(crate) editor: EditorState,
 }
 
 impl NotecraftApp {
     pub fn new(registry: Registry) -> NotecraftApp {
         let mut session = Session::new(registry.clone());
         session.set_lock_wait(LOCK_WAIT);
+        session.index_in_background();
         let mut app = NotecraftApp {
             registry,
             session,
@@ -144,6 +149,7 @@ impl NotecraftApp {
             layout: ShellLayout::default(),
             preview: false,
             drag: None,
+            editor: EditorState::default(),
         };
         app.resolve_theme();
         app
@@ -158,6 +164,7 @@ impl NotecraftApp {
     /// Replaces the window's session (the control host owns the one the channel shares).
     pub fn attach_session(&mut self, mut session: Session) {
         session.set_lock_wait(LOCK_WAIT);
+        session.index_in_background();
         self.session = session;
         self.refresh();
     }
@@ -271,6 +278,15 @@ impl NotecraftApp {
     /// Draws the window: the empty state without a workspace, else the shell.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.apply_theme(ui.ctx());
+        // The index is built on its own thread; a frame only looks whether it has ended.
+        if self.session.poll_index()
+            && let Some(p) = self.palette.as_mut()
+        {
+            p.found = None;
+        }
+        if self.session.index_status() == IndexStatus::Building {
+            ui.ctx().request_repaint_after(INDEX_POLL);
+        }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
             self.empty_state(ui);
@@ -319,6 +335,9 @@ impl NotecraftApp {
         }
         let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
         let label = self.registry.get(id).map_or("", |s| s.label);
+        // Typing and block edits change the open page only; nothing else needs reloading.
+        let text_edit = id.split_once('.').is_some_and(|(area, _)| area == "text");
+        let block_edit = text_edit || id.split_once('.').is_some_and(|(area, _)| area == "block");
         let result = self.session.run(id, params, actor);
         match &result {
             Ok(value) => {
@@ -326,8 +345,15 @@ impl NotecraftApp {
                     self.notices += n.len();
                 }
                 if mutates {
-                    self.refresh();
-                    if !id.starts_with("workspace.") {
+                    if block_edit {
+                        self.reload_page();
+                    } else {
+                        self.refresh();
+                    }
+                    if text_edit {
+                        // Each keystroke would be announced; an older message no longer applies.
+                        self.status.clear();
+                    } else if !id.starts_with("workspace.") {
                         self.status = format!("{}: {}", tr(label), tr("done"));
                     }
                 }
@@ -366,7 +392,20 @@ impl NotecraftApp {
                 None => self.page = None,
             }
         }
+        self.reload_page();
         self.reload_trash();
+        if let Some(p) = self.palette.as_mut() {
+            p.found = None;
+        }
+    }
+
+    /// Reads the open page's blocks again.
+    pub(crate) fn reload_page(&mut self) {
+        let Some(id) = self.page.as_ref().map(|p| p.id.clone()) else { return };
+        let body = self.load_body(&id);
+        if let Some(p) = self.page.as_mut() {
+            p.body = body;
+        }
     }
 
     pub(crate) fn reload_trash(&mut self) {
@@ -494,19 +533,13 @@ impl NotecraftApp {
             CmdError::new(ErrorCode::NotFound, tr("There is no such page.")).with_detail("page", query.chars().take(100).collect::<String>())
         })?;
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
-        let body = if self.registry.get("page.get").is_some() {
-            match self.session.run("page.get", &json!({ "page": id }), &Actor::app()) {
-                Ok(v) => Body::Text(v.get("markdown").and_then(Value::as_str).unwrap_or("").to_owned()),
-                Err(e) => Body::Missing(e.message),
-            }
-        } else {
-            Body::Missing(tr("The page text cannot be shown yet: reading a page arrives with a later version.").to_owned())
-        };
+        let body = self.load_body(&id);
+        let read_only = matches!(body, Body::Missing(_)) || !self.can_edit();
         self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
         self.tree.cursor = Some(id.clone());
         self.view = View::Page;
         self.sidebar_narrow = false;
-        Ok(json!({ "page": id, "title": title, "readOnly": true }))
+        Ok(json!({ "page": id, "title": title, "readOnly": read_only }))
     }
 
     fn screenshot(&mut self, params: &Value) -> CmdResult {

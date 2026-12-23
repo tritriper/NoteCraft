@@ -1945,6 +1945,7 @@ version = "0.1.0"
 dependencies = [
  "notecraft-md",
  "notecraft-model",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -4098,6 +4099,7 @@ dependencies = [
  "notecraft-engine",
  "notecraft-md",
  "notecraft-model",
+ "notecraft-search",
  "notecraft-store",
  "notecraft-ui-egui",
  "serde_json",
