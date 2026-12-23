@@ -82,10 +82,30 @@ fn options() -> Options {
 /// Where the block whose content starts at `start` begins: at the start of its line when only
 /// spaces and tabs come before it there, else at `start`. The parser leaves that indentation out of
 /// a block's span, but it is the block's own (four spaces make a code block). Never before `floor`.
-fn with_indent(body: &str, start: usize, floor: usize) -> usize {
+/// Over 4 columns or more (a tab always gets there) only code takes it: the parser read anything
+/// else as a continuation line, and written after other neighbours it would turn into code.
+fn with_indent(body: &str, kind: BlockKind, start: usize, floor: usize) -> usize {
     let before = body.get(floor..start).unwrap_or("");
     let kept = before.trim_end_matches([' ', '\t']);
-    if kept.is_empty() || kept.ends_with(['\n', '\r']) { floor + kept.len() } else { start }
+    let indent = before.get(kept.len()..).unwrap_or("");
+    let own = kind == BlockKind::Code || (indent.len() < 4 && !indent.contains('\t'));
+    if own && (kept.is_empty() || kept.ends_with(['\n', '\r'])) { floor + kept.len() } else { start }
+}
+
+/// Where a block ends: after its last line that is not blank. The parser runs a list or a table on
+/// over blank lines and into the indentation of the next line, which belongs to the next block.
+/// Code and HTML may end with blank lines of their own, so their span stays as reported.
+fn own_end(body: &str, kind: BlockKind, span: &Range<usize>) -> usize {
+    if matches!(kind, BlockKind::Code | BlockKind::Html | BlockKind::Toggle) {
+        return span.end;
+    }
+    let text = body.get(span.clone()).unwrap_or("");
+    let kept = text.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let tail = text.get(kept..).unwrap_or("");
+    tail.find(['\n', '\r']).map_or(span.end, |i| {
+        let eol = if tail.get(i..).is_some_and(|t| t.starts_with("\r\n")) { 2 } else { 1 };
+        span.start + kept + i + eol
+    })
 }
 
 fn kind_of(tag: &Tag<'_>, text: &str) -> BlockKind {
@@ -160,9 +180,10 @@ impl Document {
         let mut push = |kind: BlockKind, span: Range<usize>| {
             let ok = span.start >= floor && span.start <= span.end && body.is_char_boundary(span.start) && body.is_char_boundary(span.end);
             if ok {
-                let start = with_indent(body, span.start, floor);
-                floor = span.end;
-                parsed.push(Block { kind, span: start + bom..span.end + bom });
+                let end = own_end(body, kind, &span);
+                let start = with_indent(body, kind, span.start, floor);
+                floor = end;
+                parsed.push(Block { kind, span: start + bom..end + bom });
             }
         };
         for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {

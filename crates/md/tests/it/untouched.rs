@@ -106,3 +106,38 @@ fn a_block_put_first_does_not_take_the_next_blocks_indentation() {
     assert_eq!(doc.kind(0), Some(BlockKind::Paragraph));
     assert_eq!(Document::parse(&doc.write()).kind(1), Some(BlockKind::Code));
 }
+
+/// A list or a table ends before the next line's indentation, which belongs to the next block.
+#[test]
+fn a_block_after_a_list_or_a_table_keeps_its_indentation() {
+    for before in ["- a", "1. a", "| a |\n|---|", "[^n]: note"] {
+        for target in [" p", " ## h", " | b |\n|---|"] {
+            for eol in ["\n", "\r\n"] {
+                let (before, target) = (before.replace('\n', eol), target.replace('\n', eol));
+                let source = format!("{before}{eol}{eol}{target}{eol}");
+                let mut doc = Document::parse(&source);
+                assert_eq!(doc.len(), 2, "{source:?}");
+                assert!(doc.insert_block(1, BlockKind::Paragraph, "new"));
+                assert_eq!(doc.write(), format!("{before}{eol}{eol}new{eol}{eol}{target}{eol}"), "{source:?}");
+            }
+        }
+    }
+}
+
+/// A paragraph may start over 4 or more columns, right after a link reference definition. Once
+/// its neighbours change, keeping that indentation would turn it into a code block.
+#[test]
+fn a_paragraph_indented_as_far_as_code_stays_a_paragraph() {
+    for indent in ["    ", "      ", "\t", "  \t"] {
+        let source = format!("[a]: /u\n{indent}text\n");
+        let changes: [fn(&mut Document) -> bool; 2] = [|d| d.insert_block(1, BlockKind::Paragraph, "new"), |d| d.remove_block(0)];
+        for change in changes {
+            let mut doc = Document::parse(&source);
+            assert_eq!(doc.kind(1), Some(BlockKind::Paragraph), "{source:?}");
+            assert!(change(&mut doc));
+            let out = doc.write();
+            let read = Document::parse(&out);
+            assert_eq!(read.kind(read.len() - 1), Some(BlockKind::Paragraph), "{source:?} became {out:?}");
+        }
+    }
+}
