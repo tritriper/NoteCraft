@@ -226,8 +226,8 @@ impl NotecraftApp {
                 "block.outdent",
                 "block.setChecked",
             ]
-                .iter()
-                .all(|id| self.registry.get(id).is_some())
+            .iter()
+            .all(|id| self.registry.get(id).is_some())
     }
 
     /// Whether an empty line follows the last block, to start a paragraph on.
@@ -718,7 +718,7 @@ impl NotecraftApp {
                 let sense = if editable { Sense::CLICK } else { Sense::hover() };
                 let resp = ui.interact(square, id.with("tick"), sense);
                 let name = if block.text.is_empty() { tr("Empty to-do") } else { block.text.as_str() };
-                resp.widget_info(|| WidgetInfo::selected(egui::WidgetType::Checkbox, editable, checked, name));
+                resp.widget_info(|| WidgetInfo::selected(Role::CheckBox, editable, checked, name));
                 ui.painter().rect_stroke(square, m.radius, Stroke::new(m.stroke_thin, text), StrokeKind::Inside);
                 if checked {
                     let at = |x: f32, y: f32| pos2(square.min.x + side * x, square.min.y + side * y);

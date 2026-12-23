@@ -59,7 +59,7 @@ impl Page {
     }
 
     /// Clicks block `n` and puts the caret at its end.
-    fn into(&mut self, n: usize) {
+    fn go_into(&mut self, n: usize) {
         let at = blocks(&self.h)[n].rect.center();
         self.click_at(at);
         self.key(Key::End);
@@ -107,7 +107,7 @@ fn blocks(h: &H) -> Vec<Block> {
 #[test]
 fn at_l1_04_a_tab_nests_an_item_and_shift_tab_brings_it_back() {
     let mut p = Page::new("a", "- one\n- two\n");
-    p.into(1);
+    p.go_into(1);
     p.key(Key::Tab);
     assert_eq!(p.body(), "- one\n  - two\n");
     let b = blocks(&p.h);
@@ -127,7 +127,7 @@ fn at_l1_04_a_tab_nests_an_item_and_shift_tab_brings_it_back() {
 fn tab_on_a_first_item_changes_nothing_says_so_and_escape_and_f6_still_leave() {
     let mut p = Page::new("first", "- one\n- two\n");
     for way_out in [Key::Escape, Key::F6] {
-        p.into(0);
+        p.go_into(0);
         p.key(Key::Tab);
         assert_eq!(p.body(), "- one\n- two\n");
         assert!(p.h.state().status().contains("not available"), "{:?}", p.h.state().status());
@@ -146,7 +146,7 @@ fn at_l1_04_b_a_click_or_mod_enter_ticks_a_to_do() {
     p.click_at(at);
     assert_eq!(p.body(), "- [x] milk\n  - [x] oats\n");
     assert_eq!(blocks(&p.h)[0].toggled, Some(Toggled::True));
-    p.into(1);
+    p.go_into(1);
     press(&mut p.h, Modifiers::COMMAND, Key::Enter);
     assert_eq!(p.body(), "- [x] milk\n  - [ ] oats\n");
     assert_eq!(blocks(&p.h)[1].toggled, Some(Toggled::False));
@@ -155,7 +155,7 @@ fn at_l1_04_b_a_click_or_mod_enter_ticks_a_to_do() {
 #[test]
 fn at_l1_04_c_enter_in_an_empty_item_makes_a_paragraph() {
     let mut p = Page::new("c", "- one\n");
-    p.into(0);
+    p.go_into(0);
     p.key(Key::Enter);
     assert_eq!(blocks(&p.h).len(), 2);
     assert_eq!(blocks(&p.h)[1].role, Role::ListItem);
@@ -169,7 +169,7 @@ fn at_l1_04_c_enter_in_an_empty_item_makes_a_paragraph() {
 #[test]
 fn at_l1_04_d_an_item_added_in_the_middle_renumbers_the_list() {
     let mut p = Page::new("d", "1. one\n2. three\n");
-    p.into(0);
+    p.go_into(0);
     p.key(Key::Enter);
     p.type_keys("two");
     assert_eq!(p.body(), "1. one\n2. two\n3. three\n");
