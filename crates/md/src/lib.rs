@@ -79,6 +79,15 @@ fn options() -> Options {
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
 }
 
+/// Where the block whose content starts at `start` begins: at the start of its line when only
+/// spaces and tabs come before it there, else at `start`. The parser leaves that indentation out of
+/// a block's span, but it is the block's own (four spaces make a code block). Never before `floor`.
+fn with_indent(body: &str, start: usize, floor: usize) -> usize {
+    let before = body.get(floor..start).unwrap_or("");
+    let kept = before.trim_end_matches([' ', '\t']);
+    if kept.is_empty() || kept.ends_with(['\n', '\r']) { floor + kept.len() } else { start }
+}
+
 fn kind_of(tag: &Tag<'_>, text: &str) -> BlockKind {
     match tag {
         // Display math (`$$`) has no mapping: it stays a raw block.
@@ -115,15 +124,6 @@ fn raw_part(gap: &str) -> Option<Range<usize>> {
         at = end;
     }
     first.map(|f| f..last)
-}
-
-/// Where the block whose content starts at `start` begins: at the start of its line when only
-/// spaces and tabs come before it there, else at `start`. The parser leaves that indentation out of
-/// a block's span, but it is the block's own (four spaces make a code block). Never before `floor`.
-fn with_indent(body: &str, start: usize, floor: usize) -> usize {
-    let before = body.get(floor..start).unwrap_or("");
-    let kept = before.trim_end_matches([' ', '\t']);
-    if kept.is_empty() || kept.ends_with(['\n', '\r']) { floor + kept.len() } else { start }
 }
 
 /// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
