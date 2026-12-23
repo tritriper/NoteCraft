@@ -6,7 +6,7 @@
 //! untouched line keeps its bytes. A file with mixed line endings is edited as it is.
 
 use egui::{Id, Key, Modifiers, Ui};
-use notecraft_engine::{CmdError, CmdResult, ErrorCode};
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode};
 use serde_json::{Value, json};
 
 use crate::app::{Focus, NotecraftApp, View, tr};
@@ -87,8 +87,14 @@ impl NotecraftApp {
     }
 
     fn load_source(&mut self, page: &str) -> Result<Source, CmdError> {
-        let found = self.session.page_source(page)?;
-        let mut src = Source::new(page.to_owned(), &found.text, found.rev);
+        let found = self.session.run("page.get", &json!({ "page": page, "format": "source" }), &Actor::app())?;
+        // `page.get` also reads the trash; a trashed page is not edited.
+        if found.get("trashed").and_then(Value::as_bool) == Some(true) {
+            return Err(CmdError::new(ErrorCode::NotFound, tr("There is no such page.")));
+        }
+        let field = |key: &str| found.get(key).and_then(Value::as_str);
+        let (Some(text), Some(rev)) = (field("markdown"), field("rev")) else { return Err(CmdError::internal()) };
+        let mut src = Source::new(page.to_owned(), text, rev.to_owned());
         self.source_loads += 1;
         src.load = self.source_loads;
         Ok(src)

@@ -149,7 +149,8 @@ fn at_l1_22_b_saving_over_a_change_on_disk_keeps_my_text_and_writes_nothing() {
     // Nor can opening another page or closing the workspace.
     let e = w.h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": w.ids[1] })).unwrap_err();
     assert_eq!(e.to_json()["code"], json!("conflict"));
-    assert!(w.h.state_mut().run_command("workspace.close", &json!({})).is_err());
+    let e = w.h.state_mut().run_command("workspace.close", &json!({})).unwrap_err();
+    assert_eq!(e.to_json()["details"]["reason"], json!("unsavedSource"));
     w.h.run();
     assert!(w.text().contains("first line mine"));
     // Discarding is the explicit way out.
@@ -333,4 +334,18 @@ fn a_file_with_a_byte_order_mark_keeps_it_through_source_mode() {
     w.type_after("first line", " edited");
     w.save();
     assert_eq!(w.file(), before.replace("first line", "first line edited"), "{}", w.h.state().status());
+}
+
+#[test]
+fn a_conflicted_page_is_shown_in_source_mode_and_saving_it_is_refused_for_now() {
+    let mut w = W::new("conflicted", "\n");
+    let marked = format!("{}<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n", w.file());
+    std::fs::write(&w.file, &marked).unwrap();
+    w.enter();
+    assert_eq!(w.text(), marked);
+    w.type_after("first line", " mine");
+    w.save();
+    assert_eq!(w.file(), marked);
+    assert!(w.h.state().status().contains("conflict markers"), "{}", w.h.state().status());
+    assert!(w.text().contains("first line mine"));
 }

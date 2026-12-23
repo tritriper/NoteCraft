@@ -28,7 +28,6 @@ mod session;
 mod workspace;
 
 pub use adopted::adopted_id;
-pub use commands::page::PageSource;
 pub use ctx::Ctx;
 pub use error::{CmdError, CmdResult, ErrorCode};
 pub use files::{DirEntry, EntryKind, FileError, Files};

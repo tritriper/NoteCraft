@@ -3,11 +3,10 @@
 //! and returns; the session commits them as one transaction and one undo step.
 
 use std::collections::HashSet;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use notecraft_md::frontmatter::{self, Meta};
 use notecraft_model::{Id, order, short_id, slug};
-use notecraft_store::{Actor, JOURNAL_MAX_OPS, digest, format_created};
+use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
 use crate::ctx::Ctx;
@@ -139,17 +138,23 @@ pub(super) fn unsupported_order() -> CmdError {
 /// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
 /// front matter that is not oversized.
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
+    let (text, bytes) = read_source(ctx, page)?;
+    if frontmatter::has_conflict_markers(&text) {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
+            .with_detail("reason", "conflicted")
+            .with_detail("path", page.path.as_str()));
+    }
+    Ok((text, bytes))
+}
+
+/// The whole file of a page, conflict markers included.
+pub(super) fn read_source(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
     let bytes = ctx.read(&page.path)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
         CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
             .with_detail("path", page.path.as_str())
             .with_detail("reason", "utf8")
     })?;
-    if frontmatter::has_conflict_markers(&text) {
-        return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
-            .with_detail("reason", "conflicted")
-            .with_detail("path", page.path.as_str()));
-    }
     Ok((text, bytes))
 }
 
@@ -376,32 +381,6 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     ctx.write(&page.path, text.as_bytes());
     Ok(json!({ "page": new_id.to_string(), "rev": rev_of(text.as_bytes()), "conflicted": false }))
-}
-
-/// The whole file of a page and its revision, for an editor of the source.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PageSource {
-    pub text: String,
-    pub rev: String,
-}
-
-impl Session {
-    /// The whole file of the live page `page` (id or short id), front matter included, with the
-    /// revision `page.setMarkdown` expects. A read: nothing is changed.
-    pub fn page_source(&self, page: &str) -> Result<PageSource, CmdError> {
-        if !self.has_files() {
-            return Err(crate::ctx::no_workspace());
-        }
-        let given = IdRef::parse(page).ok_or_else(|| invalid("page", "not an id"))?;
-        catch_unwind(AssertUnwindSafe(|| {
-            let ctx = Ctx::new(self, Actor::app());
-            let tree = scan(&ctx)?;
-            let id = tree.resolve(&given, "page")?;
-            let (text, bytes) = read_text(&ctx, tree.live(id, Some("page"))?)?;
-            Ok(PageSource { text, rev: rev_of(&bytes) })
-        }))
-        .unwrap_or_else(|_| Err(CmdError::internal()))
-    }
 }
 
 fn trash(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {

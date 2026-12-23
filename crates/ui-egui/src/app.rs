@@ -331,7 +331,7 @@ impl NotecraftApp {
         if self.source_dirty() && matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
             let message = tr("Save or discard the text in source mode first.").to_owned();
             self.status.clone_from(&message);
-            return Err(CmdError::new(ErrorCode::Disabled, message).with_detail("reason", "unsaved_source"));
+            return Err(CmdError::new(ErrorCode::Disabled, message).with_detail("reason", "unsavedSource"));
         }
         let result = self.session.run(id, params, actor);
         match &result {

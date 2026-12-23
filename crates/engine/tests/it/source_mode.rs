@@ -201,3 +201,34 @@ fn an_id_entry_that_the_scan_does_not_read_as_a_scalar_is_refused() {
         assert_eq!(e.details["line"], json!(line_of(&text, &id)), "{new:?}: {e}");
     }
 }
+
+#[test]
+fn at_l1_22_c_page_get_source_returns_the_exact_file_and_a_rev_that_set_markdown_accepts() {
+    let mut w = W::new();
+    let good = w.file();
+    // A healthy page (with a byte order mark and CRLF), then one whose front matter cannot be read.
+    let windows = format!("\u{FEFF}{}", good.replace('\n', "\r\n"));
+    for text in [windows, good.replace("title: T\n", "title: T\nstray\n")] {
+        w.put(&text);
+        let list = w.ok("page.list", json!({}));
+        w.page = list["items"][0]["id"].as_str().unwrap().to_string();
+        let got = w.ok("page.get", json!({ "page": w.page, "format": "source" }));
+        assert_eq!(got["markdown"], json!(text));
+        assert_eq!(got["path"], json!(w.path));
+        w.set(&good, got["rev"].as_str().unwrap()).unwrap();
+        assert_eq!(w.file(), good);
+    }
+}
+
+#[test]
+fn at_l1_22_c_page_get_source_reads_a_conflicted_page() {
+    let mut w = W::new();
+    let marked = format!("{}\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n", w.file());
+    w.put(&marked);
+    let got = w.ok("page.get", json!({ "page": w.page, "format": "source" }));
+    assert_eq!(got["markdown"], json!(marked));
+    // The rev is current: what refuses the write is the conflict (until US-L1-13), not a stale rev.
+    let e = w.set("x", got["rev"].as_str().unwrap()).unwrap_err();
+    assert_eq!(e.details.get("reason"), Some(&json!("conflicted")), "{e}");
+    assert_eq!(w.file(), marked);
+}
