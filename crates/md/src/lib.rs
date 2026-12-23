@@ -117,6 +117,15 @@ fn raw_part(gap: &str) -> Option<Range<usize>> {
     first.map(|f| f..last)
 }
 
+/// Where the block whose content starts at `start` begins: at the start of its line when only
+/// spaces and tabs come before it there, else at `start`. The parser leaves that indentation out of
+/// a block's span, but it is the block's own (four spaces make a code block). Never before `floor`.
+fn with_indent(body: &str, start: usize, floor: usize) -> usize {
+    let before = body.get(floor..start).unwrap_or("");
+    let kept = before.trim_end_matches([' ', '\t']);
+    if kept.is_empty() || kept.ends_with(['\n', '\r']) { floor + kept.len() } else { start }
+}
+
 /// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
 fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
     let mut out = Vec::with_capacity(parsed.len());
@@ -151,8 +160,9 @@ impl Document {
         let mut push = |kind: BlockKind, span: Range<usize>| {
             let ok = span.start >= floor && span.start <= span.end && body.is_char_boundary(span.start) && body.is_char_boundary(span.end);
             if ok {
+                let start = with_indent(body, span.start, floor);
                 floor = span.end;
-                parsed.push(Block { kind, span: span.start + bom..span.end + bom });
+                parsed.push(Block { kind, span: start + bom..span.end + bom });
             }
         };
         for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {

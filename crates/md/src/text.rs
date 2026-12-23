@@ -118,7 +118,8 @@ fn read_heading(src: &str) -> Option<TextBlock> {
 fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
     match kind {
         BlockKind::Paragraph => {
-            let text = strip_ending(src).replace("\r\n", "\n");
+            // The first line's indentation is in the block's source, not in its text.
+            let text = strip_ending(src).trim_start_matches([' ', '\t']).replace("\r\n", "\n");
             if is_special(&text) {
                 None
             } else if text == EMPTY_PARAGRAPH {

@@ -765,3 +765,17 @@ fn a_long_run_of_backslashes_before_a_block_start_does_not_overflow_the_stack() 
     let mut again = reopen(&w);
     assert_eq!(again.text_of(0), typed);
 }
+
+/// A block inserted or deleted next to an indented code block leaves the code indented.
+#[test]
+fn inserting_and_deleting_around_indented_code_keeps_its_indentation() {
+    let mut w = W::new("x\n\n    code\n");
+    let x = w.block(0);
+    let before = w.file();
+    w.ok("block.insert", json!({ "page": w.page, "type": "paragraph", "after": x, "markdown": "new" }));
+    assert_eq!(w.file(), before.replace("x\n\n", "x\n\nnew\n\n"));
+    let new = w.block(1);
+    w.ok("block.delete", json!({ "page": w.page, "block": new }));
+    assert_eq!(w.file(), before);
+    assert_eq!(w.blocks()[1]["markdown"], "    code");
+}
