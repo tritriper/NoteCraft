@@ -554,8 +554,15 @@ impl Session {
         let target = |c: &Change| if undo { c.before.clone() } else { c.after.clone() };
         for c in &step.changes {
             let now = safe_read(files, &c.path)?;
-            self.note_seen(&c.path, now.as_deref());
-            if now != expected(c) {
+            let want = expected(c);
+            // Where names ignore case, an absent path reads as the other spelling of itself.
+            let twin = want.is_none()
+                && now.is_some()
+                && step.changes.iter().any(|o| o.path != c.path && o.path.to_lowercase() == c.path.to_lowercase() && expected(o) == now);
+            if !twin {
+                self.note_seen(&c.path, now.as_deref());
+            }
+            if now != want && !twin {
                 return Err(CmdError::new(
                     ErrorCode::Conflict,
                     format!("{} changed since the command ran; nothing was {}", c.path, if undo { "undone" } else { "redone" }),
@@ -585,6 +592,10 @@ impl Session {
     /// Two or more through a journaled port are a journaled transaction (stage, journal, apply,
     /// remove the journal); a failure after the journal is written is compensated. Other ports
     /// restore the files already touched in reverse order. Returns the changes actually made.
+    ///
+    /// A change that removes one spelling of a path and writes another that differs only in case
+    /// is made in two such steps, through a temporary name: where the file system ignores case,
+    /// the two are one file, and writing the new one before removing the old would lose it.
     fn commit(&mut self, command: &str, actor: &Actor, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
         if let Some((path, _)) = ops.iter().find(|(p, _)| is_reserved(p)) {
             return Err(reserved(path));
@@ -594,6 +605,54 @@ impl Session {
         }
         self.write_gate()?;
         self.recover_pending(false)?;
+        let twins = case_twins(&ops);
+        if !twins.is_empty() {
+            return self.commit_case_only(command, actor, ops, &twins);
+        }
+        self.commit_step(command, actor, ops)
+    }
+
+    /// The two steps of a case-only rename: first the new files go to temporary names while the
+    /// old ones are removed, then they take their names. A failure of the second takes the first
+    /// back. A crash in between leaves every file whole, under its temporary name.
+    fn commit_case_only(&mut self, command: &str, actor: &Actor, ops: Vec<Staged>, twins: &[Twin]) -> Result<Vec<Change>, CmdError> {
+        let files = self.files.as_deref().ok_or_else(no_workspace)?;
+        let mut temps = Vec::with_capacity(twins.len());
+        for t in twins {
+            temps.push(temporary_name(files, t)?);
+        }
+        let mut first = ops;
+        let mut second = Vec::with_capacity(twins.len() * 2);
+        for (t, temp) in twins.iter().zip(&temps) {
+            if let Some(op) = first.iter_mut().find(|(p, _)| *p == t.new) {
+                second.push((temp.clone(), None));
+                second.push((t.new.clone(), op.1.clone()));
+                op.0 = temp.clone();
+            }
+        }
+        let mut changes = self.commit_step(command, actor, first)?;
+        let done = match self.commit_step(command, actor, second) {
+            Ok(more) => {
+                changes.extend(more);
+                changes.retain(|c| !temps.contains(&c.path));
+                Ok(changes)
+            }
+            Err(e) => {
+                let back = changes.into_iter().rev().map(|c| (c.path, c.before)).collect();
+                // The way back has no two files that differ only in case: it is one step.
+                Err(match self.commit_step(command, actor, back) {
+                    Ok(_) => e,
+                    Err(_) => e.with_detail("unrestored", json!(temps)),
+                })
+            }
+        };
+        // An index entry read through the other spelling would be listed twice: build it again.
+        *self.search.borrow_mut() = SearchCache::default();
+        self.start_index();
+        done
+    }
+
+    fn commit_step(&mut self, command: &str, actor: &Actor, ops: Vec<Staged>) -> Result<Vec<Change>, CmdError> {
         let files: &mut dyn Files = self.files.as_deref_mut().ok_or_else(no_workspace)?;
         let seen = &self.seen;
         let plan = catch_unwind(AssertUnwindSafe(|| make_plan(&*files, seen, ops))).map_err(|_| CmdError::internal())??;
@@ -657,6 +716,46 @@ impl Session {
             })
             .collect()
     }
+}
+
+/// A file removed under one spelling and written under another that differs only in case.
+struct Twin {
+    old: String,
+    new: String,
+}
+
+fn case_twins(ops: &[Staged]) -> Vec<Twin> {
+    let removed: HashMap<String, &str> = ops.iter().filter(|(_, v)| v.is_none()).map(|(p, _)| (p.to_lowercase(), p.as_str())).collect();
+    ops.iter()
+        .filter(|(_, v)| v.is_some())
+        .filter_map(|(new, _)| {
+            let old = removed.get(&new.to_lowercase()).filter(|old| **old != new.as_str())?;
+            Some(Twin { old: (*old).to_string(), new: new.clone() })
+        })
+        .collect()
+}
+
+/// A free name for the twin's new file that differs from the old one by more than case: the first
+/// component in which the two differ gets `-renaming` before its last `-` (where a page's short
+/// id is, so the file still resolves by it).
+fn temporary_name(files: &dyn Files, t: &Twin) -> Result<String, CmdError> {
+    let mut parts: Vec<String> = t.new.split('/').map(str::to_string).collect();
+    let at = t.old.split('/').zip(&parts).position(|(a, b)| a != b.as_str()).unwrap_or(0);
+    let Some(name) = parts.get(at).cloned() else { return Err(CmdError::internal()) };
+    let (head, tail) = match name.rfind('-').or_else(|| name.rfind('.')) {
+        Some(i) => name.split_at(i),
+        None => (name.as_str(), ""),
+    };
+    for n in 1..100 {
+        if let Some(p) = parts.get_mut(at) {
+            *p = format!("{head}-renaming{n}{tail}");
+        }
+        let candidate = parts.join("/");
+        if safe_read(files, &candidate)?.is_none() {
+            return Ok(candidate);
+        }
+    }
+    Err(CmdError::new(ErrorCode::Io, "no free temporary name for the rename").with_detail("path", clipped(&t.new)))
 }
 
 fn id_error(e: GenError) -> CmdError {

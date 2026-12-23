@@ -52,7 +52,7 @@ fn params_for(id: &str) -> Value {
         "text.insert" => json!({ "text": "x" }),
         "text.delete" => json!({ "direction": "backward" }),
         "text.splitBlock" => json!({}),
-        "page.trash" | "page.restore" | "page.delete" | "page.move" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN" }),
+        "page.trash" | "page.restore" | "page.delete" | "page.move" | "page.renameFile" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN" }),
         // `go` names a folder that exists, so a handler that ran by mistake would not block.
         "test.hold" => {
             let tmp = std::env::temp_dir();

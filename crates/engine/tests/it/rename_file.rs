@@ -177,7 +177,7 @@ fn a_taken_name_is_refused_and_nothing_changes() {
 fn an_adopted_file_gains_its_short_id_and_keeps_its_identity() {
     let w = &mut W::new();
     w.put("pages/My Notes.md", "# Just notes\n");
-    w.put("pages/l-llllllll.md", &page_text("LLLLLLLL", "L", "[n](My%20Notes.md)\n"));
+    w.put("pages/l-mmmmmmm2.md", &page_text("MMMMMMM2", "L", "[n](My%20Notes.md)\n"));
     let items = w.ok("page.list", json!({}))["items"].as_array().unwrap().clone();
     let id = items.iter().find(|i| i["title"] == "My Notes").unwrap()["id"].as_str().unwrap().to_string();
     let before = w.tree();
@@ -186,7 +186,7 @@ fn an_adopted_file_gains_its_short_id_and_keeps_its_identity() {
     assert_eq!(r["path"], json!(want));
     let text = w.read(&want);
     assert!(text.contains(&format!("id: {id}")) && text.ends_with("# Just notes\n"), "{text}");
-    let l = w.read("pages/l-llllllll.md");
+    let l = w.read("pages/l-mmmmmmm2.md");
     assert!(l.contains(&format!("({})", want.strip_prefix("pages/").unwrap())), "{l}");
     w.ok("edit.undo", json!({}));
     assert_eq!(w.tree(), before);

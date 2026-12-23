@@ -1,4 +1,5 @@
-//! `page.list` and `page.move` (commands.md §3, US-L1-02, ADR 0016). Both read the page tree
+//! `page.list`, `page.move` (commands.md §3, US-L1-02, ADR 0016) and `page.renameFile`
+//! (US-L1-30), which shares the move's relocation and link rewrite. All read the page tree
 //! the way the other page commands do (a bounded scan, ADR 0014); `page.move` stages the whole
 //! move, the order keys and the link rewrites, and the session commits them as one transaction and
 //! one undo step.
@@ -7,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use notecraft_md::frontmatter;
 use notecraft_md::links::{destinations, rewrite_link_destinations};
-use notecraft_model::{Id, order};
+use notecraft_model::{Id, order, short_id, slug};
 use notecraft_store::JOURNAL_MAX_OPS;
 use serde_json::{Map, Value, json};
 
@@ -61,6 +62,16 @@ static MOVE_FIELDS: [Field; 4] = [
     },
     Field { name: "after", kind: Kind::Id, required: false, description: "a sibling under the new parent to place it after" },
     Field { name: "before", kind: Kind::Id, required: false, description: "a sibling under the new parent to place it before" },
+];
+
+static RENAME_FILE_FIELDS: [Field; 2] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page whose file takes the slug of its title, with its child folder" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
 ];
 
 fn enabled(s: &Session) -> Option<&'static str> {
@@ -281,7 +292,7 @@ fn notice(path: &str, count: usize) -> Value {
 }
 
 fn conflicted(path: &str) -> CmdError {
-    CmdError::new(ErrorCode::Conflict, format!("{path} has conflict markers; a move that must rewrite its links is refused"))
+    CmdError::new(ErrorCode::Conflict, format!("{path} has conflict markers; a command that must rewrite its links is refused"))
         .with_detail("reason", "conflicted")
         .with_detail("path", path)
 }
@@ -454,7 +465,45 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             CmdError::new(ErrorCode::Io, "too many order keys to rewrite for one transaction").with_detail("reason", "too_many_order_rewrites")
         );
     }
-    let resolver = Resolver::new(&tree);
+    let moved = relocate(ctx, &tree, page, &plan, &files, Some(&placed.key), ops)?;
+
+    // Neighbours that had to get a key of their own.
+    let mut updated_order: Vec<String> = Vec::new();
+    for (i, key) in &placed.rewrites {
+        let Some(sibling) = siblings.get(*i) else { continue };
+        let (text, _) = read_text(ctx, sibling)?;
+        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
+        updated_order.push(sibling.id.to_string());
+    }
+    let mut result =
+        json!({ "page": id.to_string(), "rev": moved.rev, "path": new_path, "updatedLinks": moved.updated_links, "updatedOrder": updated_order });
+    add_notices(&mut result, moved.notices);
+    Ok(result)
+}
+
+struct Relocated {
+    /// The new revision of the page.
+    rev: String,
+    updated_links: Vec<String>,
+    notices: Vec<Value>,
+}
+
+/// Stages the files of `page` and its subtree at their places in `plan`, with every link into or
+/// out of them rewritten. `order_key` is set on the page when given (a move); without it the page
+/// keeps its front matter, except that an adopted file that changes path gets its `id`. `files`
+/// is the page first, then what lies in its child folder when it moves; `ops` counts the staged
+/// operations so far.
+fn relocate(
+    ctx: &mut Ctx<'_>,
+    tree: &Tree,
+    page: &Page,
+    plan: &Plan,
+    files: &[String],
+    order_key: Option<&str>,
+    ops: usize,
+) -> Result<Relocated, CmdError> {
+    let moving = plan.new_page != page.path;
+    let resolver = Resolver::new(tree);
     let moved: HashSet<&str> = files.iter().map(String::as_str).collect();
     let mut mentions = Mentions::new();
     for f in files.iter().filter(|_| moving) {
@@ -467,7 +516,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut bytes_read = 0usize;
     let mut root_rev = String::new();
 
-    for old in &files {
+    for old in files {
         let new = if moving { plan.map(old).unwrap_or_else(|| old.clone()) } else { old.clone() };
         let known = resolver.by_path.get(old.as_str()).copied();
         let is_root = *old == page.path;
@@ -499,9 +548,9 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let utf8 = std::str::from_utf8(&out).is_ok();
         if let (Some(q), true) = (known, utf8) {
             let mut text = text;
-            let changed = if moving { rewrite(&text, old, &new, &resolver, &plan)? } else { None };
+            let changed = if moving { rewrite(&text, old, &new, &resolver, plan)? } else { None };
             if moving {
-                let n = unrewritten(ctx, &text, old, &new, &resolver, &plan)?;
+                let n = unrewritten(ctx, &text, old, &new, &resolver, plan)?;
                 if n > 0 {
                     notices.push(notice(&new, n));
                 }
@@ -513,9 +562,8 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
                 updated_links.push(q.id.to_string());
                 text = changed;
             }
-            if is_root {
-                let key = frontmatter::scalar(&placed.key);
-                text = keyed_text(ctx, q, &text, "order", Some(&key))?;
+            if let (true, Some(key)) = (is_root, order_key) {
+                text = keyed_text(ctx, q, &text, "order", Some(&frontmatter::scalar(key)))?;
             } else if moving && matches!(q.adopted, Some(Adopted::NoFrontMatter | Adopted::NoId)) {
                 // The derived id follows the path, which changes: the first write fixes it.
                 text = keyed_text(ctx, q, &text, "id", Some(&q.id.to_string()))?;
@@ -538,22 +586,16 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Links in the pages that stay.
-    let mut stay = Stay { resolver: &resolver, plan: &plan, mentions: &mentions, ops, updated_links: &mut updated_links, notices: &mut notices };
+    let mut stay = Stay { resolver: &resolver, plan, mentions: &mentions, ops, updated_links: &mut updated_links, notices: &mut notices };
     for q in tree.pages.iter().filter(|q| moving && !moved.contains(q.path.as_str())) {
         stay_page(ctx, q, &mut stay)?;
     }
 
-    // Neighbours that had to get a key of their own.
-    let mut updated_order: Vec<String> = Vec::new();
-    for (i, key) in &placed.rewrites {
-        let Some(sibling) = siblings.get(*i) else { continue };
-        let (text, _) = read_text(ctx, sibling)?;
-        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
-        updated_order.push(sibling.id.to_string());
-    }
     updated_links.dedup();
-    let mut result =
-        json!({ "page": id.to_string(), "rev": root_rev, "path": new_path, "updatedLinks": updated_links, "updatedOrder": updated_order });
+    Ok(Relocated { rev: root_rev, updated_links, notices })
+}
+
+fn add_notices(result: &mut Value, mut notices: Vec<Value>) {
     if !notices.is_empty()
         && let Some(o) = result.as_object_mut()
     {
@@ -566,10 +608,91 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
         o.insert("notices".to_string(), Value::Array(notices));
     }
+}
+
+// ---- page.renameFile ----
+
+fn name_taken(path: &str) -> CmdError {
+    invalid("page", &format!("{path} already exists; nothing was renamed")).with_detail("reason", "exists").with_detail("path", path)
+}
+
+/// Whether `folder` holds, under the name `new` in any letter case, something other than the
+/// entry `old` that the rename would replace or merge with. An empty folder is no obstacle to a
+/// folder.
+fn taken(ctx: &Ctx<'_>, folder: &str, old: &str, new: &str, is_dir: bool) -> Result<bool, CmdError> {
+    let want = new.to_lowercase();
+    for e in ctx.list(folder)? {
+        if e.name != old
+            && e.name.to_lowercase() == want
+            && !(is_dir && e.kind == EntryKind::Dir && ctx.list(&format!("{folder}/{}", e.name))?.is_empty())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn rename_file(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let page_ref = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&page_ref, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (_, bytes) = read_text(ctx, page)?;
+    let current = rev_of(&bytes);
+    if let Some(want) = p.get("expectedRev").and_then(Value::as_str)
+        && want != current
+    {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since revision {want}", page.path))
+            .with_detail("currentRev", current)
+            .with_detail("path", page.path.as_str()));
+    }
+    // Its id follows its path, which would change: it cannot be written, so it cannot be renamed.
+    if page.unreadable().is_some() {
+        return Err(unreadable(page));
+    }
+    // The same short id; an adopted or hand-named file, which has none, gains one.
+    let token = token_of(&page.path);
+    let short = if page.adopted.is_none() && token.len() >= 8 && id.to_string().to_ascii_lowercase().ends_with(&token) {
+        token
+    } else {
+        short_id(id, &|s| tree.tokens.contains(s))
+    };
+    let folder = page.folder();
+    let old_name = page.path.rsplit('/').next().unwrap_or(&page.path);
+    let new_stem = format!("{}-{short}", slug(page.meta.title.as_deref().unwrap_or("")));
+    let new_name = format!("{new_stem}.md");
+    let new_path = format!("{folder}/{new_name}");
+    if new_path == page.path {
+        return Ok(json!({ "page": id.to_string(), "rev": current, "path": new_path, "updatedLinks": [] }));
+    }
+    let plan = Plan {
+        old_page: page.path.clone(),
+        new_page: new_path.clone(),
+        old_dir: page.children_dir().to_string(),
+        new_dir: format!("{folder}/{new_stem}"),
+    };
+    let old_stem = strip_md(old_name).unwrap_or(old_name);
+    if taken(ctx, folder, old_name, &new_name, false)? {
+        return Err(name_taken(&plan.new_page));
+    }
+    if taken(ctx, folder, old_stem, &new_stem, true)? {
+        return Err(name_taken(&plan.new_dir));
+    }
+    let mut files = vec![page.path.clone()];
+    files.extend(files_below(ctx, &plan.old_dir)?);
+    let deepest = files.iter().filter_map(|f| plan.map(f)).map(|p| folders_of_file(&p)).max().unwrap_or(0);
+    depth_check(deepest, "page")?;
+    let ops = files.len() * 2;
+    if ops > OPS_MAX {
+        return Err(too_many());
+    }
+    let moved = relocate(ctx, &tree, page, &plan, &files, None, ops)?;
+    let mut result = json!({ "page": id.to_string(), "rev": moved.rev, "path": new_path, "updatedLinks": moved.updated_links });
+    add_notices(&mut result, moved.notices);
     Ok(result)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 2] {
+pub(crate) fn specs() -> [CommandSpec; 3] {
     [
         CommandSpec {
             id: "page.list",
@@ -590,6 +713,16 @@ pub(crate) fn specs() -> [CommandSpec; 2] {
             mutates: true,
             enabled,
             run: Handler::Apply(page_move),
+        },
+        CommandSpec {
+            id: "page.renameFile",
+            label: "Rename file to match title",
+            location: "Page › Rename file to match title",
+            shortcut: None,
+            params: ParamsSchema(&RENAME_FILE_FIELDS),
+            mutates: true,
+            enabled,
+            run: Handler::Apply(rename_file),
         },
     ]
 }
