@@ -320,11 +320,9 @@ pub const ROWS: &[Row] = &[
 ];
 
 /// Rows whose commands exist but whose story has not landed: they never count as covered, and the
-/// generated checklist prints the reason. F-PG-10 (order keys after merges) names `page.move`,
-/// which US-L1-02 registered; the merge behaviour is US-L1-19. F-BL-05/08/09 name `block.insert`,
+/// generated checklist prints the reason. F-BL-05/08/09 name `block.insert`,
 /// which US-L1-03 registered for paragraphs and headings only.
 pub const NOT_YET: &[(&str, &str)] = &[
-    ("F-PG-10", "merge behaviour is US-L1-19"),
     ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
     ("F-DB-03", "rows are L2"),
     ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
@@ -397,8 +395,9 @@ mod tests {
         let registry = Registry::builtin();
         assert!(registry.get("page.move").is_some());
         assert!(covered(&registry).contains(&("F-PG-04", true)));
-        assert!(covered(&registry).contains(&("F-PG-10", false)), "order keys after merges is US-L1-19");
-        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-PG-10" && !c.covered));
+        assert!(registry.get("block.insert").is_some());
+        assert!(covered(&registry).contains(&("F-BL-05", false)), "block.insert does not make quotes yet");
+        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-BL-05" && !c.covered));
     }
 
     #[test]
