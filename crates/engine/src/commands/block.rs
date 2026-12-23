@@ -488,7 +488,7 @@ fn blocks_json(open: &Open) -> Vec<Value> {
             let id = n.id.to_string();
             let depth = usize::from(n.depth());
             above.truncate(if n.item().is_some() { depth } else { 0 });
-            let out = match &n.content {
+            match &n.content {
                 Content::Text(TextBlock { kind: TextKind::Paragraph, text }) => json!({ "block": id, "type": "paragraph", "markdown": text }),
                 Content::Text(TextBlock { kind: TextKind::Heading(level), text }) => {
                     json!({ "block": id, "type": "heading", "level": level, "markdown": text })
@@ -507,8 +507,7 @@ fn blocks_json(open: &Open) -> Vec<Value> {
                     above.push(n.id);
                     out
                 }
-            };
-            out
+            }
         })
         .collect()
 }
