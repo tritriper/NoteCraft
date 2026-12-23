@@ -228,3 +228,64 @@ fn text_that_looks_like_a_written_form_is_escaped_in_turn_and_reads_back() {
     assert_eq!(source, "# \\&#32;x");
     assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), Some(TextBlock { kind: TextKind::Heading(1), text: held }));
 }
+
+#[test]
+fn a_long_run_of_backslashes_does_not_overflow_the_stack_on_either_side() {
+    // Writing: up to 1 MiB of text; reading: a file of any size.
+    let text = format!("{}# x", "\\".repeat(400_000));
+    let (source, held) = render_text(TextKind::Paragraph, &text).unwrap();
+    assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), p(&held));
+    let src = format!("{}# x\n", "\\".repeat(1_000_000));
+    let doc = Document::parse(&src);
+    let _ = doc.text_block(0);
+}
+
+#[test]
+fn text_written_like_an_escaped_form_with_more_backslashes_round_trips() {
+    for (text, written) in [("\\&nbsp;", "\\\\&nbsp;"), ("\\\\&nbsp;", "\\\\\\&nbsp;")] {
+        let (source, held) = render_text(TextKind::Paragraph, text).unwrap();
+        assert_eq!((source.as_str(), held.as_str()), (written, text));
+        assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), p(text));
+    }
+    for text in ["\\&#32;x", "\\&#9;x", "\\&#32;", "\\\\&#32;x"] {
+        let (source, held) = render_text(TextKind::Heading(2), text).unwrap();
+        assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), h(2, &held), "{text:?}");
+        assert_eq!(held, text);
+    }
+}
+
+#[test]
+fn a_heading_ending_in_a_hash_then_spaces_round_trips() {
+    for text in ["x # ", "# ", "x #\t", "x ## "] {
+        let (source, held) = render_text(TextKind::Heading(1), text).unwrap();
+        assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), h(1, &held), "{text:?}");
+    }
+}
+
+/// Every text `render_text` accepts reads back as the text it reports; only a carriage return is refused.
+#[test]
+fn generated_texts_that_are_accepted_read_back_the_same() {
+    const PIECES: [&str; 16] = ["\\", "\\\\", "#", "&nbsp;", "&#32;", "&#9;", "1.", "1)", "-", ">", " ", " ", "\n", "a", "\t", "="];
+    let mut seed: u64 = 0x5eed_1234_abcd_ef01;
+    let mut next = move || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as usize
+    };
+    for _ in 0..4000 {
+        let n = next() % 7;
+        let text: String = (0..n).map(|_| PIECES[next() % PIECES.len()]).collect();
+        for kind in [TextKind::Paragraph, TextKind::Heading(1), TextKind::Heading(3)] {
+            match render_text(kind, &text) {
+                Ok((source, held)) => {
+                    let doc = Document::parse(&format!("{source}\n"));
+                    assert_eq!(doc.len(), 1, "{text:?} as {kind:?}: {source:?}");
+                    assert_eq!(doc.text_block(0), Some(TextBlock { kind, text: held }), "{text:?} as {kind:?}: {source:?}");
+                }
+                Err(e) => {
+                    let allowed = matches!(e, TextError::LineBreak | TextError::BlankLine) || text.contains('\r');
+                    assert!(allowed, "{text:?} as {kind:?} refused: {e:?}");
+                }
+            }
+        }
+    }
+}

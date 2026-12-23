@@ -739,7 +739,14 @@ fn every_block_command_takes_expected_rev() {
 
 #[test]
 fn text_that_looks_like_a_written_form_is_escaped_in_turn_and_round_trips() {
-    for (typed, written) in [("&nbsp;", "\\&nbsp;"), ("&#32;x", "\\&#32;x"), ("\\# x", "\\\\# x"), ("1\\. x", "1\\\\. x")] {
+    for (typed, written) in [
+        ("&nbsp;", "\\&nbsp;"),
+        ("&#32;x", "\\&#32;x"),
+        ("\\# x", "\\\\# x"),
+        ("1\\. x", "1\\\\. x"),
+        ("\\&nbsp;", "\\\\&nbsp;"),
+        ("\\\\&nbsp;", "\\\\\\&nbsp;"),
+    ] {
         let mut w = W::new("seed\n");
         let a = w.block(0);
         w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
@@ -747,4 +754,14 @@ fn text_that_looks_like_a_written_form_is_escaped_in_turn_and_round_trips() {
         let mut again = reopen(&w);
         assert_eq!(again.text_of(0), typed);
     }
+}
+
+#[test]
+fn a_long_run_of_backslashes_before_a_block_start_does_not_overflow_the_stack() {
+    let typed = format!("{}# x", "\\".repeat(200_000));
+    let mut w = W::new("seed\n");
+    let a = w.block(0);
+    w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
+    let mut again = reopen(&w);
+    assert_eq!(again.text_of(0), typed);
 }

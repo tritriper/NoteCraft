@@ -54,8 +54,15 @@ impl TextError {
 /// The empty paragraph's written form (file-format §4.5).
 const EMPTY_PARAGRAPH: &str = "&nbsp;";
 
-/// The empty paragraph's marker typed as text, written escaped.
-const ESCAPED_EMPTY: &str = "\\&nbsp;";
+/// Whether the text is the empty paragraph's marker behind any number of backslashes.
+fn is_nbsp_run(t: &str) -> bool {
+    t.trim_start_matches('\\') == EMPTY_PARAGRAPH
+}
+
+/// Whether the text is a character reference of a space or tab behind any number of backslashes.
+fn is_ref_run(t: &str) -> bool {
+    is_ref_lead(t.trim_start_matches('\\'))
+}
 
 /// The text as it is written at the end of a block: as typed (file-format §4.5 and §8).
 fn written_end(text: &str) -> String {
@@ -116,14 +123,14 @@ fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
                 None
             } else if text == EMPTY_PARAGRAPH {
                 Some(TextBlock { kind: TextKind::Paragraph, text: String::new() })
-            } else if text == ESCAPED_EMPTY {
-                Some(TextBlock { kind: TextKind::Paragraph, text: EMPTY_PARAGRAPH.to_string() })
+            } else if let Some(rest) = text.strip_prefix('\\').filter(|r| is_nbsp_run(r)) {
+                Some(TextBlock { kind: TextKind::Paragraph, text: rest.to_string() })
             } else {
                 Some(TextBlock { kind: TextKind::Paragraph, text: unescape_lines(&text) })
             }
         }
         BlockKind::Heading => read_heading(src).map(|mut h| {
-            h.text = match h.text.strip_prefix('\\').filter(|r| is_ref_lead(r)) {
+            h.text = match h.text.strip_prefix('\\').filter(|r| is_ref_run(r)) {
                 Some(r) => r.to_string(),
                 None => unref_lead(&h.text),
             };
@@ -203,8 +210,15 @@ fn needs_escape(line: &str, i: usize) -> bool {
         return true;
     }
     // Text that looks like an escape written by us (`\# x`, `1\. x`) is escaped in turn.
-    if let Some(rest) = line.strip_prefix('\\') {
-        if needs_escape(rest, i) {
+    // A loop, not a recursion: the run of backslashes is as long as the input.
+    let rest = line.trim_start_matches('\\');
+    if rest.len() != line.len() {
+        if rest.starts_with([' ', '\t']) || is_ref_lead(rest) || number_backslashes(rest).is_some_and(|(_, n)| n > 0) {
+            return true;
+        }
+        if rest.chars().next().is_some_and(|c| c.is_ascii_punctuation() || c.is_ascii_digit())
+            && !if i == 0 { reads_plain(rest) } else { reads_plain(&format!("x\n{rest}")) }
+        {
             return true;
         }
     } else if number_backslashes(line).is_some_and(|(_, n)| n > 0) {
@@ -256,8 +270,8 @@ fn unescape_lines(text: &str) -> String {
 }
 
 fn escape_lines(text: &str) -> Option<String> {
-    if text == EMPTY_PARAGRAPH {
-        return Some(ESCAPED_EMPTY.to_string());
+    if is_nbsp_run(text) {
+        return Some(format!("\\{text}"));
     }
     let mut out = Vec::new();
     for (i, l) in text.split('\n').enumerate() {
@@ -289,12 +303,14 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
             // (written, held): the model text is kept, but a trailing `#` is escaped in both.
             let mut tries = vec![(text.to_string(), text.to_string())];
             tries.extend(lead_fixed(text).map(|w| (w, text.to_string())));
-            if is_ref_lead(text) {
+            if is_ref_run(text) {
                 tries.push((format!("\\{text}"), text.to_string()));
             }
             for (w, h) in tries.clone() {
-                if let (Some(wc), Some(hc)) = (w.strip_suffix('#'), h.strip_suffix('#')) {
-                    tries.push((format!("{wc}\\#"), format!("{hc}\\#")));
+                let (wb, hb) = (w.trim_end_matches([' ', '\t']), h.trim_end_matches([' ', '\t']));
+                if let (Some(wc), Some(hc)) = (wb.strip_suffix('#'), hb.strip_suffix('#')) {
+                    let (wt, ht) = (w.get(wb.len()..).unwrap_or(""), h.get(hb.len()..).unwrap_or(""));
+                    tries.push((format!("{wc}\\#{wt}"), format!("{hc}\\#{ht}")));
                 }
             }
             for (t, held) in tries {
