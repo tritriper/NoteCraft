@@ -26,9 +26,24 @@ const MARKDOWN_MAX: usize = 1 << 20;
 
 static PAGE_GET_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
-    Field { name: "format", kind: Kind::Enum(&["markdown", "blocks", "outline"]), required: false, description: "markdown (default), blocks or outline (headings only)" },
-    Field { name: "section", kind: Kind::String { max_len: HEADING_MAX }, required: false, description: "only the section under the heading with this text" },
-    Field { name: "headingIndex", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: false, description: "only the section under this heading, counted from 0" },
+    Field {
+        name: "format",
+        kind: Kind::Enum(&["markdown", "blocks", "outline"]),
+        required: false,
+        description: "markdown (default), blocks or outline (headings only)",
+    },
+    Field {
+        name: "section",
+        kind: Kind::String { max_len: HEADING_MAX },
+        required: false,
+        description: "only the section under the heading with this text",
+    },
+    Field {
+        name: "headingIndex",
+        kind: Kind::Integer { min: 0, max: 1 << 40 },
+        required: false,
+        description: "only the section under this heading, counted from 0",
+    },
 ];
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },

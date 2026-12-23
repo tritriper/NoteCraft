@@ -130,7 +130,7 @@ impl Client {
         id
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.start(method, params);
         let reply = self.recv();
         assert_eq!(reply["id"], json!(id), "{reply}");

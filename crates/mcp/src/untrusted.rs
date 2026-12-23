@@ -8,8 +8,7 @@ use notecraft_model::Id;
 use serde_json::Value;
 
 /// The result fields whose strings come from files: what people and other programs wrote.
-const TEXT_FIELDS: [&str; 12] =
-    ["breadcrumb", "created", "heading", "icon", "markdown", "name", "order", "path", "paths", "snippet", "text", "title"];
+const TEXT_FIELDS: [&str; 11] = ["breadcrumb", "created", "heading", "icon", "markdown", "order", "path", "paths", "snippet", "text", "title"];
 /// The fields under which every string is such text.
 const TEXT_TREES: [&str; 2] = ["holder", "values"];
 
@@ -83,9 +82,11 @@ fn walk(value: &Value, id: &str, field: Option<&str>, out: &mut Vec<Piece>) {
             let id = own.as_deref().unwrap_or(id);
             let tree = field.filter(|f| TEXT_TREES.contains(f));
             for (key, v) in map {
-                // A notice's message may quote a file name.
+                // A notice's message may quote a file name. A `name` is file text in a workspace
+                // (its manifest), and not in an actor.
                 let text = TEXT_FIELDS.contains(&key.as_str())
                     || TEXT_TREES.contains(&key.as_str())
+                    || (key == "name" && map.contains_key("workspace"))
                     || (key == "notices" || (field == Some("notices") && key == "message"));
                 let below = if tree.is_some() { tree } else { text.then_some(key.as_str()) };
                 walk(v, id, below, out);

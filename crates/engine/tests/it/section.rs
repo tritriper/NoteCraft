@@ -60,7 +60,7 @@ fn the_splice_keeps_the_blank_lines_and_line_endings_around_the_section() {
     check("## A\n\nold\n\n## B\n", "A", "", "## A\n\n## B\n");
     check("## A\r\n\r\nold\r\n\r\n## B\r\n", "A", "one\ntwo", "## A\r\n\r\none\r\ntwo\r\n\r\n## B\r\n");
     // A replacement that ends in a paragraph must not join a setext heading that follows at once.
-    check("## A\n\n- old\nB\n---\nb\n", "A", "new", "## A\n\nnew\n\nB\n---\nb\n");
+    check("## A\n\n```\nold\n```\nB\n---\nb\n", "A", "new", "## A\n\nnew\n\nB\n---\nb\n");
     // A lower heading belongs to the section; a higher one ends it.
     check("## A\n\n### a\n\n# Top\n", "A", "x", "## A\n\nx\n\n# Top\n");
     // A heading of another level is content: the section's heading stays.

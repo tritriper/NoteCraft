@@ -46,12 +46,7 @@ static REPLACE_FIELDS: [Field; 6] = [
         required: false,
         description: "refuse when the page changed since this revision",
     },
-    Field {
-        name: "createIfMissing",
-        kind: Kind::Bool,
-        required: false,
-        description: "not supported yet: a heading that is missing is not created",
-    },
+    Field { name: "createIfMissing", kind: Kind::Bool, required: false, description: "not supported yet: a heading that is missing is not created" },
 ];
 
 /// One section of a file text.
@@ -157,7 +152,9 @@ fn shaped(markdown: &str, eol: &str) -> String {
 /// the old text.
 fn splice(text: &str, list: &[Section], i: usize, markdown: &str) -> Result<(String, Range<usize>), CmdError> {
     let Some(s) = list.get(i) else { return Err(CmdError::internal()) };
-    let crlf = text.contains("\r\n") && !text.replace("\r\n", "").contains('\n');
+    let head = text.get(s.heading.span.clone()).unwrap_or("");
+    // The line ending of the heading; a heading at the very end has none, so the file's.
+    let crlf = head.ends_with("\r\n") || (!head.ends_with('\n') && text.contains("\r\n"));
     let eol = if crlf { "\r\n" } else { "\n" };
     let body = shaped(markdown, eol);
     let head_end = s.heading.span.end;
@@ -215,7 +212,8 @@ fn keeps(new: &[Heading], old: &[Section], i: usize, whole: bool, limit: usize, 
     let head_ok = old.iter().take(before).enumerate().all(|(k, o)| new.get(k).is_some_and(|n| same(n, &o.heading, o.heading.span.start)));
     let rest: Vec<&Section> = old.iter().filter(|o| o.heading.span.start >= limit).collect();
     let Some(from) = new.len().checked_sub(rest.len()) else { return false };
-    let rest_ok = from >= before && rest.iter().zip(new.iter().skip(from)).all(|(o, n)| same(n, &o.heading, new_limit + (o.heading.span.start - limit)));
+    let rest_ok =
+        from >= before && rest.iter().zip(new.iter().skip(from)).all(|(o, n)| same(n, &o.heading, new_limit + (o.heading.span.start - limit)));
     head_ok && rest_ok
 }
 
