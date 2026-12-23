@@ -29,6 +29,11 @@ pub struct Metrics {
     pub body_size: f32,
     pub heading_size: f32,
     pub caption_size: f32,
+    /// Sizes of headings 1 to 3 and of source text (type roles display, heading, title, mono).
+    pub h1_size: f32,
+    pub h2_size: f32,
+    pub h3_size: f32,
+    pub mono_size: f32,
     pub focus_width: f32,
     pub control_height: f32,
 }
@@ -50,6 +55,10 @@ impl Metrics {
         body_size: 13.0,
         heading_size: 18.0,
         caption_size: 11.0,
+        h1_size: 24.0,
+        h2_size: 18.0,
+        h3_size: 15.0,
+        mono_size: 12.0,
         focus_width: 2.0,
         control_height: 24.0,
     };
@@ -74,6 +83,10 @@ impl Metrics {
             body_size: t.typography.body.size,
             heading_size: t.typography.heading.size,
             caption_size: t.typography.caption.size,
+            h1_size: t.typography.display.size,
+            h2_size: t.typography.heading.size,
+            h3_size: t.typography.title.size,
+            mono_size: t.typography.mono.size,
             focus_width: t.stroke.focus,
             control_height: control,
         }

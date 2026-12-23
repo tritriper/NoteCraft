@@ -1,0 +1,582 @@
+//! The block editor (US-L1-03, SPEC §5.1.4): each block of the open page is its own widget. Keys
+//! and clicks only ever run commands (`select.set`, `text.*`, `block.*`); the caret drawn is the
+//! session's selection, read back after every command (rule 14).
+
+use egui::accesskit::Role;
+use egui::text::CCursor;
+use egui::{
+    Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+};
+use notecraft_engine::{Actor, cluster_end, cluster_start};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+use crate::app::{Body, NotecraftApp, tr};
+
+/// What a block of the open page is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BlockType {
+    Paragraph,
+    Heading(u8),
+    /// Kept as it is written; shown as source and never changed.
+    Raw,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Block {
+    pub id: String,
+    pub kind: BlockType,
+    pub text: String,
+}
+
+impl Block {
+    /// The blocks of a `page.get` result in `blocks` format. An unknown type is shown raw.
+    pub(crate) fn list(page: &Value) -> Vec<Block> {
+        let text = |b: &Value, key: &str| b.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+        page.get("blocks")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|b| {
+                        let kind = match b.get("type").and_then(Value::as_str) {
+                            Some("paragraph") => BlockType::Paragraph,
+                            Some("heading") => BlockType::Heading(b.get("level").and_then(Value::as_u64).map_or(1, |l| l.clamp(1, 3) as u8)),
+                            _ => BlockType::Raw,
+                        };
+                        Block { id: text(b, "block"), kind, text: text(b, "markdown") }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// What the window remembers between frames about editing. The caret itself is the session's.
+#[derive(Debug, Default)]
+pub(crate) struct EditorState {
+    /// The block (by position) that has keyboard focus. The position after the last block is the
+    /// empty line where a new paragraph starts.
+    focused: Option<usize>,
+    /// The session caret as of the last frame, so a command run elsewhere moves the focus.
+    seen: Option<(usize, usize, usize)>,
+    /// Width the block text was last wrapped at (for up and down).
+    wrap: f32,
+}
+
+/// Where a block is drawn.
+struct Placed {
+    rect: Rect,
+    origin: Pos2,
+    galley: Arc<Galley>,
+}
+
+/// What a block shows besides its text.
+struct Shown {
+    /// The selection to draw, in the block with the caret.
+    selection: Option<(usize, usize)>,
+    focused: bool,
+    /// The caret moved since the last frame: scroll to it.
+    moved: bool,
+}
+
+/// The id of block `n` of `page`.
+pub(crate) fn block_widget(page: &str, n: usize) -> Id {
+    Id::unique(("nc-block", page, n))
+}
+
+/// A key or text the focused block takes.
+enum Input {
+    Text(String),
+    Key(Key, Modifiers),
+    /// Something the editor does not do yet, and what to tell the person.
+    NotYet(&'static str),
+}
+
+fn takes_key(key: Key, mods: Modifiers) -> bool {
+    match key {
+        Key::Enter | Key::Backspace | Key::Delete | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => true,
+        // Space would also count as a click on the block; its text arrives as text.
+        Key::Home | Key::End | Key::Escape | Key::Space => true,
+        Key::Num1 | Key::Num2 | Key::Num3 => mods.command && mods.alt,
+        _ => false,
+    }
+}
+
+/// Removes from the frame's events those the editor handles, in order.
+fn take_input(ui: &Ui) -> Vec<Input> {
+    let mut out = Vec::new();
+    ui.input_mut(|i| {
+        i.events.retain(|e| match e {
+            Event::Copy | Event::Cut => {
+                out.push(Input::NotYet("Copying and cutting blocks is not available yet."));
+                false
+            }
+            Event::Paste(t) if t.trim_end_matches(['\r', '\n']).contains(['\r', '\n']) => {
+                out.push(Input::NotYet("Pasting several lines is not available yet."));
+                false
+            }
+            Event::Paste(t) => {
+                out.push(Input::Text(t.trim_end_matches(['\r', '\n']).to_owned()));
+                false
+            }
+            Event::Text(t) | Event::Ime(ImeEvent::Commit(t)) => {
+                out.push(Input::Text(t.clone()));
+                false
+            }
+            Event::Key { key, pressed: true, modifiers, .. } if takes_key(*key, *modifiers) => {
+                out.push(Input::Key(*key, *modifiers));
+                false
+            }
+            _ => true,
+        });
+    });
+    out
+}
+
+/// How a block is drawn: its font, and the text laid out at a width.
+fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
+    let m = app.metrics;
+    let font = match block.map(|b| b.kind) {
+        Some(BlockType::Heading(1)) => FontId::proportional(m.h1_size),
+        Some(BlockType::Heading(2)) => FontId::proportional(m.h2_size),
+        Some(BlockType::Heading(_)) => FontId::proportional(m.h3_size),
+        Some(BlockType::Raw) => FontId::new(m.mono_size, FontFamily::Monospace),
+        _ => FontId::proportional(m.body_size),
+    };
+    let token =
+        if block.is_some_and(|b| b.kind == BlockType::Raw) { craft_theme::ColorToken::TextMuted } else { craft_theme::ColorToken::TextNormal };
+    let colour = app.colour(token, ui.visuals().text_color());
+    ui.painter().layout(block.map_or_else(String::new, |b| b.text.clone()), font, colour, wrap.max(1.0))
+}
+
+impl NotecraftApp {
+    /// The open page's id and blocks, when its text can be shown.
+    fn blocks(&self) -> Option<(&str, &[Block])> {
+        let page = self.page.as_ref()?;
+        match &page.body {
+            Body::Blocks(b) => Some((page.id.as_str(), b.as_slice())),
+            Body::Missing(_) => None,
+        }
+    }
+
+    /// Whether the window can edit page text: a writable workspace and the text commands.
+    pub(crate) fn can_edit(&self) -> bool {
+        self.workspace.as_ref().is_some_and(|w| !w.read_only)
+            && ["page.get", "select.set", "text.insert", "text.delete", "text.splitBlock", "block.insert", "block.turnInto"]
+                .iter()
+                .all(|id| self.registry.get(id).is_some())
+    }
+
+    /// Whether an empty line follows the last block, to start a paragraph on.
+    fn new_line(&self) -> bool {
+        self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(|l| l.kind == BlockType::Raw))
+    }
+
+    fn editable_at(&self, n: usize) -> bool {
+        let Some((_, blocks)) = self.blocks() else { return false };
+        match blocks.get(n) {
+            Some(b) => b.kind != BlockType::Raw,
+            None => n == blocks.len() && self.new_line(),
+        }
+    }
+
+    /// The session's selection as (position, from, to), when it lies in a block of the open page.
+    fn caret(&self) -> Option<(usize, usize, usize)> {
+        let (page, blocks) = self.blocks()?;
+        let sel = self.session.selection()?;
+        if sel.page.to_string() != page {
+            return None;
+        }
+        let block = sel.block.to_string();
+        let n = blocks.iter().position(|b| b.id == block)?;
+        let len = blocks.get(n)?.text.chars().count();
+        Some((n, sel.from.min(len), sel.to.min(len)))
+    }
+
+    /// The block to give focus when the editor is entered: the caret's, else the first editable.
+    pub(crate) fn entry_block(&self) -> Option<usize> {
+        let (_, blocks) = self.blocks()?;
+        if !self.can_edit() {
+            return None;
+        }
+        self.caret().map(|c| c.0).or_else(|| (0..=blocks.len()).find(|n| self.editable_at(*n)))
+    }
+
+    /// The widget that stands for the page in the focus ring: the caret's block, if there is one.
+    pub(crate) fn caret_widget(&self) -> Option<Id> {
+        let (page, _) = self.blocks()?;
+        let n = self.caret().filter(|_| self.can_edit())?.0;
+        Some(block_widget(page, n))
+    }
+
+    pub(crate) fn is_block_widget(&self, id: Id) -> bool {
+        self.blocks().is_some_and(|(page, blocks)| (0..=blocks.len()).any(|n| block_widget(page, n) == id))
+    }
+
+    fn select(&mut self, n: usize, from: usize, to: usize) -> bool {
+        let Some((page, blocks)) = self.blocks() else { return false };
+        let Some(block) = blocks.get(n) else { return false };
+        let params = json!({ "page": page, "block": block.id, "from": from, "to": to });
+        self.run_command("select.set", &params).is_ok()
+    }
+
+    fn select_end(&mut self, n: usize) -> bool {
+        let len = self.blocks().and_then(|(_, b)| b.get(n)).map_or(0, |b| b.text.chars().count());
+        self.editable_at(n) && self.select(n, len, len)
+    }
+
+    /// Makes block `n` the focused one and, when the caret is elsewhere, puts it at its end.
+    fn enter_block(&mut self, n: usize) {
+        self.editor.focused = Some(n);
+        if self.caret().is_none_or(|c| c.0 != n) {
+            self.select_end(n);
+        }
+    }
+
+    /// Appends an empty paragraph (the empty line becomes a block) and puts the caret in it.
+    fn start_paragraph(&mut self) -> bool {
+        let Some((page, _)) = self.blocks() else { return false };
+        let params = json!({ "page": page, "type": "paragraph" });
+        let Ok(made) = self.run_command("block.insert", &params) else { return false };
+        let id = made.get("block").and_then(Value::as_str);
+        let Some(n) = self.blocks().and_then(|(_, b)| b.iter().position(|x| Some(x.id.as_str()) == id)) else { return false };
+        self.editor.focused = Some(n);
+        self.select(n, 0, 0)
+    }
+
+    /// Before the blocks are drawn: follow a caret that moved, take the keys of the focused block,
+    /// and return the block that must be given focus.
+    pub(crate) fn editor_input(&mut self, ui: &mut Ui, page_region: Id) -> Option<usize> {
+        if self.preview || self.palette.is_some() || !self.can_edit() {
+            return None;
+        }
+        let (page, count) = self.blocks().map(|(p, b)| (p.to_owned(), b.len()))?;
+        let Some(now) = ui.memory(|m| m.focused()) else {
+            self.editor.focused = None;
+            return None;
+        };
+        let before = self.editor.focused;
+        if now == page_region {
+            self.editor.focused = None;
+            // From the page itself, Enter goes into the text.
+            let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            let n = self.entry_block().filter(|_| enter)?;
+            self.enter_block(n);
+            ui.ctx().request_repaint();
+            return Some(n);
+        }
+        let known = before.filter(|n| block_widget(&page, *n) == now);
+        let Some(mut n) = known.or_else(|| (0..=count).find(|n| block_widget(&page, *n) == now)) else {
+            self.editor.focused = None;
+            return None;
+        };
+        let mut moved = false;
+        if known.is_none() {
+            // Focus arrived here (Tab, a screen reader): the caret follows it.
+            self.enter_block(n);
+        } else if let Some(caret) = self.caret()
+            && Some(caret) != self.editor.seen
+            && caret.0 != n
+        {
+            // A command run elsewhere (undo, the palette, the control channel) moved the caret.
+            n = caret.0;
+            self.editor.focused = Some(n);
+            moved = true;
+        }
+        for input in take_input(ui) {
+            if !self.edit_key(ui, input) {
+                ui.memory_mut(|m| m.request_focus(page_region));
+                self.editor.focused = None;
+                ui.ctx().request_repaint();
+                return None;
+            }
+            moved = true;
+        }
+        if moved {
+            ui.ctx().request_repaint();
+        }
+        // Ask for focus only to move it: asking every frame would take Shift+Tab back.
+        self.editor.focused.filter(|n| block_widget(&page, *n) != now)
+    }
+
+    /// One key or text in the focused block. `false` leaves the editor.
+    fn edit_key(&mut self, ui: &Ui, input: Input) -> bool {
+        let Some(n) = self.editor.focused else { return true };
+        let not_yet = match input {
+            Input::NotYet(why) => Some(why),
+            Input::Key(Key::Enter, mods) if mods.shift => Some("A line break inside a block is not available yet."),
+            _ => None,
+        };
+        if let Some(why) = not_yet {
+            self.status = tr(why).to_owned();
+            return true;
+        }
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        let virtual_line = n >= count;
+        // The caret of this block; a session without one (a reload, an undo) gets it back first.
+        if !virtual_line && self.caret().is_none_or(|c| c.0 != n) && !self.select_end(n) {
+            return !matches!(input, Input::Key(Key::Escape, _));
+        }
+        match input {
+            Input::Text(text) => {
+                if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
+                    let _ = self.run_command("text.insert", &json!({ "text": text }));
+                }
+            }
+            Input::Key(Key::Escape, _) => return false,
+            Input::Key(Key::Enter, mods) => {
+                if mods.is_none() {
+                    if virtual_line {
+                        self.start_paragraph();
+                    } else {
+                        let _ = self.run_command("text.splitBlock", &json!({}));
+                    }
+                }
+            }
+            Input::Key(key @ (Key::Backspace | Key::Delete), mods) => {
+                if virtual_line {
+                    if key == Key::Backspace {
+                        self.step_to(n, false);
+                    }
+                } else {
+                    let direction = if key == Key::Backspace { "backward" } else { "forward" };
+                    let unit = if mods.command || mods.alt { "word" } else { "char" };
+                    let _ = self.run_command("text.delete", &json!({ "direction": direction, "unit": unit }));
+                }
+            }
+            Input::Key(Key::Num1, _) => self.turn_into_heading(n, 1),
+            Input::Key(Key::Num2, _) => self.turn_into_heading(n, 2),
+            Input::Key(Key::Num3, _) => self.turn_into_heading(n, 3),
+            Input::Key(Key::Space, _) | Input::NotYet(_) => {}
+            Input::Key(key, mods) => self.move_caret(ui, n, key, mods),
+        }
+        // The caret says where the focus is now, unless the focus is on the empty line.
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        if let Some((at, ..)) = self.caret()
+            && self.editor.focused.is_some_and(|f| f < count)
+        {
+            self.editor.focused = Some(at);
+        }
+        true
+    }
+
+    fn turn_into_heading(&mut self, n: usize, level: u8) {
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        if n >= count && !self.start_paragraph() {
+            return;
+        }
+        let Some((page, block)) = self.blocks().and_then(|(p, b)| Some((p.to_owned(), b.get(self.editor.focused?)?.id.clone()))) else { return };
+        let _ = self.run_command("block.turnInto", &json!({ "page": page, "block": block, "type": "heading", "level": level }));
+    }
+
+    /// The nearest editable block before (`forward` false) or after `n`.
+    fn neighbour(&self, n: usize, forward: bool) -> Option<usize> {
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        if forward { (n + 1..=count).find(|i| self.editable_at(*i)) } else { (0..n).rev().find(|i| self.editable_at(*i)) }
+    }
+
+    /// Moves into the neighbouring block, the caret at the end nearest to `n`.
+    fn step_to(&mut self, n: usize, forward: bool) {
+        let Some(to) = self.neighbour(n, forward) else { return };
+        self.editor.focused = Some(to);
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        if to < count {
+            if forward {
+                self.select(to, 0, 0);
+            } else {
+                self.select_end(to);
+            }
+        }
+    }
+
+    /// Arrows, Home and End.
+    fn move_caret(&mut self, ui: &Ui, n: usize, key: Key, mods: Modifiers) {
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        if n >= count {
+            if matches!(key, Key::ArrowUp | Key::ArrowLeft) {
+                self.step_to(n, false);
+            }
+            return;
+        }
+        let Some((_, from, to)) = self.caret() else { return };
+        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
+        let chars: Vec<char> = block.text.chars().collect();
+        let galley = layout(self, ui, Some(&block), self.editor.wrap);
+        let here = CCursor::new(to);
+        let line = galley.pos_from_cursor(here);
+        let whole = mods.command;
+        let at = match key {
+            Key::ArrowLeft if from < to => from,
+            Key::ArrowRight if from < to => to,
+            Key::ArrowLeft if to == 0 => return self.step_to(n, false),
+            Key::ArrowRight if to >= chars.len() => return self.step_to(n, true),
+            Key::ArrowLeft => cluster_start(&chars, to),
+            Key::ArrowRight => cluster_end(&chars, to),
+            Key::Home if whole => 0,
+            Key::End if whole => chars.len(),
+            Key::Home => galley.cursor_begin_of_row(&here).index.0,
+            Key::End => galley.cursor_end_of_row(&here).index.0,
+            Key::ArrowUp | Key::ArrowDown => {
+                let down = key == Key::ArrowDown;
+                let edge = galley.pos_from_cursor(CCursor::new(if down { chars.len() } else { 0 }));
+                let outer_row = if down { line.min.y >= edge.min.y - 0.5 } else { line.min.y <= edge.min.y + 0.5 };
+                if !outer_row {
+                    let y = if down { line.max.y + line.height() / 2.0 } else { line.min.y - line.height() / 2.0 };
+                    galley.cursor_from_pos(vec2(line.min.x, y)).index.0
+                } else if let Some(other) = self.neighbour(n, down) {
+                    return self.enter_at_column(ui, other, line.min.x, down);
+                } else if down {
+                    chars.len()
+                } else {
+                    0
+                }
+            }
+            _ => return,
+        };
+        self.select(n, at, at);
+    }
+
+    /// The caret goes to block `n`'s first (`down`) or last row, under the column `x`.
+    fn enter_at_column(&mut self, ui: &Ui, n: usize, x: f32, down: bool) {
+        self.editor.focused = Some(n);
+        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
+        let galley = layout(self, ui, Some(&block), self.editor.wrap);
+        let row = galley.pos_from_cursor(CCursor::new(if down { 0 } else { block.text.chars().count() }));
+        let at = galley.cursor_from_pos(vec2(x, row.center().y)).index.0;
+        self.select(n, at, at);
+    }
+
+    /// The open page's blocks, one widget each. `focus` is the block that must have focus.
+    pub(crate) fn blocks_ui(&mut self, ui: &mut Ui, focus: Option<usize>) {
+        let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b.to_vec())) else { return };
+        let m = self.metrics;
+        let editable = self.can_edit();
+        let caret = self.caret();
+        let roving = focus.or(self.editor.focused).or_else(|| self.entry_block());
+        let extra = usize::from(self.new_line());
+        let wrap = (ui.available_width() - 2.0 * m.gap).max(1.0);
+        self.editor.wrap = wrap;
+        let mut clicked: Option<(usize, Option<usize>)> = None;
+        for n in 0..blocks.len() + extra {
+            let block = blocks.get(n);
+            let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
+            let galley = layout(self, ui, block, wrap);
+            let height = galley.size().y.max(m.row_height - m.gap) + m.gap;
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+            let id = block_widget(&page, n);
+            let mut sense = if editable && !raw { Sense::CLICK } else { Sense::hover() };
+            if roving == Some(n) {
+                sense |= Sense::FOCUSABLE;
+            }
+            let resp = ui.interact(rect, id, sense);
+            let origin = rect.min + vec2(m.gap, m.gap / 2.0);
+            self.describe_block(ui, &resp, block, editable && !raw);
+            if focus == Some(n) {
+                ui.memory_mut(|mem| mem.request_focus(id));
+            }
+            let focused = ui.memory(|mem| mem.has_focus(id));
+            if focused {
+                // Arrows and Escape are the editor's; Tab still leaves the block.
+                let filter = EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: true };
+                ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
+            }
+            if resp.clicked() {
+                let at = block.and(resp.interact_pointer_pos()).map(|p| galley.cursor_from_pos(p - origin).index.0);
+                clicked = Some((n, at));
+            }
+            let selection = caret.filter(|c| c.0 == n && focused).map(|c| (c.1, c.2));
+            let moved = caret != self.editor.seen;
+            self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
+        }
+        self.editor.seen = caret;
+        if let Some((n, at)) = clicked {
+            self.editor.focused = Some(n);
+            match at {
+                Some(at) => {
+                    self.select(n, at, at);
+                }
+                None => {
+                    self.select_end(n);
+                }
+            }
+            ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Role, name, text and whether the block can be edited (rule 21); raw blocks say why not.
+    fn describe_block(&self, ui: &Ui, resp: &egui::Response, block: Option<&Block>, editable: bool) {
+        let (role, level, name, text) = match block {
+            Some(Block { kind: BlockType::Heading(level), text, .. }) => (Role::Heading, Some(*level), tr("Empty heading"), text.as_str()),
+            Some(Block { kind: BlockType::Raw, text, .. }) => (Role::Code, None, tr("Raw block"), text.as_str()),
+            Some(Block { text, .. }) => (Role::Paragraph, None, tr("Empty paragraph"), text.as_str()),
+            None => (Role::Paragraph, None, tr("New paragraph"), ""),
+        };
+        let name = if text.is_empty() { name } else { text };
+        resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
+        let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
+        let why = tr("This block is shown as its source text and cannot be edited yet.");
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.set_role(role);
+            node.set_label(name);
+            node.set_value(text);
+            if let Some(level) = level {
+                node.set_level(usize::from(level));
+            }
+            // Assistive technology layers report every paragraph and heading as not editable,
+            // whatever the read-only flag says, so editability is also said in words.
+            if editable {
+                node.set_description(tr("Editable text"));
+            } else {
+                node.set_read_only();
+                node.set_description(if raw { why } else { tr("Read-only text") });
+            }
+        });
+        if raw {
+            resp.clone().on_hover_text(why);
+        }
+    }
+
+    fn paint_block(&self, ui: &mut Ui, at: Placed, block: Option<&Block>, state: Shown) {
+        let Placed { rect, origin, mut galley } = at;
+        let Shown { selection, focused, moved } = state;
+        use craft_theme::ColorToken as C;
+        let m = self.metrics;
+        let text = self.colour(C::TextNormal, ui.visuals().text_color());
+        if block.is_some_and(|b| b.kind == BlockType::Raw) {
+            ui.painter().rect_filled(rect, m.radius, self.colour(C::SurfacePanel, ui.visuals().panel_fill));
+        }
+        if focused {
+            let line = self.colour(C::LineFocus, ui.visuals().selection.stroke.color);
+            ui.painter().rect_stroke(rect, m.radius, Stroke::new(m.stroke_thin, line), StrokeKind::Inside);
+        }
+        let caret = selection.map(|(_, to)| galley.pos_from_cursor(CCursor::new(to)).translate(origin.to_vec2()));
+        if let Some((from, to)) = selection.filter(|(a, b)| a < b) {
+            let range = egui::text_selection::CCursorRange::two(CCursor::new(from), CCursor::new(to));
+            egui::text_selection::visuals::paint_text_selection(&mut galley, ui.visuals(), &range, None);
+        }
+        if block.is_none() {
+            let muted = self.colour(C::TextMuted, text);
+            let hint = pos2(origin.x + m.gap, rect.center().y);
+            ui.painter().text(hint, egui::Align2::LEFT_CENTER, tr("New paragraph"), FontId::proportional(m.body_size), muted);
+        }
+        ui.painter().galley(origin, galley, text);
+        if let Some(caret) = caret {
+            ui.painter().line_segment([caret.left_top(), caret.left_bottom()], Stroke::new(m.focus_width, text));
+            if moved {
+                ui.scroll_to_rect(caret, None);
+            }
+        }
+    }
+
+    /// The text of the open page as the engine has it now.
+    pub(crate) fn load_body(&mut self, id: &str) -> Body {
+        if self.registry.get("page.get").is_none() {
+            return Body::Missing(tr("The page text cannot be shown yet: reading a page arrives with a later version.").to_owned());
+        }
+        match self.session.run("page.get", &json!({ "page": id, "format": "blocks" }), &Actor::app()) {
+            Ok(v) => Body::Blocks(Block::list(&v)),
+            Err(e) => Body::Missing(e.message),
+        }
+    }
+}

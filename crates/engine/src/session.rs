@@ -93,7 +93,7 @@ impl Session {
         &self.edit
     }
 
-    pub(crate) fn selection(&self) -> Option<Selection> {
+    pub fn selection(&self) -> Option<Selection> {
         self.edit.borrow().selection
     }
 
@@ -293,6 +293,7 @@ impl Session {
         let _guard = if spec.mutates { self.locked()? } else { None };
         let empty = Map::new();
         let map = params.as_object().unwrap_or(&empty);
+        let selected_before = self.edit.borrow().selection;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = Ctx::new(self, actor.clone());
             let value = handler(&mut ctx, map)?;
@@ -304,7 +305,8 @@ impl Session {
             Err(_) => return Err(CmdError::internal()),
         };
         let changes = self.commit(id, actor, staged)?;
-        let step = Step { command: id.to_string(), actor: actor.clone(), changes };
+        let selection = (selected_before, self.edit.borrow().selection);
+        let step = Step { command: id.to_string(), actor: actor.clone(), changes, selection };
         match typing {
             Some(t) => self.record_typing(step, t, mid),
             None => self.history.push(step),
@@ -324,8 +326,11 @@ impl Session {
             if let Some((c, bytes)) = one {
                 let first = Change { path: c.path.clone(), before: c.before.clone(), after: Some(bytes.clone()) };
                 let second = Change { path: c.path, before: Some(bytes), after: c.after };
-                merge(&mut self.history, Step { command: step.command.clone(), actor: step.actor.clone(), changes: vec![first] }, t.merge);
-                self.history.push(Step { command: step.command, actor: step.actor, changes: vec![second] });
+                let (before, after) = step.selection;
+                let typed = after.map(|s| Selection { from: t.typed_to, to: t.typed_to, ..s });
+                let typing = Step { command: step.command.clone(), actor: step.actor.clone(), changes: vec![first], selection: (before, typed) };
+                merge(&mut self.history, typing, t.merge);
+                self.history.push(Step { command: step.command, actor: step.actor, changes: vec![second], selection: (typed, after) });
             } else {
                 self.history.push(step);
             }
@@ -390,7 +395,8 @@ impl Session {
             }
         };
         if !changes.is_empty() {
-            self.history.push(Step { command: "batch".to_string(), actor: actor.clone(), changes });
+            let selection = (snapshot.selection, self.edit.borrow().selection);
+            self.history.push(Step { command: "batch".to_string(), actor: actor.clone(), changes, selection });
         }
         Ok(staging.results)
     }
@@ -523,7 +529,15 @@ impl Session {
             step.changes.iter().map(|c| (c.path.clone(), target(c))).collect()
         };
         let command = step.command.clone();
+        let (before, after) = step.selection;
         self.commit(if undo { "edit.undo" } else { "edit.redo" }, actor, ops)?;
+        // A step that moved the caret gives it back; any other leaves it where it is.
+        if before != after {
+            let back = if undo { before } else { after };
+            if back.is_some() {
+                self.edit.borrow_mut().selection = back;
+            }
+        }
         if undo {
             self.history.undone();
             Ok(json!({ "undone": command }))

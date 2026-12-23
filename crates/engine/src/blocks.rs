@@ -32,9 +32,10 @@ impl BlockTable {
 }
 
 /// The session's selection: a caret when `from == to`. Offsets are characters of the block's
-/// inline Markdown source text.
+/// inline Markdown source text. A window reads it (`Session::selection`) to draw the caret; only
+/// commands change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub struct Selection {
     pub page: Id,
     pub block: Id,
     pub from: usize,
@@ -72,6 +73,8 @@ pub(crate) struct Typing {
     /// Characters in the step, this one included.
     pub chars: usize,
     pub caret: usize,
+    /// Where the caret stood after the typed characters, before a shortcut converted the block.
+    pub typed_to: usize,
     /// The command also converted the block (a Markdown shortcut): the conversion is a step of
     /// its own and typing does not continue.
     pub converted: bool,
@@ -91,7 +94,7 @@ fn extends(c: char) -> bool {
 
 /// Where the cluster that ends at `at` starts (approximate grapheme clusters: a base character
 /// with its accents, selectors and joined parts).
-pub(crate) fn cluster_start(chars: &[char], at: usize) -> usize {
+pub fn cluster_start(chars: &[char], at: usize) -> usize {
     let mut i = at.min(chars.len());
     while i > 0 {
         i -= 1;
@@ -109,7 +112,7 @@ pub(crate) fn cluster_start(chars: &[char], at: usize) -> usize {
 }
 
 /// Where the cluster that starts at `at` ends.
-pub(crate) fn cluster_end(chars: &[char], at: usize) -> usize {
+pub fn cluster_end(chars: &[char], at: usize) -> usize {
     let mut i = at;
     if i >= chars.len() {
         return chars.len();

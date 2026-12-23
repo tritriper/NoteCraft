@@ -1,4 +1,4 @@
-//! US-L1-24: the editor area shows the text of a page read-only, or says why it cannot.
+//! US-L1-24 and US-L1-03: the editor area shows the text of a page, or says why it cannot.
 use egui::vec2;
 use egui_kittest::kittest::Queryable;
 use notecraft_ui_egui::{NotecraftApp, UI_OPEN_PAGE};
@@ -41,7 +41,7 @@ fn without_page_get_the_window_says_the_text_cannot_be_shown_yet() {
 }
 
 #[test]
-fn with_page_get_the_open_page_shows_the_body_of_its_file_read_only() {
+fn with_page_get_the_open_page_shows_the_body_of_its_file_and_is_editable() {
     let s = Scratch::new("body-shown");
     let (project, ids) = workspace(&s, &["Alpha"]);
     let file = page_file(&project);
@@ -51,7 +51,7 @@ fn with_page_get_the_open_page_shows_the_body_of_its_file_read_only() {
     let mut app = NotecraftApp::new(registry());
     open(&mut app, &project);
     let opened = app.run_command(UI_OPEN_PAGE, &json!({ "page": ids[0] })).unwrap();
-    assert_eq!(opened["readOnly"], true);
+    assert_eq!(opened["readOnly"], false);
     let h = harness_sized(app, vec2(1000.0, 640.0));
     h.get_by_label_contains("Body line from the file");
 }

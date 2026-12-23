@@ -17,6 +17,7 @@ use crate::commands::{
     UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
     UI_TRASH,
 };
+use crate::editor::{Block, EditorState};
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
 use crate::shell::ShellLayout;
@@ -72,7 +73,7 @@ pub(crate) struct OpenPage {
 }
 
 pub(crate) enum Body {
-    Text(String),
+    Blocks(Vec<Block>),
     /// Why the text is not shown (rule 15).
     Missing(String),
 }
@@ -112,6 +113,7 @@ pub struct NotecraftApp {
     pub(crate) layout: ShellLayout,
     pub(crate) preview: bool,
     pub(crate) drag: Option<String>,
+    pub(crate) editor: EditorState,
 }
 
 impl NotecraftApp {
@@ -144,6 +146,7 @@ impl NotecraftApp {
             layout: ShellLayout::default(),
             preview: false,
             drag: None,
+            editor: EditorState::default(),
         };
         app.resolve_theme();
         app
@@ -319,6 +322,9 @@ impl NotecraftApp {
         }
         let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
         let label = self.registry.get(id).map_or("", |s| s.label);
+        // Typing and block edits change the open page only; nothing else needs reloading.
+        let text_edit = id.split_once('.').is_some_and(|(area, _)| area == "text");
+        let block_edit = text_edit || id.split_once('.').is_some_and(|(area, _)| area == "block");
         let result = self.session.run(id, params, actor);
         match &result {
             Ok(value) => {
@@ -326,8 +332,15 @@ impl NotecraftApp {
                     self.notices += n.len();
                 }
                 if mutates {
-                    self.refresh();
-                    if !id.starts_with("workspace.") {
+                    if block_edit {
+                        self.reload_page();
+                    } else {
+                        self.refresh();
+                    }
+                    if text_edit {
+                        // Each keystroke would be announced; an older message no longer applies.
+                        self.status.clear();
+                    } else if !id.starts_with("workspace.") {
                         self.status = format!("{}: {}", tr(label), tr("done"));
                     }
                 }
@@ -366,7 +379,17 @@ impl NotecraftApp {
                 None => self.page = None,
             }
         }
+        self.reload_page();
         self.reload_trash();
+    }
+
+    /// Reads the open page's blocks again.
+    pub(crate) fn reload_page(&mut self) {
+        let Some(id) = self.page.as_ref().map(|p| p.id.clone()) else { return };
+        let body = self.load_body(&id);
+        if let Some(p) = self.page.as_mut() {
+            p.body = body;
+        }
     }
 
     pub(crate) fn reload_trash(&mut self) {
@@ -494,19 +517,13 @@ impl NotecraftApp {
             CmdError::new(ErrorCode::NotFound, tr("There is no such page.")).with_detail("page", query.chars().take(100).collect::<String>())
         })?;
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
-        let body = if self.registry.get("page.get").is_some() {
-            match self.session.run("page.get", &json!({ "page": id }), &Actor::app()) {
-                Ok(v) => Body::Text(v.get("markdown").and_then(Value::as_str).unwrap_or("").to_owned()),
-                Err(e) => Body::Missing(e.message),
-            }
-        } else {
-            Body::Missing(tr("The page text cannot be shown yet: reading a page arrives with a later version.").to_owned())
-        };
+        let body = self.load_body(&id);
+        let read_only = matches!(body, Body::Missing(_)) || !self.can_edit();
         self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
         self.tree.cursor = Some(id.clone());
         self.view = View::Page;
         self.sidebar_narrow = false;
-        Ok(json!({ "page": id, "title": title, "readOnly": true }))
+        Ok(json!({ "page": id, "title": title, "readOnly": read_only }))
     }
 
     fn screenshot(&mut self, params: &Value) -> CmdResult {
