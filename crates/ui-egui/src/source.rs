@@ -30,6 +30,8 @@ pub(crate) struct Source {
     text: String,
     crlf: bool,
     bom: bool,
+    /// The number of the load that brought this text in (`NotecraftApp::source_loads`).
+    load: u64,
 }
 
 impl Source {
@@ -39,7 +41,7 @@ impl Source {
         let without = raw.replace("\r\n", "");
         let crlf = raw.contains("\r\n") && !without.contains(['\r', '\n']);
         let text = if crlf { raw.replace("\r\n", "\n") } else { raw.to_owned() };
-        Source { page, rev, loaded: text.clone(), text, crlf, bom }
+        Source { page, rev, loaded: text.clone(), text, crlf, bom, load: 0 }
     }
 
     /// The text as the file is to hold it.
@@ -64,14 +66,32 @@ fn not_saved(e: CmdError) -> CmdError {
     CmdError { message: format!("{}: {why}", tr("Not saved")), ..e }
 }
 
+/// The editor keeps one id, for focus, so `egui` would keep one undo history: it is cleared when
+/// the text shown is another load than the one the history was made on, so that undo never brings
+/// back another page or an older file. Kept per `egui` context (a screenshot draws in its own).
+fn forget_older_text(ctx: &egui::Context, load: u64) {
+    let key = Id::unique("nc-source-load");
+    if ctx.data(|d| d.get_temp::<u64>(key)) == Some(load) {
+        return;
+    }
+    if let Some(mut state) = egui::text_edit::TextEditState::load(ctx, editor_id()) {
+        state.clear_undoer();
+        state.store(ctx, editor_id());
+    }
+    ctx.data_mut(|d| d.insert_temp(key, load));
+}
+
 impl NotecraftApp {
     pub(crate) fn source_dirty(&self) -> bool {
         self.source.as_ref().is_some_and(Source::dirty)
     }
 
-    fn load_source(&self, page: &str) -> Result<Source, CmdError> {
+    fn load_source(&mut self, page: &str) -> Result<Source, CmdError> {
         let found = self.session.page_source(page)?;
-        Ok(Source::new(page.to_owned(), &found.text, found.rev))
+        let mut src = Source::new(page.to_owned(), &found.text, found.rev);
+        self.source_loads += 1;
+        src.load = self.source_loads;
+        Ok(src)
     }
 
     /// Saves an edited text through `page.setMarkdown`; on success the editor holds the file as
@@ -123,8 +143,11 @@ impl NotecraftApp {
     /// After a command: an unedited text follows the file; an edited one stays as it is, so
     /// saving it over a newer file is a `conflict`.
     pub(crate) fn refresh_source(&mut self) {
-        if let Some(src) = self.source.as_ref().filter(|s| !s.dirty()) {
-            self.source = self.load_source(&src.page).ok();
+        let Some(old) = self.source.take_if(|s| !s.dirty()) else { return };
+        self.source = self.load_source(&old.page).ok();
+        // The same text again (after a save): the undo history still belongs to it.
+        if let Some(src) = self.source.as_mut().filter(|s| s.page == old.page && s.text == old.text) {
+            src.load = old.load;
         }
     }
 
@@ -141,6 +164,9 @@ impl NotecraftApp {
             None => shown.ok_or_else(|| CmdError::new(ErrorCode::Disabled, tr("Open a page first.")).with_detail("reason", "no_page"))?,
         };
         let is_on = self.source.as_ref().is_some_and(|s| s.page == page);
+        if discard && !is_on && self.source.is_some() {
+            return Err(CmdError::invalid(Some("page"), tr("That page is not the one in source mode; nothing was discarded")));
+        }
         let on = !discard && asked.unwrap_or(!is_on);
         if on {
             if !is_on {
@@ -189,6 +215,7 @@ impl NotecraftApp {
             ui.label(tr("The workspace is read-only."));
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            forget_older_text(ui.ctx(), src.load);
             let font = egui::FontId::monospace(m.mono_size);
             let rows = (ui.available_height() / ui.fonts_mut(|f| f.row_height(&font))).max(1.0) as usize;
             let mut fixed = src.text.as_str();

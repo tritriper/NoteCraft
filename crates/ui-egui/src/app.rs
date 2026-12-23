@@ -115,6 +115,8 @@ pub struct NotecraftApp {
     pub(crate) drag: Option<String>,
     /// The page shown as text instead of blocks (source mode).
     pub(crate) source: Option<Source>,
+    /// How many texts source mode has taken from disk; each one starts its own undo history.
+    pub(crate) source_loads: u64,
 }
 
 impl NotecraftApp {
@@ -148,6 +150,7 @@ impl NotecraftApp {
             preview: false,
             drag: None,
             source: None,
+            source_loads: 0,
         };
         app.resolve_theme();
         app
@@ -377,6 +380,8 @@ impl NotecraftApp {
                 }
                 None => self.page = None,
             }
+            // An undo or a source save changes the text: the blocks show the file as it is now.
+            self.reload_body(&open);
         }
         self.refresh_source();
         self.reload_trash();

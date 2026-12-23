@@ -324,7 +324,12 @@ fn check_front_matter(tree: &Tree, page: &Page, text: &str) -> Result<(Id, Optio
     let Some(line) = frontmatter::key_line(text, "id") else {
         return if own { Err(id_missing()) } else { Ok((page.id, Some(Adopted::NoId))) };
     };
-    let given = frontmatter::read_meta(text).ok().and_then(|m| m.id).and_then(|s| Id::parse(&s).ok());
+    // The whole entry, read as the scan reads it: more than a scalar there is no id.
+    let entries = frontmatter::read_entries(text).ok().unwrap_or_default();
+    let given = entries.iter().find(|e| e.key == "id").and_then(|e| match &e.value {
+        frontmatter::Value::Scalar(s) => Id::parse(s).ok(),
+        _ => None,
+    });
     let Some(given) = given else { return Err(invalid_text(line, "the id is not an id")) };
     if given == page.id {
         return Ok((given, None));

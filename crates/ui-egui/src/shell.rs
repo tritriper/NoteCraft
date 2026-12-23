@@ -513,7 +513,8 @@ impl NotecraftApp {
         let pages = self.tree.len();
         st.label(if pages == 1 { tr("1 page").to_owned() } else { format!("{pages} {}", tr("pages")) });
         st.label(if self.notices == 1 { tr("1 notice").to_owned() } else { format!("{} {}", self.notices, tr("notices")) });
-        st.label(if read_only { tr("Read-only workspace") } else { tr("Saved") });
+        let saved = if self.source_dirty() { tr("Not saved") } else { tr("Saved") };
+        st.label(if read_only { tr("Read-only workspace") } else { saved });
         if !self.status.is_empty() {
             let said = st.label(&self.status);
             // A change of the message is announced without moving focus.
