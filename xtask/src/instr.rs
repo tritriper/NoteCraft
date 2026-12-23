@@ -110,7 +110,10 @@ pub fn available() -> bool {
 
 /// The instructions one probe executes.
 pub fn count(name: &str, scratch: &Path) -> Result<u64, String> {
-    let exe = std::env::current_exe().map_err(|e| format!("cannot find the xtask binary: {e}"))?;
+    // A copy of the running binary: under `xtask ci` the test step rebuilds it, so its own path no
+    // longer names it.
+    let exe = scratch.join("xtask-probe");
+    std::fs::copy("/proc/self/exe", &exe).map_err(|e| format!("cannot copy the xtask binary: {e}"))?;
     let out = scratch.join(format!("callgrind.{name}"));
     let run = Command::new("valgrind")
         .args(["--tool=callgrind", "--collect-atstart=no", "--toggle-collect=*notecraft_bench_probe*"])
