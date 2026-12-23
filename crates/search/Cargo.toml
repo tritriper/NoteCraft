@@ -13,3 +13,4 @@ workspace = true
 [dependencies]
 notecraft-model = { workspace = true }
 notecraft-md = { workspace = true }
+unicode-normalization = { workspace = true }

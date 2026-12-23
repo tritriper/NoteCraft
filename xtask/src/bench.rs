@@ -5,6 +5,10 @@
 //! counters (pages and blocks parsed, bytes read and written, files committed) that are the same
 //! on every machine and OS; times are printed for information only. `--check` fails when a
 //! counter exceeds its baseline by more than 15 %; `--update` rewrites the baseline.
+//!
+//! Folding, Markdown parsing and search (AT-L1-10-e) have a budget of 10 %, on their counters and,
+//! on Linux with valgrind, on their instruction counts (`instr.*`, `instr.rs`, ADR 0012).
+//! `--search` also times searches on 10,000 pages (ENF-04), for information.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -12,11 +16,21 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use notecraft_md::Document;
+use notecraft_search::{Options as SearchOptions, Query, fold};
 use notecraft_store::{Journal, JournalOp, OpKind, OpenMode, Project, RelPath, Workspace, digest, journal_path};
 
 use crate::corpus::{self, Spec};
+use crate::instr;
 /// A counter may exceed its baseline by this many percent before `--check` fails.
 const BUDGET_PERCENT: u64 = 15;
+/// The budget of folding, Markdown parsing and the search query (AT-L1-10-e).
+const HOT_BUDGET_PERCENT: u64 = 10;
+const HOT_PREFIXES: [&str; 4] = ["fold.", "md.", "search.", instr::PREFIX];
+/// The pages the informational search timing indexes (ENF-04).
+const SEARCH_PAGES: usize = 10_000;
+/// The pages and rounds of the search counters.
+const SEARCH_BENCH_PAGES: usize = 300;
+const SEARCH_ROUNDS: usize = 25;
 /// Test hook: makes the Markdown round trip do this many percent more work.
 const REGRESS_ENV: &str = "XTASK_BENCH_REGRESS_PERCENT";
 const SEED: u64 = 1;
@@ -30,6 +44,7 @@ pub struct Options {
     pub check: bool,
     pub update: bool,
     pub baseline: Option<PathBuf>,
+    pub search: bool,
 }
 
 fn count(n: usize) -> u64 {
@@ -54,9 +69,63 @@ fn markdown_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(files)
 }
 
+fn regress_percent() -> usize {
+    std::env::var(REGRESS_ENV).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0)
+}
+
+/// Fold every page.
+fn folding(texts: &[String], m: &mut Metrics) {
+    let (mut pages, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64);
+    for text in instr::repeated(texts, regress_percent()) {
+        pages += 1;
+        bytes_in += count(text.len());
+        bytes_out += count(fold(text).len());
+    }
+    m.insert("fold.pages".into(), pages);
+    m.insert("fold.bytes_in".into(), bytes_in);
+    m.insert("fold.bytes_out".into(), bytes_out);
+}
+
+/// Index a small corpus, then run the query list over and over. The test hook indexes more pages
+/// into a second index and adds rounds of queries, so each counter grows by no more than its share.
+fn searching(m: &mut Metrics) -> Result<(), String> {
+    let extra = regress_percent();
+    let texts = instr::pages(SEARCH_BENCH_PAGES, SEED)?;
+    let index = instr::index_of(&texts);
+    let more: Vec<String> = instr::repeated(&texts, extra).cloned().collect();
+    let pages = if extra == 0 { index.len() } else { instr::index_of(&more).len() };
+    let (mut candidates, mut hits, mut text_bytes) = (0u64, 0u64, 0u64);
+    for text in (0..SEARCH_ROUNDS + SEARCH_ROUNDS * extra / 100).flat_map(|_| instr::QUERIES) {
+        let found = index.search(&Query::parse(text), SearchOptions { titles_only: false, limit: 20 }, &|_| true);
+        candidates += count(found.work.candidates);
+        hits += count(found.hits.len());
+        text_bytes += count(found.work.text_bytes);
+    }
+    m.insert("search.pages".into(), count(pages));
+    m.insert("search.candidates".into(), candidates);
+    m.insert("search.hits".into(), hits);
+    m.insert("search.text_bytes".into(), text_bytes);
+    Ok(())
+}
+
+/// Times a search over 10,000 pages (nothing is gated on a time).
+fn search_timing() -> Result<(), String> {
+    let texts = instr::pages(SEARCH_PAGES, SEED)?;
+    let start = Instant::now();
+    let index = instr::index_of(&texts);
+    println!("bench: {} pages indexed in {:.0} ms (informational)", index.len(), start.elapsed().as_secs_f64() * 1000.0);
+    for text in instr::QUERIES {
+        let start = Instant::now();
+        let found = index.search(&Query::parse(text), SearchOptions { titles_only: false, limit: 20 }, &|_| true);
+        let ms = start.elapsed().as_secs_f64() * 1000.0;
+        println!("  {text:<32} {:>6} matches, {ms:>7.1} ms (informational; ENF-04: under 100 ms)", found.work.candidates);
+    }
+    Ok(())
+}
+
 /// Parse each page, replace its first block and write it back.
 fn md_round_trip(texts: &[String], m: &mut Metrics) {
-    let extra = std::env::var(REGRESS_ENV).ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+    let extra = regress_percent();
     let (mut pages, mut blocks, mut bytes_in, mut bytes_out) = (0u64, 0u64, 0u64, 0u64);
     // The hook repeats every `100 / extra`-th page, so the extra work is spread over big and small pages alike.
     let runs = texts.iter().enumerate().flat_map(|(i, text)| {
@@ -150,6 +219,21 @@ fn measure_in(dir: &Path) -> Result<Metrics, String> {
     md_round_trip(&texts, &mut m);
     timed("md parse + write", start);
     let start = Instant::now();
+    folding(&texts, &mut m);
+    timed("fold", start);
+    let start = Instant::now();
+    searching(&mut m)?;
+    timed("index + queries", start);
+    if instr::available() {
+        let start = Instant::now();
+        for name in instr::PROBES {
+            m.insert(format!("{}{name}", instr::PREFIX), instr::count(name, dir)?);
+        }
+        timed("instruction counts", start);
+    } else {
+        println!("bench: NOT MEASURED: the instruction counts need Linux with valgrind; their 10 % gate did not run");
+    }
+    let start = Instant::now();
     commit(&ws, &mut m)?;
     timed("journaled commit", start);
     Ok(m)
@@ -164,14 +248,21 @@ fn read_baseline(path: &Path) -> Result<Metrics, String> {
     object.iter().map(|(k, v)| v.as_u64().map(|n| (k.clone(), n)).ok_or_else(|| format!("baseline metric `{k}` is not a number"))).collect()
 }
 
-/// The counters above their budget, and those missing on either side.
-fn compare(baseline: &Metrics, now: &Metrics) -> Vec<String> {
+fn budget(key: &str) -> u64 {
+    if HOT_PREFIXES.iter().any(|p| key.starts_with(p)) { HOT_BUDGET_PERCENT } else { BUDGET_PERCENT }
+}
+
+/// The counters above their budget, and those missing on either side. Instruction counts that
+/// could not be measured here are left out (`measure` says so).
+fn compare(baseline: &Metrics, now: &Metrics, instructions: bool) -> Vec<String> {
     let mut problems = Vec::new();
     for (key, base) in baseline {
+        let budget = budget(key);
         match now.get(key) {
+            None if !instructions && key.starts_with(instr::PREFIX) => {}
             None => problems.push(format!("{key}: no longer measured (baseline {base})")),
-            Some(cur) if u128::from(*cur) * 100 > u128::from(*base) * u128::from(100 + BUDGET_PERCENT) => {
-                problems.push(format!("{key}: {cur} is more than {BUDGET_PERCENT} % above the baseline {base}"));
+            Some(cur) if u128::from(*cur) * 100 > u128::from(*base) * u128::from(100 + budget) => {
+                problems.push(format!("{key}: {cur} is more than {budget} % above the baseline {base}"));
             }
             Some(_) => {}
         }
@@ -185,21 +276,30 @@ fn compare(baseline: &Metrics, now: &Metrics) -> Vec<String> {
 pub fn run(root: &Path, options: &Options) -> Result<(), String> {
     let path = options.baseline.clone().unwrap_or_else(|| root.join("xtask").join("bench-baseline.json"));
     println!("bench: corpus S, seed {SEED}");
+    if options.search {
+        search_timing()?;
+    }
     let now = measure()?;
     for (key, value) in &now {
         println!("  {key:<22} {value:>10}");
     }
     if options.update {
+        let mut now = now;
+        // Without valgrind the committed instruction counts stay as they are.
+        if !instr::available() {
+            let kept = read_baseline(&path).unwrap_or_default();
+            now.extend(kept.into_iter().filter(|(k, _)| k.starts_with(instr::PREFIX)));
+        }
         let body = serde_json::json!({ "corpus": "S", "seed": SEED, "metrics": now });
         let text = serde_json::to_string_pretty(&body).map_err(|e| e.to_string())?;
         fs::write(&path, format!("{text}\n")).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         println!("bench: baseline written to {}", path.display());
     } else if options.check {
-        let problems = compare(&read_baseline(&path)?, &now);
+        let problems = compare(&read_baseline(&path)?, &now, instr::available());
         if !problems.is_empty() {
             return Err(problems.join("\n"));
         }
-        println!("bench: within {BUDGET_PERCENT} % of the baseline");
+        println!("bench: within budget of the baseline ({HOT_BUDGET_PERCENT} % for folding, parsing and search, {BUDGET_PERCENT} % otherwise)");
     }
     Ok(())
 }

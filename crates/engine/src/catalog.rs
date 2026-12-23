@@ -327,6 +327,8 @@ pub const NOT_YET: &[(&str, &str)] = &[
     ("F-PG-10", "merge behaviour is US-L1-19"),
     ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
     ("F-DB-03", "rows are L2"),
+    ("F-GT-03", "workspace.rescan only; no file watcher or conflict handling until US-L1-13"),
+    ("F-GT-06", "there is no on-disk cache; rows and databases are L2"),
     ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
     ("F-BL-08", "block.insert makes paragraphs and headings only; divider is a later story"),
     ("F-BL-09", "block.insert makes paragraphs and headings only; toggle is a later story"),

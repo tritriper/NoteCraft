@@ -367,6 +367,9 @@ impl NotecraftApp {
             }
         }
         self.reload_trash();
+        if let Some(p) = self.palette.as_mut() {
+            p.found = None;
+        }
     }
 
     pub(crate) fn reload_trash(&mut self) {

@@ -153,3 +153,19 @@ fn at_l0_12_b_the_committed_baseline_holds() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert!(!bench(&["--check"], Some("20")).status.success());
 }
+
+// AT-L1-10-e
+#[test]
+fn at_l1_10_e_more_work_in_folding_parsing_or_the_query_fails_the_check() {
+    let dir = scratch("search");
+    let baseline = dir.join("baseline.json");
+    let baseline = baseline.to_str().unwrap();
+    assert!(bench(&["--update", "--baseline", baseline], None).status.success());
+    let slow = bench(&["--check", "--baseline", baseline], Some("12"));
+    let said = String::from_utf8_lossy(&slow.stderr);
+    assert!(!slow.status.success(), "12 % more work is over the 10 % budget");
+    for metric in ["fold.", "md.", "search."] {
+        assert!(said.contains(metric), "{metric} is not named in {said}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

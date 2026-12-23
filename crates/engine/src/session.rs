@@ -1,7 +1,7 @@
 //! The editing session: `run` is the one entry point for every command.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -18,6 +18,7 @@ use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::registry::{Handler, Registry};
 use crate::roots::{Roots, outside};
+use crate::search::{self, SearchState};
 use crate::workspace::{self, Opened};
 
 /// A registry, the workspace files (optional), the open workspace, the automation roots, the id
@@ -51,6 +52,8 @@ pub struct Session {
     block_ids: RefCell<BlockTable>,
     edit: RefCell<EditState>,
     clock: RefCell<Box<dyn Clock + Send>>,
+    /// The full-text index, once a search has built it (`search`).
+    search: RefCell<Option<SearchState>>,
 }
 
 impl Session {
@@ -73,6 +76,7 @@ impl Session {
             block_ids: RefCell::new(BlockTable::default()),
             edit: RefCell::new(EditState::default()),
             clock: RefCell::new(Box::new(SystemClock)),
+            search: RefCell::new(None),
         }
     }
 
@@ -91,6 +95,26 @@ impl Session {
 
     pub(crate) fn edit_state(&self) -> &RefCell<EditState> {
         &self.edit
+    }
+
+    pub(crate) fn search_state(&self) -> &RefCell<Option<SearchState>> {
+        &self.search
+    }
+
+    /// What this session last read or wrote, by path (`None`: absent).
+    pub(crate) fn seen_pages(&self) -> HashMap<String, Option<String>> {
+        self.seen.borrow().clone()
+    }
+
+    /// Takes in files that were read again from disk: what was seen of them and the undo and redo
+    /// steps that touched them are dropped.
+    pub(crate) fn reloaded(&mut self, paths: &HashSet<String>) {
+        if paths.is_empty() {
+            return;
+        }
+        self.seen.borrow_mut().retain(|p, _| !paths.contains(p));
+        self.history.drop_touching(paths);
+        self.edit.borrow_mut().coalesce = None;
     }
 
     pub(crate) fn selection(&self) -> Option<Selection> {
@@ -194,6 +218,7 @@ impl Session {
         self.recovery_pending = false;
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
+        *self.search.borrow_mut() = None;
     }
 
     /// The gate for commands that change files: read-only first, then the write root.
@@ -486,6 +511,7 @@ impl Session {
         if found.journals > 0 {
             // The files changed under the session: what it read before is stale.
             self.seen.borrow_mut().clear();
+            *self.search.borrow_mut() = None;
         }
         if found.failed.is_empty() {
             self.recovery_pending = false;
@@ -553,6 +579,10 @@ impl Session {
         let plan = catch_unwind(AssertUnwindSafe(|| make_plan(&*files, seen, ops))).map_err(|_| CmdError::internal())??;
         if plan.is_empty() {
             return Ok(Vec::new());
+        }
+        // Before writing, so a commit that fails half-way is read again too.
+        for p in &plan {
+            search::touch(self.search.get_mut(), &p.path);
         }
         if plan.len() >= 2 && files.journaled() {
             let txid = self.ids.get_mut().generate().map_err(id_error)?.to_string();
