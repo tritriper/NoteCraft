@@ -18,6 +18,7 @@ use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::registry::{Handler, Registry};
 use crate::roots::{Roots, outside};
+use crate::search::{IndexStatus, SearchCache};
 use crate::workspace::{self, Opened};
 
 /// A registry, the workspace files (optional), the open workspace, the automation roots, the id
@@ -51,6 +52,10 @@ pub struct Session {
     block_ids: RefCell<BlockTable>,
     edit: RefCell<EditState>,
     clock: RefCell<Box<dyn Clock + Send>>,
+    /// The full-text index, built or being built (`search`).
+    search: RefCell<SearchCache>,
+    /// Whether opening a workspace starts to build its index.
+    background_index: bool,
 }
 
 impl Session {
@@ -73,6 +78,8 @@ impl Session {
             block_ids: RefCell::new(BlockTable::default()),
             edit: RefCell::new(EditState::default()),
             clock: RefCell::new(Box::new(SystemClock)),
+            search: RefCell::new(SearchCache::default()),
+            background_index: false,
         }
     }
 
@@ -91,6 +98,41 @@ impl Session {
 
     pub(crate) fn edit_state(&self) -> &RefCell<EditState> {
         &self.edit
+    }
+
+    pub(crate) fn search_cache(&self) -> &RefCell<SearchCache> {
+        &self.search
+    }
+
+    /// From now on, and at once for an open workspace, the full-text index is built on a thread
+    /// of its own when a workspace opens, without waiting for a search (SPEC §8; the app).
+    pub fn index_in_background(&mut self) {
+        self.background_index = true;
+        self.start_index();
+    }
+
+    fn start_index(&mut self) {
+        if let (true, Some(ws)) = (self.background_index, &self.workspace) {
+            self.search.get_mut().start(ws);
+        }
+    }
+
+    pub fn index_status(&self) -> IndexStatus {
+        self.search.borrow().status()
+    }
+
+    /// Takes in the background build if it has ended, without waiting; whether it just did.
+    pub fn poll_index(&mut self) -> bool {
+        self.search.get_mut().finish(false)
+    }
+
+    /// Marks page files (workspace-relative) changed outside the session, so that the next search
+    /// reads them again. The hook of the reload (`workspace.rescan`, US-L1-17): it reads and
+    /// writes nothing itself, and ignores a path that cannot be a page.
+    pub fn mark_search_stale(&mut self, paths: &[&str]) {
+        for path in paths {
+            self.search.get_mut().touch(path);
+        }
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -194,6 +236,8 @@ impl Session {
         self.recovery_pending = false;
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
+        *self.search.borrow_mut() = SearchCache::default();
+        self.start_index();
     }
 
     /// The gate for commands that change files: read-only first, then the write root.
@@ -492,6 +536,8 @@ impl Session {
         if found.journals > 0 {
             // The files changed under the session: what it read before is stale.
             self.seen.borrow_mut().clear();
+            *self.search.borrow_mut() = SearchCache::default();
+            self.start_index();
         }
         if found.failed.is_empty() {
             self.recovery_pending = false;
@@ -567,6 +613,10 @@ impl Session {
         let plan = catch_unwind(AssertUnwindSafe(|| make_plan(&*files, seen, ops))).map_err(|_| CmdError::internal())??;
         if plan.is_empty() {
             return Ok(Vec::new());
+        }
+        // Before writing, so a commit that fails half-way is read again too.
+        for p in &plan {
+            self.search.get_mut().touch(&p.path);
         }
         if plan.len() >= 2 && files.journaled() {
             let txid = self.ids.get_mut().generate().map_err(id_error)?.to_string();

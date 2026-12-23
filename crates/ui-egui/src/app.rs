@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use craft_theme::{Appearance, ColorToken, Contrast, Mode, SUITE_DEFAULT, Size, TextSize, Tokens, builtins, resolve};
 use egui::{Color32, Ui};
-use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, Registry, Session};
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, IndexStatus, Registry, Session};
 use serde_json::{Value, json};
 
 use crate::b64;
@@ -28,6 +28,8 @@ pub const EMPTY_STATE_TITLE: &str = "Open or create a workspace";
 
 /// How long a command run for the window waits for another writer.
 const LOCK_WAIT: Duration = Duration::from_millis(200);
+/// How often a frame looks whether the background index is built.
+const INDEX_POLL: Duration = Duration::from_millis(100);
 /// Most bytes of PNG `ui.screenshot` returns inline.
 const INLINE_PNG_MAX: usize = 4 << 20;
 
@@ -120,6 +122,7 @@ impl NotecraftApp {
     pub fn new(registry: Registry) -> NotecraftApp {
         let mut session = Session::new(registry.clone());
         session.set_lock_wait(LOCK_WAIT);
+        session.index_in_background();
         let mut app = NotecraftApp {
             registry,
             session,
@@ -161,6 +164,7 @@ impl NotecraftApp {
     /// Replaces the window's session (the control host owns the one the channel shares).
     pub fn attach_session(&mut self, mut session: Session) {
         session.set_lock_wait(LOCK_WAIT);
+        session.index_in_background();
         self.session = session;
         self.refresh();
     }
@@ -274,6 +278,15 @@ impl NotecraftApp {
     /// Draws the window: the empty state without a workspace, else the shell.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.apply_theme(ui.ctx());
+        // The index is built on its own thread; a frame only looks whether it has ended.
+        if self.session.poll_index()
+            && let Some(p) = self.palette.as_mut()
+        {
+            p.found = None;
+        }
+        if self.session.index_status() == IndexStatus::Building {
+            ui.ctx().request_repaint_after(INDEX_POLL);
+        }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
             self.empty_state(ui);
@@ -381,6 +394,9 @@ impl NotecraftApp {
         }
         self.reload_page();
         self.reload_trash();
+        if let Some(p) = self.palette.as_mut() {
+            p.found = None;
+        }
     }
 
     /// Reads the open page's blocks again.
