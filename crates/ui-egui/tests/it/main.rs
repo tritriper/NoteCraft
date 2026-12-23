@@ -2,6 +2,7 @@
 mod a11y;
 mod control;
 mod editor;
+mod lists;
 mod parity;
 mod screenshot;
 mod shell;

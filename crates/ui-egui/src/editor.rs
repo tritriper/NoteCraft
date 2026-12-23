@@ -2,13 +2,14 @@
 //! and clicks only ever run commands (`select.set`, `text.*`, `block.*`); the caret drawn is the
 //! session's selection, read back after every command (rule 14).
 
-use egui::accesskit::Role;
+use egui::accesskit::{Role, Toggled};
 use egui::text::CCursor;
 use egui::{
     Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 use notecraft_engine::{Actor, cluster_end, cluster_start};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
@@ -18,6 +19,10 @@ use crate::app::{Body, NotecraftApp, tr};
 pub(crate) enum BlockType {
     Paragraph,
     Heading(u8),
+    Bulleted,
+    Numbered,
+    /// Ticked or not.
+    Todo(bool),
     /// Kept as it is written; shown as source and never changed.
     Raw,
 }
@@ -27,27 +32,49 @@ pub(crate) struct Block {
     pub id: String,
     pub kind: BlockType,
     pub text: String,
+    /// How many list items the block is nested under.
+    pub depth: usize,
+    /// The number shown before a numbered item.
+    pub number: u64,
 }
 
 impl Block {
+    fn is_item(&self) -> bool {
+        matches!(self.kind, BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_))
+    }
+
     /// The blocks of a `page.get` result in `blocks` format. An unknown type is shown raw.
     pub(crate) fn list(page: &Value) -> Vec<Block> {
         let text = |b: &Value, key: &str| b.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
-        page.get("blocks")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .map(|b| {
-                        let kind = match b.get("type").and_then(Value::as_str) {
-                            Some("paragraph") => BlockType::Paragraph,
-                            Some("heading") => BlockType::Heading(b.get("level").and_then(Value::as_u64).map_or(1, |l| l.clamp(1, 3) as u8)),
-                            _ => BlockType::Raw,
-                        };
-                        Block { id: text(b, "block"), kind, text: text(b, "markdown") }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let mut depths: HashMap<String, usize> = HashMap::new();
+        // The last number given at each depth of the current list.
+        let mut numbers: Vec<u64> = Vec::new();
+        let mut out = Vec::new();
+        for b in page.get("blocks").and_then(Value::as_array).into_iter().flatten() {
+            let kind = match b.get("type").and_then(Value::as_str) {
+                Some("paragraph") => BlockType::Paragraph,
+                Some("heading") => BlockType::Heading(b.get("level").and_then(Value::as_u64).map_or(1, |l| l.clamp(1, 3) as u8)),
+                Some("bulleted") => BlockType::Bulleted,
+                Some("numbered") => BlockType::Numbered,
+                Some("todo") => BlockType::Todo(b.get("checked").and_then(Value::as_bool).unwrap_or(false)),
+                _ => BlockType::Raw,
+            };
+            let id = text(b, "block");
+            let depth = b.get("parent").and_then(Value::as_str).and_then(|p| depths.get(p)).map_or(0, |d| d + 1);
+            depths.insert(id.clone(), depth);
+            let mut block = Block { id, kind, text: text(b, "markdown"), depth, number: 0 };
+            if block.is_item() {
+                numbers.resize(depth + 1, 0);
+                if let Some(n) = numbers.get_mut(depth) {
+                    *n = if kind == BlockType::Numbered { *n + 1 } else { 0 };
+                    block.number = *n;
+                }
+            } else {
+                numbers.clear();
+            }
+            out.push(block);
+        }
+        out
     }
 }
 
@@ -92,8 +119,10 @@ enum Input {
     NotYet(&'static str),
 }
 
-fn takes_key(key: Key, mods: Modifiers) -> bool {
+/// `tab`: the focused block is a list item, where Tab and Shift+Tab nest and unnest it.
+fn takes_key(key: Key, mods: Modifiers, tab: bool) -> bool {
     match key {
+        Key::Tab => tab && !mods.command && !mods.ctrl && !mods.alt,
         Key::Enter | Key::Backspace | Key::Delete | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => true,
         // Space would also count as a click on the block; its text arrives as text.
         Key::Home | Key::End | Key::Escape | Key::Space => true,
@@ -103,7 +132,7 @@ fn takes_key(key: Key, mods: Modifiers) -> bool {
 }
 
 /// Removes from the frame's events those the editor handles, in order.
-fn take_input(ui: &Ui) -> Vec<Input> {
+fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
     let mut out = Vec::new();
     ui.input_mut(|i| {
         i.events.retain(|e| match e {
@@ -123,7 +152,7 @@ fn take_input(ui: &Ui) -> Vec<Input> {
                 out.push(Input::Text(t.clone()));
                 false
             }
-            Event::Key { key, pressed: true, modifiers, .. } if takes_key(*key, *modifiers) => {
+            Event::Key { key, pressed: true, modifiers, .. } if takes_key(*key, *modifiers, tab) => {
                 out.push(Input::Key(*key, *modifiers));
                 false
             }
@@ -131,6 +160,29 @@ fn take_input(ui: &Ui) -> Vec<Input> {
         });
     });
     out
+}
+
+/// Where a block's own column starts, from the left of the page.
+fn indent(app: &NotecraftApp, block: Option<&Block>) -> f32 {
+    block.map_or(0.0, |b| b.depth as f32 * app.metrics.indent)
+}
+
+/// The width of the column that holds a list item's mark; none for other blocks.
+fn mark_width(app: &NotecraftApp, block: Option<&Block>) -> f32 {
+    let m = app.metrics;
+    match block {
+        Some(b) if b.kind == BlockType::Numbered => {
+            let digits = b.number.checked_ilog10().unwrap_or(0) + 1;
+            m.indent.max((digits as f32 + 1.0) * m.body_size * 0.6) + m.gap
+        }
+        Some(b) if b.is_item() => m.indent + m.gap,
+        _ => 0.0,
+    }
+}
+
+/// From the left of the page to where the block's text starts, padding apart.
+fn lead(app: &NotecraftApp, block: Option<&Block>) -> f32 {
+    indent(app, block) + mark_width(app, block)
 }
 
 /// How a block is drawn: its font, and the text laid out at a width.
@@ -146,7 +198,7 @@ fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<
     let token =
         if block.is_some_and(|b| b.kind == BlockType::Raw) { craft_theme::ColorToken::TextMuted } else { craft_theme::ColorToken::TextNormal };
     let colour = app.colour(token, ui.visuals().text_color());
-    ui.painter().layout(block.map_or_else(String::new, |b| b.text.clone()), font, colour, wrap.max(1.0))
+    ui.painter().layout(block.map_or_else(String::new, |b| b.text.clone()), font, colour, (wrap - lead(app, block)).max(1.0))
 }
 
 impl NotecraftApp {
@@ -162,7 +214,18 @@ impl NotecraftApp {
     /// Whether the window can edit page text: a writable workspace and the text commands.
     pub(crate) fn can_edit(&self) -> bool {
         self.workspace.as_ref().is_some_and(|w| !w.read_only)
-            && ["page.get", "select.set", "text.insert", "text.delete", "text.splitBlock", "block.insert", "block.turnInto"]
+            && [
+                "page.get",
+                "select.set",
+                "text.insert",
+                "text.delete",
+                "text.splitBlock",
+                "block.insert",
+                "block.turnInto",
+                "block.indent",
+                "block.outdent",
+                "block.setChecked",
+            ]
                 .iter()
                 .all(|id| self.registry.get(id).is_some())
     }
@@ -283,7 +346,10 @@ impl NotecraftApp {
             self.editor.focused = Some(n);
             moved = true;
         }
-        for input in take_input(ui) {
+        // Only a block that already had the focus takes Tab: a Tab that brought the focus here
+        // must not also indent.
+        let tab = known.is_some() && self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(Block::is_item);
+        for input in take_input(ui, tab) {
             if !self.edit_key(ui, input) {
                 ui.memory_mut(|m| m.request_focus(page_region));
                 self.editor.focused = None;
@@ -325,7 +391,9 @@ impl NotecraftApp {
             }
             Input::Key(Key::Escape, _) => return false,
             Input::Key(Key::Enter, mods) => {
-                if mods.is_none() {
+                if mods.command && !mods.alt {
+                    self.toggle_todo(n);
+                } else if mods.is_none() {
                     if virtual_line {
                         self.start_paragraph();
                     } else {
@@ -344,6 +412,7 @@ impl NotecraftApp {
                     let _ = self.run_command("text.delete", &json!({ "direction": direction, "unit": unit }));
                 }
             }
+            Input::Key(Key::Tab, mods) => self.nest(n, !mods.shift),
             Input::Key(Key::Num1, _) => self.turn_into_heading(n, 1),
             Input::Key(Key::Num2, _) => self.turn_into_heading(n, 2),
             Input::Key(Key::Num3, _) => self.turn_into_heading(n, 3),
@@ -358,6 +427,27 @@ impl NotecraftApp {
             self.editor.focused = Some(at);
         }
         true
+    }
+
+    /// Runs `command` on block `n`, with `extra` parameters; the status line says a refusal.
+    fn block_command(&mut self, command: &str, n: usize, mut extra: Value) {
+        let Some((page, block)) = self.blocks().and_then(|(p, b)| Some((p.to_owned(), b.get(n)?.id.clone()))) else { return };
+        if let Some(o) = extra.as_object_mut() {
+            o.insert("page".to_owned(), json!(page));
+            o.insert("block".to_owned(), json!(block));
+        }
+        let _ = self.run_command(command, &extra);
+    }
+
+    fn nest(&mut self, n: usize, deeper: bool) {
+        self.block_command(if deeper { "block.indent" } else { "block.outdent" }, n, json!({}));
+    }
+
+    /// Ticks or unticks block `n`, when it is a to-do.
+    fn toggle_todo(&mut self, n: usize) {
+        if let Some(BlockType::Todo(checked)) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.kind) {
+            self.block_command("block.setChecked", n, json!({ "checked": !checked }));
+        }
     }
 
     fn turn_into_heading(&mut self, n: usize, level: u8) {
@@ -424,7 +514,7 @@ impl NotecraftApp {
                     let y = if down { line.max.y + line.height() / 2.0 } else { line.min.y - line.height() / 2.0 };
                     galley.cursor_from_pos(vec2(line.min.x, y)).index.0
                 } else if let Some(other) = self.neighbour(n, down) {
-                    return self.enter_at_column(ui, other, line.min.x, down);
+                    return self.enter_at_column(ui, other, line.min.x + lead(self, Some(&block)), down);
                 } else if down {
                     chars.len()
                 } else {
@@ -436,13 +526,13 @@ impl NotecraftApp {
         self.select(n, at, at);
     }
 
-    /// The caret goes to block `n`'s first (`down`) or last row, under the column `x`.
+    /// The caret goes to block `n`'s first (`down`) or last row, under the column `x` of the page.
     fn enter_at_column(&mut self, ui: &Ui, n: usize, x: f32, down: bool) {
         self.editor.focused = Some(n);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
         let galley = layout(self, ui, Some(&block), self.editor.wrap);
         let row = galley.pos_from_cursor(CCursor::new(if down { 0 } else { block.text.chars().count() }));
-        let at = galley.cursor_from_pos(vec2(x, row.center().y)).index.0;
+        let at = galley.cursor_from_pos(vec2(x - lead(self, Some(&block)), row.center().y)).index.0;
         self.select(n, at, at);
     }
 
@@ -457,27 +547,31 @@ impl NotecraftApp {
         let wrap = (ui.available_width() - 2.0 * m.gap).max(1.0);
         self.editor.wrap = wrap;
         let mut clicked: Option<(usize, Option<usize>)> = None;
+        let mut ticked: Option<usize> = None;
         for n in 0..blocks.len() + extra {
             let block = blocks.get(n);
             let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
             let galley = layout(self, ui, block, wrap);
             let height = galley.size().y.max(m.row_height - m.gap) + m.gap;
-            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
+            let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
+            let rect = Rect::from_min_max(pos2((row.min.x + indent(self, block)).min(row.max.x), row.min.y), row.max);
             let id = block_widget(&page, n);
             let mut sense = if editable && !raw { Sense::CLICK } else { Sense::hover() };
             if roving == Some(n) {
                 sense |= Sense::FOCUSABLE;
             }
             let resp = ui.interact(rect, id, sense);
-            let origin = rect.min + vec2(m.gap, m.gap / 2.0);
+            let origin = rect.min + vec2(m.gap + mark_width(self, block), m.gap / 2.0);
             self.describe_block(ui, &resp, block, editable && !raw);
             if focus == Some(n) {
                 ui.memory_mut(|mem| mem.request_focus(id));
             }
             let focused = ui.memory(|mem| mem.has_focus(id));
             if focused {
-                // Arrows and Escape are the editor's; Tab still leaves the block.
-                let filter = EventFilter { tab: false, horizontal_arrows: true, vertical_arrows: true, escape: true };
+                // Arrows and Escape are the editor's. Tab leaves the block, except in a list item,
+                // where it nests it; Escape and F6 leave from there.
+                let tab = editable && block.is_some_and(Block::is_item);
+                let filter = EventFilter { tab, horizontal_arrows: true, vertical_arrows: true, escape: true };
                 ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
             }
             if resp.clicked() {
@@ -487,9 +581,23 @@ impl NotecraftApp {
             let selection = caret.filter(|c| c.0 == n && focused).map(|c| (c.1, c.2));
             let moved = caret != self.editor.seen;
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
+            if let Some(b) = block
+                && b.is_item()
+                && self.mark(ui, id, rect, b, editable)
+            {
+                ticked = Some(n);
+            }
         }
         self.editor.seen = caret;
-        if let Some((n, at)) = clicked {
+        if let Some(n) = ticked {
+            self.editor.focused = Some(n);
+            if self.caret().is_none_or(|c| c.0 != n) {
+                self.select_end(n);
+            }
+            self.toggle_todo(n);
+            ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
+            ui.ctx().request_repaint();
+        } else if let Some((n, at)) = clicked {
             self.editor.focused = Some(n);
             match at {
                 Some(at) => {
@@ -507,12 +615,23 @@ impl NotecraftApp {
     /// Role, name, text and whether the block can be edited (rule 21); raw blocks say why not.
     fn describe_block(&self, ui: &Ui, resp: &egui::Response, block: Option<&Block>, editable: bool) {
         let (role, level, name, text) = match block {
+            Some(b) if b.is_item() => {
+                let empty = if matches!(b.kind, BlockType::Todo(_)) { tr("Empty to-do") } else { tr("Empty list item") };
+                let level = u8::try_from(b.depth + 1).unwrap_or(u8::MAX);
+                (Role::ListItem, Some(level), empty, b.text.as_str())
+            }
             Some(Block { kind: BlockType::Heading(level), text, .. }) => (Role::Heading, Some(*level), tr("Empty heading"), text.as_str()),
             Some(Block { kind: BlockType::Raw, text, .. }) => (Role::Code, None, tr("Raw block"), text.as_str()),
             Some(Block { text, .. }) => (Role::Paragraph, None, tr("Empty paragraph"), text.as_str()),
             None => (Role::Paragraph, None, tr("New paragraph"), ""),
         };
         let name = if text.is_empty() { name } else { text };
+        // A numbered item's name starts with the number shown.
+        let name = match block {
+            Some(b) if b.kind == BlockType::Numbered => format!("{}. {name}", b.number),
+            _ => name.to_owned(),
+        };
+        let name = name.as_str();
         resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, name));
         let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
         let why = tr("This block is shown as its source text and cannot be edited yet.");
@@ -525,8 +644,18 @@ impl NotecraftApp {
             }
             // Assistive technology layers report every paragraph and heading as not editable,
             // whatever the read-only flag says, so editability is also said in words.
+            if let Some(BlockType::Todo(checked)) = block.map(|b| b.kind) {
+                node.set_toggled(if checked { Toggled::True } else { Toggled::False });
+            }
             if editable {
-                node.set_description(tr("Editable text"));
+                node.set_description(match block.map(|b| b.kind) {
+                    Some(BlockType::Todo(_)) if cfg!(target_os = "macos") => {
+                        tr("Editable text. Command+Enter ticks. Tab and Shift+Tab nest; Escape leaves.")
+                    }
+                    Some(BlockType::Todo(_)) => tr("Editable text. Control+Enter ticks. Tab and Shift+Tab nest; Escape leaves."),
+                    Some(BlockType::Bulleted | BlockType::Numbered) => tr("Editable text. Tab and Shift+Tab nest; Escape leaves."),
+                    _ => tr("Editable text"),
+                });
             } else {
                 node.set_read_only();
                 node.set_description(if raw { why } else { tr("Read-only text") });
@@ -565,6 +694,43 @@ impl NotecraftApp {
             ui.painter().line_segment([caret.left_top(), caret.left_bottom()], Stroke::new(m.focus_width, text));
             if moved {
                 ui.scroll_to_rect(caret, None);
+            }
+        }
+    }
+
+    /// Draws a list item's bullet, number or checkbox. `true`: the checkbox was clicked.
+    fn mark(&self, ui: &mut Ui, id: Id, rect: Rect, block: &Block, editable: bool) -> bool {
+        use craft_theme::ColorToken as C;
+        let m = self.metrics;
+        let text = self.colour(C::TextNormal, ui.visuals().text_color());
+        let left = rect.min.x + m.gap;
+        // The middle of the first line of text.
+        let middle = rect.min.y + m.gap / 2.0 + ui.painter().layout_no_wrap("x".to_owned(), FontId::proportional(m.body_size), text).size().y / 2.0;
+        match block.kind {
+            BlockType::Numbered => {
+                let end = pos2(left + mark_width(self, Some(block)) - m.gap, middle);
+                ui.painter().text(end, egui::Align2::RIGHT_CENTER, format!("{}.", block.number), FontId::proportional(m.body_size), text);
+                false
+            }
+            BlockType::Todo(checked) => {
+                let side = m.body_size.min(m.indent);
+                let square = Rect::from_center_size(pos2(left + side / 2.0, middle), vec2(side, side));
+                let sense = if editable { Sense::CLICK } else { Sense::hover() };
+                let resp = ui.interact(square, id.with("tick"), sense);
+                let name = if block.text.is_empty() { tr("Empty to-do") } else { block.text.as_str() };
+                resp.widget_info(|| WidgetInfo::selected(egui::WidgetType::Checkbox, editable, checked, name));
+                ui.painter().rect_stroke(square, m.radius, Stroke::new(m.stroke_thin, text), StrokeKind::Inside);
+                if checked {
+                    let at = |x: f32, y: f32| pos2(square.min.x + side * x, square.min.y + side * y);
+                    let stroke = Stroke::new(m.focus_width, text);
+                    ui.painter().line_segment([at(0.2, 0.5), at(0.45, 0.75)], stroke);
+                    ui.painter().line_segment([at(0.45, 0.75), at(0.8, 0.25)], stroke);
+                }
+                resp.clicked()
+            }
+            _ => {
+                ui.painter().circle_filled(pos2(left + m.indent / 2.0, middle), m.body_size / 6.0, text);
+                false
             }
         }
     }
