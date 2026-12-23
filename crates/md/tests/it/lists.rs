@@ -154,14 +154,15 @@ fn hostile_list_shapes_never_panic_and_round_trip() {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as usize
     };
-    for _ in 0..6000 {
+    for _ in 0..20000 {
         let n = next() % 14;
         let source: String = (0..n).map(|_| PIECES[next() % PIECES.len()]).collect();
         let doc = Document::parse(&source);
         assert_eq!(doc.write(), source);
         for pos in 0..doc.len() {
             let Some(list) = doc.list_items(pos) else { continue };
-            if let Ok(written) = render_list(&list) {
+            let written = render_list(&list).unwrap_or_else(|e| panic!("{source:?} is read but cannot be written: {e:?}"));
+            {
                 let again = Document::parse(&format!("{written}\n"));
                 let read: Vec<ListItem> = (0..again.len()).filter_map(|p| again.list_items(p)).flatten().collect();
                 assert_eq!(read, list, "{source:?} -> {written:?}");
