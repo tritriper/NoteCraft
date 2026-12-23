@@ -25,7 +25,8 @@ const HAND_EDITED: &[Hand] = &[
         text: "See [site][s].\n\n[s]: https://example.com/  \"Site\"\n[t]: <https://example.org>\n\nEnd\n",
         raw: &["[s]: https://example.com/", "[t]: <https://example.org>"],
     },
-    Hand { name: "setext headings", text: "Title\n=====\n\nSub\n---\n\nbody\n", raw: &["Title\n=====", "Sub\n---"] },
+    // Setext headings 1 and 2 are mapped as headings since US-L1-03 (they are no longer raw).
+    Hand { name: "setext headings", text: "Title\n=====\n\nSub\n---\n\nbody\n", raw: &[] },
     Hand {
         name: "html comment and script",
         text: "<!-- a comment -->\n\ntext\n\n<script>alert(1)</script>\n",

@@ -185,9 +185,16 @@ fn ui_sidebar_toggles_what_is_shown_and_keeps_its_choice_across_a_resize() {
 // ---- R2: a command that cannot do all of its job is not counted as covered (rule 15) ----
 
 #[test]
-fn open_page_counts_as_covered_only_when_the_engine_can_read_the_page_text() {
-    let app = NotecraftApp::new(registry());
+fn open_page_is_disabled_when_the_engine_cannot_read_the_page_text() {
+    let app = NotecraftApp::new(registry().without("page.get"));
     assert!(!app.command_enabled(UI_OPEN_PAGE), "no page.get: the editor cannot show a body");
+}
+
+#[test]
+fn open_page_is_enabled_with_page_get_but_the_editor_row_stays_uncovered_until_it_edits() {
+    let app = NotecraftApp::new(registry());
+    assert!(app.command_enabled(UI_OPEN_PAGE), "page.get exists: the editor can show a body");
     let features = notecraft_ui_egui::coverage();
-    assert!(features.iter().any(|c| c.feature == "F-UI-02" && !c.covered), "F-UI-02 stays unchecked");
+    assert!(features.iter().any(|c| c.feature == "F-UI-02" && !c.covered), "F-UI-02 stays unchecked: the editor is read-only until phase B");
+    assert!(features.iter().any(|c| c.feature == "F-DB-03" && !c.covered), "F-DB-03 needs the database commands");
 }

@@ -319,10 +319,23 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-V2-03", mode: "all", lot: "L5", summary: "Desktop app connected to a server workspace (V2)", commands: &[] },
 ];
 
-/// Rows whose command exists but whose story has not landed: they never count as covered. F-PG-10
-/// (order keys after merges) names `page.move`, which US-L1-02 registered; the merge behaviour is
-/// US-L1-19.
-const NOT_YET: &[&str] = &["F-PG-10"];
+/// Rows whose commands exist but whose story has not landed: they never count as covered, and the
+/// generated checklist prints the reason. F-PG-10 (order keys after merges) names `page.move`,
+/// which US-L1-02 registered; the merge behaviour is US-L1-19. F-BL-05/08/09 name `block.insert`,
+/// which US-L1-03 registered for paragraphs and headings only.
+pub const NOT_YET: &[(&str, &str)] = &[
+    ("F-PG-10", "merge behaviour is US-L1-19"),
+    ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
+    ("F-DB-03", "rows are L2"),
+    ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
+    ("F-BL-08", "block.insert makes paragraphs and headings only; divider is a later story"),
+    ("F-BL-09", "block.insert makes paragraphs and headings only; toggle is a later story"),
+];
+
+/// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.
+pub fn not_yet_reason(feature: &str) -> Option<&'static str> {
+    NOT_YET.iter().find(|(f, _)| *f == feature).map(|(_, why)| *why)
+}
 
 /// Whether `id` is a window command (`ui.*`), run by the UI crate and not by a headless session.
 pub fn is_ui_command(id: &str) -> bool {
@@ -351,7 +364,7 @@ pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<C
             let usable = |c: &str| if is_ui_command(c) { ui_enabled(c) } else { headless.get(c).is_some() };
             Coverage {
                 feature: r.feature,
-                covered: !NOT_YET.contains(&r.feature) && !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)),
+                covered: not_yet_reason(r.feature).is_none() && !r.commands.is_empty() && r.commands.iter().all(|c| usable(c)),
                 ui_only: is_ui_only(r),
             }
         })
@@ -362,7 +375,7 @@ pub fn coverage(headless: &Registry, ui_enabled: &dyn Fn(&str) -> bool) -> Vec<C
 /// `ui.*` ids stay missing here (the CLI = MCP surface covers headless commands only).
 pub fn covered(registry: &Registry) -> Vec<(&'static str, bool)> {
     ROWS.iter()
-        .map(|r| (r.feature, !NOT_YET.contains(&r.feature) && !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some())))
+        .map(|r| (r.feature, not_yet_reason(r.feature).is_none() && !r.commands.is_empty() && r.commands.iter().all(|c| registry.get(c).is_some())))
         .collect()
 }
 

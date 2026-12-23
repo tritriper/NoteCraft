@@ -4,7 +4,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use notecraft_engine::catalog::ROWS;
+use notecraft_engine::catalog::{ROWS, not_yet_reason};
 
 const LOTS: &[(&str, &str)] =
     &[("L0", "Foundations"), ("L1", "Pages"), ("L2", "Databases"), ("L3", "Views and tasks"), ("L4", "Interop"), ("L5", "Backlog")];
@@ -33,7 +33,9 @@ pub fn render() -> String {
         for (row, c) in rows {
             let mark = if c.covered { "x" } else { " " };
             let ui = if c.ui_only { ", UI" } else { "" };
-            let _ = writeln!(out, "- [{mark}] {} — {} ({}{ui})", row.feature, row.summary, row.mode);
+            let why = if c.covered { None } else { not_yet_reason(row.feature) };
+            let note = why.map(|w| format!(" — not yet: {w}")).unwrap_or_default();
+            let _ = writeln!(out, "- [{mark}] {} — {} ({}{ui}){note}", row.feature, row.summary, row.mode);
         }
         out.push('\n');
     }

@@ -17,6 +17,7 @@ mod params;
 mod registry;
 mod roundtrip;
 mod support;
+mod text_blocks;
 mod transactions;
 mod tree;
 mod undo;

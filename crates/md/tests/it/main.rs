@@ -5,6 +5,7 @@
 mod links;
 mod reader;
 mod roundtrip;
+mod text;
 
 use notecraft_md::{BlockKind, Document};
 
@@ -26,6 +27,14 @@ const FRAGMENTS: &[&str] = &[
     "## Section two\n",
     "### Third level ###\n",
     "Setext heading\n==============\n",
+    "#### Four\n",
+    "####### seven\n",
+    "#\n",
+    "## \n",
+    "# closing ## ##\n",
+    "&nbsp;\n",
+    "\\# escaped\n",
+    "Multi\nline\nsetext\n===\n",
     "Setext two\n----------\n",
     "A paragraph with **bold**, *italic*, ~~strike~~ and `code`.\n",
     "A paragraph with a hard break  \nafter two spaces, and one\\\nafter a backslash.\n",

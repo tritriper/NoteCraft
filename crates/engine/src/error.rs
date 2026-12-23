@@ -82,7 +82,12 @@ impl CmdError {
     }
 
     pub(crate) fn disabled(id: &str, reason: &str) -> CmdError {
-        CmdError::new(ErrorCode::Disabled, format!("{id} is not available: {}", reason.replace('_', " "))).with_detail("reason", reason)
+        let hint = if reason == "no_caret" {
+            ". The caret lives in one session: from the command line (one command per process) only page.get and block.insert can be used; use the MCP server or the app"
+        } else {
+            ""
+        };
+        CmdError::new(ErrorCode::Disabled, format!("{id} is not available: {}{hint}", reason.replace('_', " "))).with_detail("reason", reason)
     }
 
     pub fn internal() -> CmdError {

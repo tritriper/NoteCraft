@@ -10,4 +10,5 @@ mod mcp;
 mod notices;
 mod pages;
 mod support;
+mod text_blocks;
 mod tree;
