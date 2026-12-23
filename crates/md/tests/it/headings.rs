@@ -33,3 +33,24 @@ fn hostile_text_never_fails_and_spans_stay_in_order() {
         }
     }
 }
+
+// Linear on large hostile pages: each of these took tens of seconds in release before the scan
+// stopped re-reading the text for every toggle (review of US-L1-12). Pages may be 10 MiB.
+#[test]
+fn large_pages_of_toggles_or_headings_are_scanned_once() {
+    let n = 40_000;
+    let plain = format!("{}\n", "<details>x</details>".repeat(n));
+    let leveled = format!("{}\n", "<details data-heading=\"2\">x</details>".repeat(n));
+    let unclosed = "<details ".repeat(n * 2);
+    let many: String = (0..n).map(|i| format!("## h{i}\n\n")).collect();
+    for source in [&plain, &leveled, &unclosed, &many] {
+        let marks = notecraft_md::marks(source);
+        let mut at = 0;
+        for h in &marks {
+            // Toggles on one line share that line's span, so starts only never go back.
+            assert!(h.span.start >= at && h.span.start <= h.span.end && h.span.end <= source.len());
+            at = h.span.start;
+        }
+    }
+    assert_eq!(headings(&many).len(), n);
+}

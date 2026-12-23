@@ -44,6 +44,7 @@ pub fn marks(source: &str) -> Vec<Heading> {
     let mut options = options();
     // The front matter is already cut off; a later `---` pair hides no heading.
     options.remove(pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    let lines = LineStarts::new(body);
     let mut out: Vec<Heading> = Vec::new();
     let mut current: Option<Heading> = None;
     // Positions of the `<details>` not closed yet, and the outermost closed toggles.
@@ -55,7 +56,7 @@ pub fn marks(source: &str) -> Vec<Heading> {
             Event::Start(tag) => {
                 if depth == 0 {
                     if let Tag::Heading { level, .. } = tag {
-                        current = Some(Heading { level: level as u8, text: String::new(), span: line_span(body, &span), toggle: false });
+                        current = Some(Heading { level: level as u8, text: String::new(), span: lines.span(body, &span), toggle: false });
                     } else if matches!(tag, Tag::HtmlBlock) {
                         scan_toggles(body.get(span.clone()).unwrap_or(""), span.start, &mut open, &mut toggles);
                     }
@@ -90,9 +91,11 @@ pub fn marks(source: &str) -> Vec<Heading> {
         let after = toggles.partition_point(|t| t.span.start <= h.span.start);
         !after.checked_sub(1).and_then(|i| toggles.get(i)).is_some_and(|t| h.span.start < t.span.end)
     });
+    // Only toggle headings need their line; plain toggles only hide what they hold.
     out.extend(toggles.iter().filter_map(|t| {
-        let span = line_span(body, &(t.span.start..t.span.start + 1));
-        t.level.map(|level| Heading { level, text: String::new(), span, toggle: true })
+        let level = t.level?;
+        let span = lines.span(body, &(t.span.start..t.span.start + 1));
+        Some(Heading { level, text: String::new(), span, toggle: true })
     }));
     out.sort_by_key(|h| h.span.start);
     for h in &mut out {
@@ -101,20 +104,35 @@ pub fn marks(source: &str) -> Vec<Heading> {
     out
 }
 
-/// The whole lines that `span` touches.
-fn line_span(body: &str, span: &Range<usize>) -> Range<usize> {
-    let start = body.get(..span.start).and_then(|b| b.rfind(['\n', '\r'])).map_or(0, |i| i + 1);
-    let used = body.get(span.clone()).unwrap_or("");
-    let end = if used.ends_with(['\n', '\r']) {
-        span.end
-    } else {
-        let rest = body.get(span.end..).unwrap_or("");
-        match rest.find(['\n', '\r']) {
-            Some(i) => span.end + i + if rest.get(i..).is_some_and(|r| r.starts_with("\r\n")) { 2 } else { 1 },
-            None => body.len(),
+/// Where each line of a text starts, found once, so that a line lookup is a binary search instead
+/// of a scan of the text (a page may hold many thousands of headings or toggles).
+struct LineStarts(Vec<usize>);
+
+impl LineStarts {
+    /// A line starts at 0 and after each `\n`, and after each `\r` not followed by `\n`.
+    fn new(body: &str) -> LineStarts {
+        let bytes = body.as_bytes();
+        let mut starts = vec![0];
+        for (i, b) in bytes.iter().enumerate() {
+            let ends = *b == b'\n' || (*b == b'\r' && bytes.get(i + 1) != Some(&b'\n'));
+            if ends {
+                starts.push(i + 1);
+            }
         }
-    };
-    start..end
+        LineStarts(starts)
+    }
+
+    /// The whole lines that `span` touches, the last line ending included.
+    fn span(&self, body: &str, span: &Range<usize>) -> Range<usize> {
+        let starts = &self.0;
+        let start = starts.partition_point(|&s| s <= span.start).checked_sub(1).and_then(|i| starts.get(i)).copied().unwrap_or(0);
+        let used = body.get(span.clone()).unwrap_or("");
+        // A span that ends with its line ending stops there; otherwise its line runs on to the
+        // next line start.
+        let at = if used.ends_with(['\n', '\r']) { starts.partition_point(|&s| s < span.end) } else { starts.partition_point(|&s| s <= span.end) };
+        let end = starts.get(at).copied().unwrap_or(body.len());
+        start..end
+    }
 }
 
 /// Notes the `<details>` tags of one HTML block that starts at `at`; a pair that closes becomes a
@@ -143,7 +161,9 @@ fn scan_toggles(block: &str, at: usize, open: &mut Vec<(usize, Option<u8>)>, tog
 /// The level in the `data-heading="n"` attribute of the tag whose text (lower case, after `<`)
 /// starts `tag`; `None` for a plain toggle.
 fn heading_level(tag: &str) -> Option<u8> {
-    let attributes = tag.split('>').next().unwrap_or("");
+    // Stop at the next `<` as well as `>`: an unclosed tag must not make every later one rescan
+    // the rest of the block.
+    let attributes = tag.split(['<', '>']).next().unwrap_or("");
     attributes.match_indices("data-heading").find_map(|(i, name)| {
         if !attributes.get(..i)?.ends_with(|c: char| c.is_ascii_whitespace()) {
             return None;
