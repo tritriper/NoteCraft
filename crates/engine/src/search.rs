@@ -8,6 +8,8 @@
 //! hook of the reload (`workspace.rescan`, US-L1-17).
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use notecraft_md::frontmatter;
@@ -16,7 +18,7 @@ use notecraft_search::{Doc, Index, Options, Query};
 use serde_json::{Value, json};
 
 use crate::ctx::{Ctx, no_workspace};
-use crate::error::CmdError;
+use crate::error::{CmdError, ErrorCode};
 use crate::files::{DirEntry, DiskFiles, Files};
 use crate::pages::{ROOT, Source, scan_source, strip_md};
 use crate::session::Session;
@@ -94,10 +96,19 @@ impl SearchState {
         }
     }
 
-    /// Indexes every page `src` lists.
-    fn build(src: &dyn Source, workspace_id: Option<&str>, files: &dyn Files) -> Result<SearchState, CmdError> {
+    /// Indexes every page `src` lists. A set `cancel` stops it between two pages, with an error
+    /// nobody reads: the build was dropped.
+    fn build(src: &dyn Source, workspace_id: Option<&str>, files: &dyn Files, cancel: Option<&AtomicBool>) -> Result<SearchState, CmdError> {
+        let stopped = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        let cancelled = || CmdError::new(ErrorCode::Io, "the index build was cancelled").with_detail("reason", "cancelled");
+        if stopped() {
+            return Err(cancelled());
+        }
         let mut state = SearchState::default();
         for page in scan_source(src, workspace_id)?.pages {
+            if stopped() {
+                return Err(cancelled());
+            }
             state.load(src, &page.path, workspace_id, files.modified(&page.path).unwrap_or(0));
         }
         Ok(state)
@@ -162,6 +173,18 @@ struct Building {
     thread: JoinHandle<Result<SearchState, CmdError>>,
     /// Files changed since the build began.
     dirty: BTreeSet<String>,
+    /// Held for its drop only: dropping the build (workspace closed, switched or reopened) sets
+    /// the flag, so that the thread stops instead of finishing an index nobody will take.
+    _cancel: CancelOnDrop,
+}
+
+/// Sets its flag when dropped.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
 }
 
 /// The session's index, built or being built.
@@ -203,9 +226,12 @@ impl SearchCache {
         }
         let files = DiskFiles(workspace.clone());
         let id = workspace.manifest().id_text.clone();
-        let spawned = std::thread::Builder::new().name("notecraft-index".to_owned()).spawn(move || SearchState::build(&files, Some(&id), &files));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = cancel.clone();
+        let spawned =
+            std::thread::Builder::new().name("notecraft-index".to_owned()).spawn(move || SearchState::build(&files, Some(&id), &files, Some(&stop)));
         match spawned {
-            Ok(thread) => self.building = Some(Building { thread, dirty: BTreeSet::new() }),
+            Ok(thread) => self.building = Some(Building { thread, dirty: BTreeSet::new(), _cancel: CancelOnDrop(cancel) }),
             Err(_) => self.failed = true,
         }
     }
@@ -245,10 +271,67 @@ pub(crate) fn query(ctx: &Ctx<'_>, query: &Query, options: Options, include_tras
             state.refresh(ctx, id.as_deref(), files);
             state
         }
-        None => SearchState::build(ctx, id.as_deref(), files)?,
+        None => SearchState::build(ctx, id.as_deref(), files, None)?,
     };
     let results = state.results(query, options, include_trashed);
     state.dirty.extend(staged);
     cache.state = Some(state);
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::{DirEntry, EntryKind, FileError};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A source of `n` pages that counts how many it was asked to read.
+    struct Many {
+        n: usize,
+        reads: std::cell::Cell<usize>,
+    }
+
+    impl Source for Many {
+        fn entries(&self, folder: &str) -> Result<Vec<DirEntry>, CmdError> {
+            Ok(if folder == ROOT { (0..self.n).map(|i| DirEntry { name: format!("p{i}.md"), kind: EntryKind::File }).collect() } else { Vec::new() })
+        }
+        fn head(&self, _path: &str, _max: usize) -> Result<Option<Vec<u8>>, CmdError> {
+            self.reads.set(self.reads.get() + 1);
+            Ok(Some(b"hello\n".to_vec()))
+        }
+    }
+
+    struct NoFiles;
+
+    impl Files for NoFiles {
+        fn read(&self, _path: &str) -> Result<Option<Vec<u8>>, FileError> {
+            Ok(None)
+        }
+        fn write(&mut self, _path: &str, _bytes: &[u8]) -> Result<(), FileError> {
+            Ok(())
+        }
+        fn remove(&mut self, _path: &str) -> Result<(), FileError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_cancelled_build_stops_reading_pages() {
+        let src = Many { n: 50, reads: std::cell::Cell::new(0) };
+        let cancel = AtomicBool::new(true);
+        assert!(SearchState::build(&src, None, &NoFiles, Some(&cancel)).is_err());
+        assert!(src.reads.get() < src.n, "a cancelled build must not read every page");
+        cancel.store(false, Ordering::Relaxed);
+        let before = src.reads.get();
+        assert!(SearchState::build(&src, None, &NoFiles, Some(&cancel)).is_ok());
+        assert!(src.reads.get() - before >= src.n, "an uncancelled build reads every page");
+    }
+
+    #[test]
+    fn dropping_a_build_asks_its_thread_to_stop() {
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn(|| Ok(SearchState::default()));
+        drop(Building { thread, dirty: BTreeSet::new(), _cancel: CancelOnDrop(cancel.clone()) });
+        assert!(cancel.load(Ordering::Relaxed));
+    }
 }
