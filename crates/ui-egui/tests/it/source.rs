@@ -245,3 +245,92 @@ fn a_repaired_front_matter_keeps_the_page_shown_under_its_own_id() {
     assert_eq!(w.h.state().open_page_title().as_deref(), Some("Alpha"));
     w.h.get_by_label_contains("first line");
 }
+
+#[test]
+fn undo_in_the_editor_does_not_bring_back_the_text_of_another_page() {
+    let mut w = W::new("undo-page", "\n");
+    w.enter();
+    w.h.state_mut().run_command(UI_SOURCE_MODE, &json!({ "page": w.ids[1], "on": true })).unwrap();
+    w.h.run();
+    let beta = w.text();
+    assert!(beta.contains("title: Beta"), "{beta:?}");
+    press(&mut w.h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(w.text(), beta);
+}
+
+#[test]
+fn undo_in_the_editor_does_not_bring_back_a_text_older_than_the_file() {
+    let mut w = W::new("undo-stale", "\n");
+    w.enter();
+    w.type_after("first line", " mine");
+    let outside = w.file().replace("second line", "theirs");
+    std::fs::write(&w.file, &outside).unwrap();
+    w.save();
+    w.h.state_mut().run_command(UI_SOURCE_MODE, &json!({ "discard": true })).unwrap();
+    w.h.run();
+    w.enter();
+    press(&mut w.h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(w.text(), outside);
+    w.save();
+    assert_eq!(w.file(), outside);
+    // Nor the text from before a command that changed the file under the open editor.
+    w.h.state_mut().run_command("page.rename", &json!({ "page": w.ids[0], "title": "Renamed" })).unwrap();
+    w.h.run();
+    press(&mut w.h, Modifiers::COMMAND, Key::Z);
+    assert!(w.text().contains("title: Renamed"), "{:?}", w.text());
+}
+
+#[test]
+fn the_status_line_does_not_say_saved_while_the_text_is_not() {
+    let mut w = W::new("status", "\n");
+    w.enter();
+    w.h.get_by_label("Saved");
+    w.type_after("first line", " mine");
+    w.h.get_by_label("Not saved");
+    assert!(w.h.query_by_label("Saved").is_none());
+    w.save();
+    w.h.get_by_label("Saved");
+    assert!(w.h.query_by_label("Not saved").is_none());
+}
+
+#[test]
+fn the_blocks_follow_an_undo_made_after_leaving_source_mode() {
+    let mut w = W::new("undo-blocks", "\n");
+    w.enter();
+    w.type_after("first line", " edited");
+    w.save();
+    w.h.state_mut().run_command(UI_SOURCE_MODE, &json!({ "on": false })).unwrap();
+    w.h.run();
+    w.h.get_by_label_contains("first line edited");
+    w.h.state_mut().run_command("edit.undo", &json!({})).unwrap();
+    w.h.run();
+    assert!(w.h.query_by_label_contains("first line edited").is_none());
+    w.h.get_by_label_contains("first line");
+}
+
+#[test]
+fn discarding_for_a_page_that_is_not_in_source_mode_is_refused() {
+    let mut w = W::new("discard-other", "\n");
+    w.enter();
+    w.type_after("first line", " mine");
+    let e = w.h.state_mut().run_command(UI_SOURCE_MODE, &json!({ "page": w.ids[1], "discard": true })).unwrap_err();
+    assert_eq!(e.to_json()["code"], json!("invalid_params"));
+    w.h.run();
+    assert!(w.text().contains("first line mine"), "{:?}", w.text());
+}
+
+#[test]
+fn a_file_with_a_byte_order_mark_keeps_it_through_source_mode() {
+    let mut w = W::new("bom", "\r\n");
+    w.h.state_mut().run_command("workspace.close", &json!({})).unwrap();
+    let before = format!("\u{FEFF}{}", w.file());
+    std::fs::write(&w.file, &before).unwrap();
+    let project = w.project.clone();
+    open(w.h.state_mut(), &project);
+    w.h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": w.ids[0] })).unwrap();
+    w.enter();
+    assert!(w.text().starts_with("---\n"), "{:?}", w.text());
+    w.type_after("first line", " edited");
+    w.save();
+    assert_eq!(w.file(), before.replace("first line", "first line edited"), "{}", w.h.state().status());
+}

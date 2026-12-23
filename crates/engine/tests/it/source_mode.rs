@@ -186,3 +186,18 @@ fn an_adopted_file_gains_its_front_matter_on_top_of_the_text_given() {
     assert!(file.starts_with("---\n") && file.ends_with("---\n# Notes\n\nnew\n"), "{file:?}");
     assert!(file.contains(&format!("id: {}", w.page)), "{file:?}");
 }
+
+#[test]
+fn an_id_entry_that_the_scan_does_not_read_as_a_scalar_is_refused() {
+    let mut w = W::new();
+    let file = w.file();
+    let id_line = format!("id: {}\n", w.page);
+    let id = w.page.clone();
+    for new in [format!("id: {id}\n  more\n"), format!("id: {id}\n- x\n"), format!("id: \"{id}\" junk\n")] {
+        let text = file.replace(&id_line, &new);
+        assert_ne!(text, file);
+        let e = w.refused(&text);
+        assert_eq!(code(&e), "invalid_params", "{new:?}: {e}");
+        assert_eq!(e.details["line"], json!(line_of(&text, &id)), "{new:?}: {e}");
+    }
+}
