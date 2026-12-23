@@ -24,6 +24,7 @@ mod pages;
 mod registry;
 mod roots;
 mod schema;
+mod search;
 mod session;
 mod workspace;
 
@@ -33,8 +34,10 @@ pub use error::{CmdError, CmdResult, ErrorCode};
 pub use files::{DirEntry, EntryKind, FileError, Files};
 pub use history::{HistoryEntry, UNDO_LIMIT};
 pub use lock::{LOCK_WAIT, Process};
+pub use notecraft_search::fold;
 pub use notecraft_store::{ACTOR_NAME_MAX, Actor, ActorKind};
 pub use registry::{CommandInfo, CommandSpec, Handler, Lifecycle, Registry};
 pub use roots::Roots;
 pub use schema::{Field, Kind, ParamsSchema};
+pub use search::IndexStatus;
 pub use session::Session;
