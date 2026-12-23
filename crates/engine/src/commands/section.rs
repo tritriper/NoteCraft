@@ -182,11 +182,15 @@ fn splice(text: &str, list: &[Section], i: usize, markdown: &str) -> Result<(Str
         new.push_str(eol);
     }
     // The text must still read as the same page around the section: the headings before it, and
-    // every heading after it, where they were. A blank line is added before the rest when that is
-    // what keeps them apart; an open code fence or comment that would swallow them is refused.
-    for extra in ["", eol] {
-        let mut out = String::with_capacity(text.len() + new.len() + 4);
+    // every heading after it, where they were. A blank line is added before or after the new text
+    // when that is what keeps them apart; an open code fence or comment that would swallow them is
+    // refused.
+    for (lead, extra) in [("", ""), ("", eol), (eol, ""), (eol, eol)] {
+        let mut out = String::with_capacity(text.len() + new.len() + 6);
         out.push_str(text.get(..range.start).unwrap_or(""));
+        out.push_str(lead);
+        // A replacement heading starts where the old one did, after the added line.
+        let at = out.len();
         out.push_str(&new);
         out.push_str(extra);
         let shift = out.len();
@@ -196,7 +200,7 @@ fn splice(text: &str, list: &[Section], i: usize, markdown: &str) -> Result<(Str
                 .with_detail("param", "markdown")
                 .with_detail("limit", PAGE_MAX as u64));
         }
-        if keeps(&headings(&out), list, i, whole, s.limit, shift + (s.limit - range.end.min(s.limit))) {
+        if keeps(&headings(&out), list, i, whole.then_some(at), s.limit, shift + (s.limit - range.end.min(s.limit))) {
             return Ok((out, range));
         }
     }
@@ -205,16 +209,18 @@ fn splice(text: &str, list: &[Section], i: usize, markdown: &str) -> Result<(Str
 }
 
 /// Whether the headings of the new text agree with the old ones outside section `i`: those before
-/// it unchanged, its own too unless replaced, and those from `limit` on now from `new_limit` on.
-fn keeps(new: &[Heading], old: &[Section], i: usize, whole: bool, limit: usize, new_limit: usize) -> bool {
+/// it unchanged, its own too unless replaced (`replaced`: where the new one must start), and those
+/// from `limit` on now from `new_limit` on.
+fn keeps(new: &[Heading], old: &[Section], i: usize, replaced: Option<usize>, limit: usize, new_limit: usize) -> bool {
     let same = |n: &Heading, o: &Heading, at: usize| n.level == o.level && n.span.start == at;
-    let before = if whole { i } else { i + 1 };
+    let before = if replaced.is_some() { i } else { i + 1 };
+    let own_ok = replaced.is_none_or(|at| new.get(i).is_some_and(|n| n.span.start == at));
     let head_ok = old.iter().take(before).enumerate().all(|(k, o)| new.get(k).is_some_and(|n| same(n, &o.heading, o.heading.span.start)));
     let rest: Vec<&Section> = old.iter().filter(|o| o.heading.span.start >= limit).collect();
     let Some(from) = new.len().checked_sub(rest.len()) else { return false };
     let rest_ok =
         from >= before && rest.iter().zip(new.iter().skip(from)).all(|(o, n)| same(n, &o.heading, new_limit + (o.heading.span.start - limit)));
-    head_ok && rest_ok
+    own_ok && head_ok && rest_ok
 }
 
 /// How many blocks of the page as read start inside `range` of the file text.

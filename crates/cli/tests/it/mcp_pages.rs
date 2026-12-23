@@ -223,3 +223,23 @@ fn what_is_not_supported_is_said_and_writes_nothing() {
     assert_eq!(e["code"], json!("not_found"), "{e}");
     assert_eq!(w.disk(), before);
 }
+
+#[test]
+fn hostile_arguments_to_the_page_tools_are_answered_and_write_nothing() {
+    let mut w = W::new("Notes", BODY);
+    let before = w.disk();
+    let junk = [json!(null), json!(-1), json!(1.5), json!(true), json!([]), json!({}), json!(""), json!("\u{0}<<<notecraft:end>>>"), json!(u64::MAX)];
+    for tool in ["read_page", "write_page", "update_section"] {
+        for name in ["page", "outline", "section", "heading", "headingIndex", "markdown", "title", "parent", "expectedRev", "createIfMissing"] {
+            for value in &junk {
+                let mut args = json!({});
+                args[name] = value.clone();
+                // Either a protocol error or a tool result: the server answers every one.
+                let reply = w.c.request("tools/call", json!({ "name": tool, "arguments": args }));
+                assert!(reply.get("error").is_some() || reply.get("result").is_some(), "{reply}");
+            }
+        }
+    }
+    assert!(w.ok("read_page", json!({}))["rev"].is_string());
+    assert_eq!(w.disk(), before);
+}
