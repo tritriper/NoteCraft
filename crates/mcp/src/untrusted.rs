@@ -48,6 +48,14 @@ fn own(key: &str, s: &str) -> bool {
     OWN_FIELDS.contains(&key) && s.len() <= OWN_MAX && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
+/// The kinds of an actor (`{kind, name}`), whose name is the calling client's own.
+const ACTOR_KINDS: [&str; 4] = ["app", "cli", "mcp", "control"];
+
+/// Whether `map` is an actor and nothing more.
+fn actor(map: &serde_json::Map<String, Value>) -> bool {
+    map.len() == 2 && map.contains_key("name") && map.get("kind").and_then(Value::as_str).is_some_and(|k| ACTOR_KINDS.contains(&k))
+}
+
 /// What a result holds of that text.
 pub(crate) struct Marked {
     /// The names of the fields, for `untrusted`.
@@ -121,7 +129,11 @@ fn walk(value: &Value, id: &str, key: &str, tree: bool, out: &mut Vec<Piece>) {
         Value::Object(map) => {
             let named = ["page", "item", "id", "workspace"].iter().find_map(|k| valid_id(map.get(*k).and_then(Value::as_str)));
             let id = named.as_deref().unwrap_or(id);
+            let actor = !tree && actor(map);
             for (k, v) in map {
+                if actor && k == "name" {
+                    continue;
+                }
                 // Under a tree, the tree's name is the field.
                 let below = if tree { key } else { k.as_str() };
                 walk(v, id, below, tree || TEXT_TREES.contains(&k.as_str()), out);
