@@ -294,6 +294,23 @@ fn a_loose_numbered_list_is_renumbered_and_keeps_its_blank_lines() {
     assert_eq!(w.shape().last().unwrap(), "bulleted:1:child");
 }
 
+/// The new empty item cannot stay a bare marker under its parent's text: only its line says so.
+#[test]
+fn at_l1_04_f_tab_after_enter_at_the_end_of_a_list_keeps_the_other_bytes() {
+    for (body, last, changed) in [
+        ("* a\n* b\n\n- keep\n", 1, "* a\n* b\n  * &nbsp;\n\n- keep\n"),
+        ("- a\n\n- b\n- c\n", 2, "- a\n\n- b\n- c\n  - &nbsp;\n"),
+        ("1) a\n2) b\n", 1, "1) a\n2) b\n   1) &nbsp;\n"),
+    ] {
+        let mut w = W::new(body);
+        w.caret(last, 1);
+        w.enter();
+        let new = w.id(last + 1);
+        w.ok("block.indent", json!({ "block": new }));
+        assert_eq!(w.body(), changed);
+    }
+}
+
 // ---- separate lists ----
 
 #[test]

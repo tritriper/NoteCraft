@@ -189,6 +189,20 @@ fn at_l1_04_f_ticking_one_item_of_a_loose_list_keeps_the_other_lines() {
     assert_eq!(p.body(), "* [ ] a\n\n* [x] b\n\n* [ ] c\n");
 }
 
+#[test]
+fn at_l1_04_f_enter_then_tab_at_the_end_of_a_list_keeps_the_other_bytes() {
+    for (tag, body, last, changed) in [
+        ("tab-two", "* a\n* b\n\n- keep\n", 1, "* a\n* b\n  * &nbsp;\n\n- keep\n"),
+        ("tab-loose", "- a\n\n- b\n- c\n", 2, "- a\n\n- b\n- c\n  - &nbsp;\n"),
+    ] {
+        let mut p = Page::new(tag, body);
+        p.go_into(last);
+        p.key(Key::Enter);
+        p.key(Key::Tab);
+        assert_eq!(p.body(), changed);
+    }
+}
+
 /// Tab still leaves a paragraph (no trap), and says why it did not nest.
 #[test]
 fn tab_on_a_paragraph_says_there_is_nothing_to_indent_under() {

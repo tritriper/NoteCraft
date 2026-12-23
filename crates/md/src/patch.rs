@@ -232,7 +232,9 @@ fn patched(sources: &Sources, items: &[(ListItem, Origin)], empty: &str) -> Resu
         }
         let spaces = old.filter(|w| w.numbered() == numbered).map_or(1, |w| w.spaces);
         let same_kind = |w: &Written| w.item.kind == item.kind || matches!((w.item.kind, item.kind), (ListKind::Todo(_), ListKind::Todo(_)));
-        let own = match old.filter(|w| same_kind(w) && w.item.text == item.text) {
+        // An empty item kept as a bare marker may not read as an item where it now is: the second
+        // pass writes it anew.
+        let own = match old.filter(|w| same_kind(w) && w.item.text == item.text && (empty.is_empty() || !item.text.is_empty())) {
             Some(w) => moved(w, item, column, &marker).ok_or(TextError::Unrepresentable)?,
             None => fresh(old, item, column, &marker, spaces, empty)?,
         };
