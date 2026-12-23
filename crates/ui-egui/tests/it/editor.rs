@@ -16,6 +16,8 @@ type H = Harness<'static, NotecraftApp>;
 
 struct Page {
     _scratch: Scratch,
+    project: PathBuf,
+    id: String,
     file: PathBuf,
     head: String,
     h: H,
@@ -34,7 +36,37 @@ impl Page {
         }
         std::fs::write(&file, &text).unwrap();
         let h = window(&project, &ids[0]);
-        Page { _scratch: scratch, file, head: text.strip_suffix(body).unwrap().to_owned(), h }
+        let head = text.strip_suffix(body).unwrap().to_owned();
+        Page { _scratch: scratch, project, id: ids[0].clone(), file, head, h }
+    }
+
+    /// Closes the window and opens the workspace again in a new one.
+    fn reopen(&mut self) {
+        self.h.state_mut().run_command("workspace.close", &json!({})).unwrap();
+        self.h = window(&self.project, &self.id);
+    }
+
+    /// Types `^` and returns where it landed in block `n` (in characters), then takes it back.
+    fn mark(&mut self, n: usize) -> usize {
+        let before = texts(&self.h);
+        self.type_text("^");
+        let after = texts(&self.h);
+        let at = after[n].chars().position(|c| c == '^');
+        assert!(at.is_some(), "typed outside block {n}: {after:?}");
+        self.undo();
+        assert_eq!(texts(&self.h), before);
+        at.unwrap()
+    }
+
+    fn mod_key(&mut self, key: Key) {
+        press(&mut self.h, Modifiers::COMMAND, key);
+    }
+
+    fn click_at(&mut self, pos: egui::Pos2) {
+        self.h.hover_at(pos);
+        self.h.drag_at(pos);
+        self.h.drop_at(pos);
+        self.h.run();
     }
 
     /// The file's body (what follows the front matter and its blank line).
@@ -211,6 +243,25 @@ fn at_l1_03_f_an_empty_paragraph_and_hashes_typed_as_text_come_back_as_they_were
     assert_eq!(texts(&p.h), ["one!", "", "two", "## not a heading"]);
 }
 
+/// AT-L1-03-f with both blocks made by keys, then read back by a new window.
+#[test]
+fn at_l1_03_f_blocks_made_by_keys_are_in_the_file_and_come_back_after_reopening() {
+    let mut p = Page::new("f-keys", "one\n");
+    p.click(0);
+    p.key(Key::End);
+    p.key(Key::Enter);
+    p.key(Key::Enter);
+    // The shortcut makes a heading; one undo gives the characters back as a paragraph.
+    p.type_keys("## ");
+    p.undo();
+    p.type_keys("not a heading");
+    assert_eq!(p.body(), "one\n\n&nbsp;\n\n\\## not a heading\n");
+    p.reopen();
+    let b = blocks(&p.h);
+    assert!(b.iter().all(|b| b.role == Role::Paragraph), "{b:?}");
+    assert_eq!(texts(&p.h), ["one", "", "## not a heading"]);
+}
+
 #[test]
 fn at_l1_03_g_a_space_typed_between_two_words_survives_the_reading_of_the_file() {
     let mut p = Page::new("g", "&nbsp;\n");
@@ -322,4 +373,122 @@ fn copy_several_pasted_lines_and_shift_enter_say_they_are_not_available() {
     press(&mut p.h, Modifiers::SHIFT, Key::Enter);
     assert!(p.h.state().status().contains("not available yet"));
     assert_eq!(p.body(), "one\n");
+}
+
+/// A window so narrow that the second paragraph takes several rows.
+fn wrapped(tag: &str) -> Page {
+    let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo";
+    let mut p = Page::new(tag, &format!("prev\n\n{words}\n"));
+    p.h.set_size(vec2(360.0, 640.0));
+    p.h.run();
+    let b = blocks(&p.h);
+    assert!(b[1].rect.height() > 2.0 * b[0].rect.height(), "it wraps: {b:?}");
+    p.click(1);
+    p.mod_key(Key::Home);
+    p
+}
+
+#[test]
+fn up_down_home_and_end_stay_on_their_row_at_a_soft_wrap() {
+    let mut p = wrapped("wrap-keys");
+    p.key(Key::ArrowDown);
+    let second = p.mark(1);
+    assert!(second > 0);
+    // Undo gave the caret back to the start of the second row.
+    p.key(Key::Home);
+    p.key(Key::Home);
+    assert_eq!(p.mark(1), second, "Home twice stays on the row");
+    p.key(Key::ArrowUp);
+    assert_eq!(p.mark(1), 0, "Up from the second row goes to the first, not to the block above");
+
+    p.mod_key(Key::Home);
+    p.key(Key::ArrowDown);
+    p.key(Key::ArrowDown);
+    assert!(p.mark(1) > second, "Down twice reaches the third row");
+
+    p.mod_key(Key::Home);
+    p.key(Key::ArrowDown);
+    p.key(Key::End);
+    assert!(p.mark(1) > second, "End is the end of the second row, not of the first");
+
+    // The end of the first row is the same offset as the start of the second.
+    p.mod_key(Key::Home);
+    p.key(Key::End);
+    p.key(Key::End);
+    assert_eq!(p.mark(1), second);
+    p.key(Key::Home);
+    assert_eq!(p.mark(1), 0, "Home after End goes back along the same row");
+    p.key(Key::End);
+    p.key(Key::ArrowDown);
+    p.key(Key::ArrowUp);
+    p.key(Key::Home);
+    assert_eq!(p.mark(1), 0, "from the end of the first row, down and up come back to it");
+    assert_eq!(texts(&p.h)[0], "prev");
+}
+
+#[test]
+fn a_click_at_a_soft_wrap_puts_the_caret_on_the_clicked_row() {
+    let mut p = wrapped("wrap-click");
+    let rect = blocks(&p.h)[1].rect;
+    // Where the last row starts, by the keyboard.
+    p.mod_key(Key::End);
+    p.key(Key::Home);
+    let last = p.mark(1);
+    assert!(last > 0);
+    p.mod_key(Key::Home);
+    p.click_at(egui::pos2(rect.min.x + 1.0, rect.max.y - 8.0));
+    p.key(Key::Home);
+    assert_eq!(p.mark(1), last, "a click at the start of a row stays on it");
+    // A click past the end of the first row is on the first row.
+    p.click_at(egui::pos2(rect.max.x - 1.0, rect.min.y + 8.0));
+    p.key(Key::Home);
+    assert_eq!(p.mark(1), 0);
+}
+
+/// Rule 15: modified arrows say they are not available and move nothing.
+#[test]
+fn shift_and_mod_arrows_say_they_are_not_available_and_do_not_move() {
+    let mut p = Page::new("modarrows", "one two\n\nthree\n");
+    p.click(0);
+    p.mod_key(Key::Home);
+    p.key(Key::ArrowRight);
+    for mods in [Modifiers::SHIFT, Modifiers::COMMAND] {
+        for key in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown] {
+            // Something else in the status line first, so that the message is this key's.
+            p.h.state_mut().run_command("workspace.info", &json!({})).unwrap();
+            press(&mut p.h, mods, key);
+            let said = p.h.state().status().to_owned();
+            assert!(said.contains("not available yet"), "{mods:?} {key:?}: {said:?}");
+        }
+    }
+    for key in [Key::Home, Key::End] {
+        p.h.state_mut().run_command("workspace.info", &json!({})).unwrap();
+        press(&mut p.h, Modifiers::SHIFT, key);
+        assert!(p.h.state().status().contains("not available yet"), "Shift+{key:?}");
+    }
+    assert_eq!(p.mark(0), 1);
+}
+
+#[test]
+fn a_read_only_workspace_leaves_the_editor_not_editable_and_says_so() {
+    let mut p = Page::new("ro", "text\n");
+    // A newer format opens read-only.
+    let manifest = p.project.join("notecraft").join("workspace.json");
+    let newer = std::fs::read_to_string(&manifest).unwrap().replace("notecraft-workspace1", "notecraft-workspace2");
+    std::fs::write(&manifest, newer).unwrap();
+    p.reopen();
+    let b = blocks(&p.h);
+    assert_eq!(texts(&p.h), ["text"], "no line to type a new paragraph on");
+    assert!(!b[0].editable, "{b:?}");
+    let node = p.h.get_by_role(Role::Paragraph);
+    assert!(node.accesskit_node().data().is_read_only());
+    assert_eq!(node.accesskit_node().description().as_deref(), Some("Read-only text"));
+    assert!(p.h.get_by_role(Role::Document).accesskit_node().data().is_read_only());
+    p.h.get_by_label_contains("This workspace is read-only");
+    p.click(0);
+    p.type_text("x");
+    p.key(Key::Enter);
+    p.type_text("y");
+    assert_eq!(p.body(), "text\n");
+    assert_eq!(texts(&p.h), ["text"]);
 }

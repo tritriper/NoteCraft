@@ -781,3 +781,16 @@ fn undo_and_redo_give_back_the_caret_of_the_step() {
     w.type_text("+");
     assert_eq!(w.text_of(0), "a-+b", "after a redo the caret is where the step left it");
 }
+
+#[test]
+fn a_redone_word_gives_the_caret_back_after_the_whole_word() {
+    let mut w = W::new("ab\n");
+    let b = w.block(0);
+    w.select(&b, 1, 1);
+    w.type_text("x");
+    w.type_text("y");
+    w.undo();
+    w.ok("edit.redo", json!({}));
+    w.type_text("+");
+    assert_eq!(w.text_of(0), "axy+b");
+}
