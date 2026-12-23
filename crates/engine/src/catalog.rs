@@ -325,7 +325,6 @@ pub const ROWS: &[Row] = &[
 /// which US-L1-03 registered for paragraphs and headings only.
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-PG-10", "merge behaviour is US-L1-19"),
-    ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
     ("F-DB-03", "rows are L2"),
     ("F-GT-10", "US-L1-17"),
     ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),

@@ -115,6 +115,35 @@ fn read_heading(src: &str) -> Option<TextBlock> {
     Some(TextBlock { kind: TextKind::Heading(level), text: text.join(" ") })
 }
 
+/// A heading text that ends in `#`, apart from trailing spaces: what stands before the last `#`
+/// without its backslashes, how many those are, and the spaces after it. `None` unless that `#`,
+/// written bare, would read as the closing mark of the heading.
+fn closing_hash(text: &str) -> Option<(&str, usize, &str)> {
+    let body = text.trim_end_matches([' ', '\t']);
+    let before = body.strip_suffix('#')?;
+    let core = before.trim_end_matches('\\');
+    let mark_from = core.trim_end_matches('#');
+    let closes = mark_from.is_empty() || mark_from.ends_with([' ', '\t']);
+    closes.then(|| (core, before.len() - core.len(), text.get(body.len()..).unwrap_or("")))
+}
+
+/// A heading's text as the file writes it: one backslash more before a last `#` that would read
+/// as the closing mark (file-format §4.5: the escape is in the file only).
+fn escape_hash(text: &str) -> String {
+    match closing_hash(text) {
+        Some((core, slashes, tail)) => format!("{core}{}#{tail}", "\\".repeat(slashes + 1)),
+        None => text.to_string(),
+    }
+}
+
+/// The inverse of `escape_hash`.
+fn unescape_hash(text: String) -> String {
+    match closing_hash(&text) {
+        Some((core, slashes, tail)) if slashes > 0 => format!("{core}{}#{tail}", "\\".repeat(slashes - 1)),
+        _ => text,
+    }
+}
+
 fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
     match kind {
         BlockKind::Paragraph => {
@@ -130,10 +159,10 @@ fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
             }
         }
         BlockKind::Heading => read_heading(src).map(|mut h| {
-            h.text = match h.text.strip_prefix('\\').filter(|r| is_ref_run(r)) {
+            h.text = unescape_hash(match h.text.strip_prefix('\\').filter(|r| is_ref_run(r)) {
                 Some(r) => r.to_string(),
                 None => unref_lead(&h.text),
-            };
+            });
             h
         }),
         _ => None,
@@ -284,9 +313,9 @@ fn has_blank_line(text: &str) -> bool {
     text.contains('\n') && text.split('\n').any(|l| l.trim().is_empty())
 }
 
-/// The source of a text block, and the text the block then holds (the given text, or the given
-/// text with the escape that keeps it from reading as another block, see `start_escaped` and
-/// `lead_fixed`). `Err` when no form reads back.
+/// The source of a text block, and the text the block then holds (the given text: every escape
+/// that keeps it from reading as something else is in the source only). `Err` when no form reads
+/// back.
 pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextError> {
     let text = &written_end(text);
     if text.contains('\r') {
@@ -300,24 +329,17 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
             if text.contains('\n') {
                 return Err(TextError::LineBreak);
             }
-            // (written, held): the model text is kept, but a trailing `#` is escaped in both.
-            let mut tries = vec![(text.to_string(), text.to_string())];
-            tries.extend(lead_fixed(text).map(|w| (w, text.to_string())));
+            let written = escape_hash(text);
+            let mut tries = vec![written.clone()];
+            tries.extend(lead_fixed(&written));
             if is_ref_run(text) {
-                tries.push((format!("\\{text}"), text.to_string()));
+                tries.push(format!("\\{written}"));
             }
-            for (w, h) in tries.clone() {
-                let (wb, hb) = (w.trim_end_matches([' ', '\t']), h.trim_end_matches([' ', '\t']));
-                if let (Some(wc), Some(hc)) = (wb.strip_suffix('#'), hb.strip_suffix('#')) {
-                    let (wt, ht) = (w.get(wb.len()..).unwrap_or(""), h.get(hb.len()..).unwrap_or(""));
-                    tries.push((format!("{wc}\\#{wt}"), format!("{hc}\\#{ht}")));
-                }
-            }
-            for (t, held) in tries {
+            let want = TextBlock { kind, text: text.to_string() };
+            for t in tries {
                 let source = if t.is_empty() { "#".repeat(usize::from(level)) } else { format!("{} {t}", "#".repeat(usize::from(level))) };
-                let want = TextBlock { kind, text: held.clone() };
                 if reads_back(&source, &want) {
-                    return Ok((source, held));
+                    return Ok((source, text.to_string()));
                 }
             }
             Err(TextError::Unrepresentable)

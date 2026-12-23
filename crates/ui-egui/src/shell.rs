@@ -36,7 +36,7 @@ fn row_id(page: &str) -> Id {
     Id::unique(("nc-row", page))
 }
 
-fn page_id() -> Id {
+pub(crate) fn page_id() -> Id {
     Id::unique("nc-page")
 }
 
@@ -116,6 +116,10 @@ impl NotecraftApp {
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
         for (id, mods, key, params) in bound {
+            // The text commands' keys (Enter) belong to the focused block, not to the window.
+            if id.starts_with("text.") {
+                continue;
+            }
             let ready = self
                 .registry
                 .get(id)
@@ -356,15 +360,19 @@ impl NotecraftApp {
 
     fn page_ui(&mut self, ui: &mut Ui) {
         let m = self.metrics;
-        let Some(page) = &self.page else {
+        let Some(title) = self.page.as_ref().map(|p| shown(&p.title)) else {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
         };
-        let title = shown(&page.title);
+        let editable = self.can_edit() && !matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Missing(_)));
+        // Keys are taken before anything is drawn, so the frame shows their result.
+        let focus = self.editor_input(ui, page_id());
         let region = ui.available_rect_before_wrap();
         let resp = ui.interact(region, page_id(), Sense::focusable_noninteractive());
         resp.widget_info(|| WidgetInfo::labeled(Role::Document, true, title.clone()));
-        ui.ctx().accesskit_node_builder(resp.id, |n| n.set_read_only());
+        if !editable {
+            ui.ctx().accesskit_node_builder(resp.id, |n| n.set_read_only());
+        }
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 region,
@@ -374,15 +382,15 @@ impl NotecraftApp {
             );
         }
         ui.heading(&title);
-        ui.label(tr("This page is read-only until block editing arrives."));
+        if self.workspace.as_ref().is_some_and(|w| w.read_only) {
+            ui.label(tr("This workspace is read-only: the page cannot be edited."));
+        }
         ui.add_space(m.gap);
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &page.body {
-            Body::Text(text) => {
-                ui.label(text);
-            }
-            Body::Missing(why) => {
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page.as_ref().map(|p| &p.body) {
+            Some(Body::Missing(why)) => {
                 ui.label(tr(why));
             }
+            _ => self.blocks_ui(ui, focus),
         });
     }
 
@@ -732,7 +740,7 @@ impl NotecraftApp {
     fn focus_pass(&mut self, ctx: &egui::Context) {
         let id_of = |f: Focus, app: &NotecraftApp| match f {
             Focus::Tree => app.tree.cursor.as_deref().map(row_id),
-            Focus::Page => Some(page_id()),
+            Focus::Page => Some(app.caret_widget().unwrap_or_else(page_id)),
             Focus::Status => Some(status_id()),
             Focus::Palette => Some(palette_input_id()),
         };
@@ -749,6 +757,9 @@ impl NotecraftApp {
                     if id_of(f, self) == Some(now) {
                         self.last_focus = Some(f);
                     }
+                }
+                if now == page_id() || self.is_block_widget(now) {
+                    self.last_focus = Some(Focus::Page);
                 }
             }
         }

@@ -191,10 +191,10 @@ fn open_page_is_disabled_when_the_engine_cannot_read_the_page_text() {
 }
 
 #[test]
-fn open_page_is_enabled_with_page_get_but_the_editor_row_stays_uncovered_until_it_edits() {
+fn open_page_is_enabled_with_page_get_and_the_editor_row_is_covered() {
     let app = NotecraftApp::new(registry());
     assert!(app.command_enabled(UI_OPEN_PAGE), "page.get exists: the editor can show a body");
     let features = notecraft_ui_egui::coverage();
-    assert!(features.iter().any(|c| c.feature == "F-UI-02" && !c.covered), "F-UI-02 stays unchecked: the editor is read-only until phase B");
+    assert!(features.iter().any(|c| c.feature == "F-UI-02" && c.covered), "F-UI-02: the sidebar tree and the page editor");
     assert!(features.iter().any(|c| c.feature == "F-DB-03" && !c.covered), "F-DB-03 needs the database commands");
 }
