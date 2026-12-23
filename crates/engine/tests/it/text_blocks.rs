@@ -648,3 +648,103 @@ fn block_delete_removes_the_block_and_undo_brings_it_back() {
     w.undo();
     assert_eq!(w.file(), before);
 }
+
+#[test]
+fn at_l1_03_f_an_empty_paragraph_and_a_text_that_looks_like_a_heading_come_back_as_they_were() {
+    let mut w = W::new("one\n\ntwo\n");
+    let one = w.block(0);
+    w.ok("block.insert", json!({ "page": w.page, "type": "paragraph", "after": one }));
+    let two = w.block(2);
+    w.ok("block.insert", json!({ "page": w.page, "type": "paragraph", "after": two, "markdown": "## not a heading" }));
+    let file = w.file();
+    assert!(file.contains("\n&nbsp;\n"), "{file:?}");
+    assert!(file.contains("\n\\## not a heading\n"), "{file:?}");
+    let mut again = reopen(&w);
+    let blocks = again.blocks();
+    assert_eq!(blocks.len(), 4);
+    assert_eq!((blocks[1]["type"].as_str(), blocks[1]["markdown"].as_str()), (Some("paragraph"), Some("")));
+    assert_eq!((blocks[3]["type"].as_str(), blocks[3]["markdown"].as_str()), (Some("paragraph"), Some("## not a heading")));
+}
+
+#[test]
+fn at_l1_03_g_a_space_typed_between_two_words_survives_a_re_read() {
+    let mut w = W::new("\n");
+    let b = w.ok("block.insert", json!({ "page": w.page, "type": "paragraph" }))["block"].as_str().unwrap().to_string();
+    w.select(&b, 0, 0);
+    w.type_text("Hello");
+    let mut w = reopen(&w);
+    let n = w.blocks().len() - 1;
+    let b = w.block(n);
+    w.select(&b, 5, 5);
+    w.type_text(" ");
+    let mut w = reopen(&w);
+    let n = w.blocks().len() - 1;
+    let b = w.block(n);
+    w.select(&b, 6, 6);
+    w.type_text("world");
+    let mut w = reopen(&w);
+    let n = w.blocks().len() - 1;
+    assert_eq!(w.text_of(n), "Hello world");
+}
+
+#[test]
+fn an_empty_heading_is_written_with_its_marks_only() {
+    let mut w = W::new("a\n");
+    w.ok("block.insert", json!({ "page": w.page, "type": "heading", "props": { "level": 2 } }));
+    assert!(w.file().ends_with("\n\n##\n"), "{:?}", w.file());
+    let blocks = w.blocks();
+    assert_eq!((blocks[1]["type"].as_str(), blocks[1]["level"].as_u64(), blocks[1]["markdown"].as_str()), (Some("heading"), Some(2), Some("")));
+}
+
+#[test]
+fn a_heading_without_a_level_is_invalid_params() {
+    let mut w = W::new("a\n");
+    let before = w.file();
+    assert_eq!(w.err("block.insert", json!({ "page": w.page, "type": "heading" })).code.as_str(), "invalid_params");
+    assert_eq!(w.file(), before);
+}
+
+#[test]
+fn expected_rev_stale_is_a_conflict_that_writes_nothing_and_the_current_one_is_accepted() {
+    let mut w = W::new("a\n");
+    let rev = w.ok("page.get", json!({ "page": w.page }))["rev"].as_str().unwrap().to_string();
+    let a = w.block(0);
+    let before = w.file();
+    let steps = w.s.history().len();
+    let e = w.err("block.setText", json!({ "page": w.page, "block": a, "markdown": "b", "expectedRev": "stale" }));
+    assert_eq!(e.code.as_str(), "conflict");
+    assert_eq!(e.details.get("currentRev").and_then(Value::as_str), Some(rev.as_str()));
+    assert_eq!(w.file(), before);
+    assert_eq!(w.s.history().len(), steps);
+    let r = w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": "b", "expectedRev": rev }));
+    assert_ne!(r["rev"].as_str(), Some(rev.as_str()));
+    assert_eq!(w.text_of(0), "b");
+}
+
+#[test]
+fn every_block_command_takes_expected_rev() {
+    let mut w = W::new("a\n");
+    let a = w.block(0);
+    let p = w.page.clone();
+    for (id, params) in [
+        ("block.insert", json!({ "page": p, "type": "paragraph" })),
+        ("block.turnInto", json!({ "page": p, "block": a, "type": "heading", "level": 1 })),
+        ("block.delete", json!({ "page": p, "block": a })),
+    ] {
+        let mut params = params;
+        params["expectedRev"] = json!("stale");
+        assert_eq!(w.err(id, params).code.as_str(), "conflict", "{id}");
+    }
+}
+
+#[test]
+fn text_that_looks_like_a_written_form_is_escaped_in_turn_and_round_trips() {
+    for (typed, written) in [("&nbsp;", "\\&nbsp;"), ("&#32;x", "\\&#32;x"), ("\\# x", "\\\\# x"), ("1\\. x", "1\\\\. x")] {
+        let mut w = W::new("seed\n");
+        let a = w.block(0);
+        w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
+        assert!(w.file().contains(&format!("\n{written}\n")), "{typed:?}: {:?}", w.file());
+        let mut again = reopen(&w);
+        assert_eq!(again.text_of(0), typed);
+    }
+}

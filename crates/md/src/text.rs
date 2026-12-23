@@ -4,9 +4,10 @@
 //! here, US-L1-14). Reading accepts ATX and setext headings; a changed heading is written as ATX.
 //! Writing checks that the text reads back as the same block: text that would start another kind
 //! of block (a lone `#`, a leading `-`) gets a backslash in front, and text that cannot be made
-//! to read back is refused. Two forms are chosen here: an empty paragraph is written `&nbsp;`
-//! (an empty block cannot exist in a file), and trailing spaces typed at the end of a block are
-//! kept, so typing a space and then a letter does not lose the space.
+//! to read back is refused. Per file-format §4.5: an empty paragraph is written `&nbsp;` (an empty
+//! block cannot exist in a file), trailing spaces typed at the end of a block are written as typed,
+//! and typed text that looks like a written form (`&nbsp;` alone, a leading `&#32;`, `\# x`) is
+//! escaped in turn (`\&nbsp;`, `\&#32;`, `\\# x`).
 
 use crate::{BlockKind, Document};
 
@@ -50,14 +51,13 @@ impl TextError {
     }
 }
 
-/// The empty paragraph's written form. PENDING SPEC ANSWER (US-L1-03): an empty block cannot
-/// exist in a file; this is the only place that chooses the form.
+/// The empty paragraph's written form (file-format §4.5).
 const EMPTY_PARAGRAPH: &str = "&nbsp;";
 
-/// The text as it is written at the end of a block. PENDING SPEC ANSWER (US-L1-03): file-format §8
-/// says "no trailing spaces", but a space typed at the end must survive until the next letter, so
-/// it is kept. Trimming here (`text.trim_end_matches([' ', '\t']).to_string()`) is the one-line
-/// change if the spec says so.
+/// The empty paragraph's marker typed as text, written escaped.
+const ESCAPED_EMPTY: &str = "\\&nbsp;";
+
+/// The text as it is written at the end of a block: as typed (file-format §4.5 and §8).
 fn written_end(text: &str) -> String {
     text.to_string()
 }
@@ -116,12 +116,17 @@ fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
                 None
             } else if text == EMPTY_PARAGRAPH {
                 Some(TextBlock { kind: TextKind::Paragraph, text: String::new() })
+            } else if text == ESCAPED_EMPTY {
+                Some(TextBlock { kind: TextKind::Paragraph, text: EMPTY_PARAGRAPH.to_string() })
             } else {
                 Some(TextBlock { kind: TextKind::Paragraph, text: unescape_lines(&text) })
             }
         }
         BlockKind::Heading => read_heading(src).map(|mut h| {
-            h.text = unref_lead(&h.text);
+            h.text = match h.text.strip_prefix('\\').filter(|r| is_ref_lead(r)) {
+                Some(r) => r.to_string(),
+                None => unref_lead(&h.text),
+            };
             h
         }),
         _ => None,
@@ -164,6 +169,22 @@ fn unref_lead(t: &str) -> String {
     }
 }
 
+/// Whether the line starts with the character reference of a space or tab.
+fn is_ref_lead(line: &str) -> bool {
+    line.starts_with("&#32;") || line.starts_with("&#9;")
+}
+
+/// The length of the backslashes after a leading number and whether `.` or `)` follows them.
+fn number_backslashes(line: &str) -> Option<(usize, usize)> {
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = line.get(digits..)?;
+    let slashes = rest.chars().take_while(|c| *c == '\\').count();
+    rest.get(slashes..)?.starts_with(['.', ')']).then_some((digits, slashes))
+}
+
 /// Whether `text` (one paragraph source) is read as exactly that paragraph by this reader, before
 /// any unescaping.
 fn reads_plain(text: &str) -> bool {
@@ -178,7 +199,15 @@ fn reads_plain(text: &str) -> bool {
 /// (it starts a block, ends the paragraph, is a setext underline, or starts with a space that a
 /// viewer strips). The first line is judged alone; a later one after a plain line.
 fn needs_escape(line: &str, i: usize) -> bool {
-    if line.starts_with([' ', '\t']) {
+    if line.starts_with([' ', '\t']) || is_ref_lead(line) {
+        return true;
+    }
+    // Text that looks like an escape written by us (`\# x`, `1\. x`) is escaped in turn.
+    if let Some(rest) = line.strip_prefix('\\') {
+        if needs_escape(rest, i) {
+            return true;
+        }
+    } else if number_backslashes(line).is_some_and(|(_, n)| n > 0) {
         return true;
     }
     let candidate = line.chars().next().is_some_and(|c| c.is_ascii_punctuation() || c.is_ascii_digit());
@@ -195,7 +224,8 @@ fn escape_line(line: &str) -> Option<String> {
     let digits = line.chars().take_while(char::is_ascii_digit).count();
     if digits > 0 {
         let rest = line.get(digits..)?;
-        return rest.starts_with(['.', ')']).then(|| format!("{}\\{rest}", line.get(..digits).unwrap_or("")));
+        let slashes = rest.chars().take_while(|c| *c == '\\').count();
+        return rest.get(slashes..)?.starts_with(['.', ')']).then(|| format!("{}\\{rest}", line.get(..digits).unwrap_or("")));
     }
     line.chars().next().filter(char::is_ascii_punctuation).map(|_| format!("\\{line}"))
 }
@@ -210,7 +240,7 @@ fn unescape_line(line: &str, i: usize) -> String {
     let plain = if digits > 0 {
         line.get(digits..)
             .and_then(|r| r.strip_prefix('\\'))
-            .filter(|r| r.starts_with(['.', ')']))
+            .filter(|r| r.trim_start_matches('\\').starts_with(['.', ')']))
             .map(|r| format!("{}{r}", line.get(..digits).unwrap_or("")))
     } else {
         line.strip_prefix('\\').filter(|r| r.chars().next().is_some_and(|c| c.is_ascii_punctuation())).map(str::to_string)
@@ -226,6 +256,9 @@ fn unescape_lines(text: &str) -> String {
 }
 
 fn escape_lines(text: &str) -> Option<String> {
+    if text == EMPTY_PARAGRAPH {
+        return Some(ESCAPED_EMPTY.to_string());
+    }
     let mut out = Vec::new();
     for (i, l) in text.split('\n').enumerate() {
         out.push(if needs_escape(l, i) { escape_line(l)? } else { l.to_string() });
@@ -256,6 +289,9 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
             // (written, held): the model text is kept, but a trailing `#` is escaped in both.
             let mut tries = vec![(text.to_string(), text.to_string())];
             tries.extend(lead_fixed(text).map(|w| (w, text.to_string())));
+            if is_ref_lead(text) {
+                tries.push((format!("\\{text}"), text.to_string()));
+            }
             for (w, h) in tries.clone() {
                 if let (Some(wc), Some(hc)) = (w.strip_suffix('#'), h.strip_suffix('#')) {
                     tries.push((format!("{wc}\\#"), format!("{hc}\\#")));

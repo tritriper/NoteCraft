@@ -206,10 +206,25 @@ fn paragraph_lines_that_would_start_a_block_get_commonmark_escapes_and_read_back
 }
 
 #[test]
-fn what_commonmark_cannot_hold_stays_unrepresentable() {
-    // A line that is itself an escape or a character reference at the start would read back
-    // changed; so would the empty-paragraph marker.
-    for text in ["\\# x", "&#32;x", "&nbsp;", "a\r\nb"] {
-        assert_eq!(render_text(TextKind::Paragraph, text), Err(TextError::Unrepresentable), "{text:?}");
+fn text_that_looks_like_a_written_form_is_escaped_in_turn_and_reads_back() {
+    // file-format §4.5: `&nbsp;` alone, a leading `&#32;`, `\# x` and the like.
+    for (text, written) in [
+        ("&nbsp;", "\\&nbsp;"),
+        ("&#32;x", "\\&#32;x"),
+        ("&#9;x", "\\&#9;x"),
+        ("\\# x", "\\\\# x"),
+        ("\\- x", "\\\\- x"),
+        ("1\\. x", "1\\\\. x"),
+        ("a\n\\# x", "a\n\\\\# x"),
+    ] {
+        let (source, held) = render_text(TextKind::Paragraph, text).unwrap();
+        assert_eq!((source.as_str(), held.as_str()), (written, text));
+        let doc = Document::parse(&format!("{source}\n"));
+        assert_eq!(doc.len(), 1, "{text:?}");
+        assert_eq!(doc.text_block(0), Some(TextBlock { kind: TextKind::Paragraph, text: text.to_string() }));
     }
+    assert_eq!(render_text(TextKind::Paragraph, "a\r\nb"), Err(TextError::Unrepresentable));
+    let (source, held) = render_text(TextKind::Heading(1), "&#32;x").unwrap();
+    assert_eq!(source, "# \\&#32;x");
+    assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), Some(TextBlock { kind: TextKind::Heading(1), text: held }));
 }

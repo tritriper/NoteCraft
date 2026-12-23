@@ -35,7 +35,7 @@ static PROPS_FIELDS: [Field; 6] = [
     Field { name: "icon", kind: Kind::String { max_len: 32 }, required: false, description: "callout icon (a later story)" },
     Field { name: "caption", kind: Kind::String { max_len: 1000 }, required: false, description: "image caption (a later story)" },
 ];
-static INSERT_FIELDS: [Field; 6] = [
+static INSERT_FIELDS: [Field; 7] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field {
         name: "type",
@@ -47,21 +47,45 @@ static INSERT_FIELDS: [Field; 6] = [
     Field { name: "parent", kind: Kind::Id, required: false, description: "a parent block (nesting comes in a later story)" },
     Field { name: "markdown", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: false, description: "the inline Markdown text" },
     Field { name: "props", kind: Kind::Object(&PROPS_FIELDS), required: false, description: "level for a heading" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
 ];
-static SET_TEXT_FIELDS: [Field; 3] = [
+static SET_TEXT_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
     Field { name: "markdown", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: true, description: "the inline Markdown text" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
 ];
-static TURN_FIELDS: [Field; 4] = [
+static TURN_FIELDS: [Field; 5] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
     Field { name: "type", kind: Kind::String { max_len: 32 }, required: true, description: "paragraph or heading" },
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
 ];
-static BLOCK_FIELDS: [Field; 2] = [
+static BLOCK_FIELDS: [Field; 3] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
 ];
 static SELECT_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
@@ -180,7 +204,16 @@ fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open
     let r = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&r, "page")?;
-    open_page(ctx, locate(&tree, id, write)?, write)
+    let open = open_page(ctx, locate(&tree, id, write)?, write)?;
+    if let Some(want) = p.get("expectedRev").and_then(Value::as_str) {
+        let current = rev_of(open.text.as_bytes());
+        if want != current {
+            return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since revision {want}", open.page.path))
+                .with_detail("currentRev", current)
+                .with_detail("path", open.page.path.as_str()));
+        }
+    }
+    Ok(open)
 }
 
 /// The file text after the document's changes; an adopted file gets its front matter with its
