@@ -5,6 +5,7 @@ mod parity;
 mod screenshot;
 mod shell;
 mod shell_control;
+mod shell_icon;
 mod shell_page;
 mod shell_review;
 mod shell_shortcuts;

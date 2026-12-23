@@ -9,6 +9,7 @@ mod failures;
 mod gate_2_1;
 mod gate_2_3;
 mod hostile;
+mod icon_duplicate;
 mod lock;
 mod pages;
 mod pages_crash;
