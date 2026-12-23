@@ -13,7 +13,7 @@ mod headings;
 pub mod links;
 mod text;
 
-pub use headings::{Heading, headings};
+pub use headings::{Heading, headings, marks};
 pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;

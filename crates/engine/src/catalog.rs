@@ -324,6 +324,7 @@ pub const ROWS: &[Row] = &[
 /// which US-L1-02 registered; the merge behaviour is US-L1-19. F-BL-05/08/09 name `block.insert`,
 /// which US-L1-03 registered for paragraphs and headings only.
 pub const NOT_YET: &[(&str, &str)] = &[
+    ("F-AG-04", "whole-page replace waits for US-L1-22 (AT-L1-12-g)"),
     ("F-PG-10", "merge behaviour is US-L1-19"),
     ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
     ("F-DB-03", "rows are L2"),

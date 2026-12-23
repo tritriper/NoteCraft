@@ -76,6 +76,7 @@ fn markdown_that_would_change_the_rest_of_the_page_is_refused() {
         let before = w.disk();
         let e = w.replace(json!({ "heading": "A", "markdown": markdown })).unwrap_err();
         assert_eq!(e.code.as_str(), "invalid_params", "{e}");
+        assert_eq!(e.details["reason"], json!("unclosedBlock"), "{e}");
         assert_eq!(w.disk(), before, "{markdown}");
     }
 }
@@ -95,5 +96,83 @@ fn a_heading_is_named_once_by_its_exact_text_or_its_index() {
         let e = w.replace(params.clone()).unwrap_err();
         assert_eq!(e.code.as_str(), code, "{params}: {e}");
     }
+    assert_eq!(w.disk(), before);
+}
+
+fn toggle(level: u8) -> String {
+    format!("<details data-heading=\"{level}\">\n<summary>Plan</summary>\n\nprecious\n\n</details>\n")
+}
+
+#[test]
+fn a_toggle_heading_of_the_same_or_a_higher_level_ends_the_section() {
+    for level in [1, 2] {
+        let t = toggle(level);
+        check(&format!("## A\n\nold\n\n{t}\n## B\n"), "A", "new", &format!("## A\n\nnew\n\n{t}\n## B\n"));
+        check(&format!("## A\n\nold\n\n{t}"), "A", "## Z\n\nnew", &format!("## Z\n\nnew\n\n{t}"));
+    }
+    // A lower one is part of the section.
+    check(&format!("## A\n\nold\n\n{}\n## B\n", toggle(3)), "A", "new", "## A\n\nnew\n\n## B\n");
+}
+
+#[test]
+fn a_toggle_heading_is_not_addressed_counted_or_swallowed() {
+    let body = format!("## A\n\nold\n\n{}\n## B\n\nkept\n", toggle(2));
+    let mut w = W::new(&body);
+    let before = w.disk();
+    let page = w.page.clone();
+    let outline = w.s.run("page.get", &json!({ "page": page, "format": "outline" }), &Actor::app()).unwrap();
+    let heads = outline["headings"].as_array().unwrap();
+    assert_eq!(heads.len(), 2, "{outline}");
+    assert_eq!(heads[1]["text"], json!("B"), "{outline}");
+    assert_eq!(heads[0]["size"].as_u64().unwrap(), "## A\n\nold\n".chars().count() as u64);
+    let e = w.replace(json!({ "heading": "Plan", "markdown": "x" })).unwrap_err();
+    assert_eq!(e.code.as_str(), "not_found", "{e}");
+    // An open block that would swallow the toggle heading is refused.
+    let mut lone = W::new(&format!("## A\n\nold\n\n{}", toggle(2)));
+    let lone_before = lone.disk();
+    let e = lone.replace(json!({ "heading": "A", "markdown": "```\nnever closed" })).unwrap_err();
+    assert_eq!(e.details["reason"], json!("unclosedBlock"), "{e}");
+    assert_eq!(lone.disk(), lone_before);
+    assert_eq!(w.disk(), before);
+}
+
+#[test]
+fn page_get_blocks_of_a_section_are_those_of_that_section_only() {
+    let mut w = W::new("Intro\n\n## A\n\none\n\n## B\n\ntwo\n");
+    let page = w.page.clone();
+    for params in [json!({ "page": page, "format": "blocks", "section": "A" }), json!({ "page": page, "format": "blocks", "headingIndex": 0 })] {
+        let r = w.s.run("page.get", &params, &Actor::app()).unwrap();
+        let text: Vec<&str> = r["blocks"].as_array().unwrap().iter().filter_map(|b| b["markdown"].as_str()).collect();
+        assert_eq!(text, ["A", "one"], "{r}");
+    }
+}
+
+#[test]
+fn replaced_blocks_counts_the_old_blocks_that_were_replaced() {
+    let body = "## A\n\none\n\ntwo\n\n## B\n\nkept\n";
+    // The content only, then the heading with it.
+    for (markdown, count) in [("x", 2), ("## C\n\nx", 3)] {
+        let r = W::new(body).replace(json!({ "heading": "A", "markdown": markdown })).unwrap();
+        assert_eq!(r["replacedBlocks"], json!(count), "{markdown:?}");
+    }
+}
+
+#[test]
+fn a_file_with_carriage_returns_keeps_its_line_endings_and_blank_lines() {
+    check("## A\r\rold\r\r## B\r", "A", "new", "## A\r\rnew\r\r## B\r");
+    check("## A\r## B\r", "A", "one\ntwo", "## A\r\rone\rtwo\r## B\r");
+    check("## A\r\rold\r\r\r## B\r", "A", "\r\nnew\r\n", "## A\r\rnew\r\r\r## B\r");
+}
+
+#[test]
+fn create_if_missing_says_what_is_missing() {
+    let mut w = W::new("## A\n\nx\n");
+    let before = w.disk();
+    let e = w.replace(json!({ "headingIndex": 7, "markdown": "y", "createIfMissing": true })).unwrap_err();
+    assert_eq!(e.code.as_str(), "not_found", "{e}");
+    assert!(e.message.contains("headingIndex"), "{e}");
+    let e = w.replace(json!({ "heading": "Z", "markdown": "y", "createIfMissing": true })).unwrap_err();
+    assert_eq!(e.code.as_str(), "unsupported", "{e}");
+    assert!(e.message.contains("not supported yet"), "{e}");
     assert_eq!(w.disk(), before);
 }

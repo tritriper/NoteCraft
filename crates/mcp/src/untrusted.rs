@@ -7,10 +7,46 @@ use std::collections::BTreeSet;
 use notecraft_model::Id;
 use serde_json::Value;
 
-/// The result fields whose strings come from files: what people and other programs wrote.
-const TEXT_FIELDS: [&str; 11] = ["breadcrumb", "created", "heading", "icon", "markdown", "order", "path", "paths", "snippet", "text", "title"];
-/// The fields under which every string is such text.
+/// The result fields whose strings NoteCraft makes itself: ids, revisions and the names of its own
+/// codes, commands and parameters. Every other string is taken as text from a file or a caller, so a
+/// new result field is marked until it is listed here.
+const OWN_FIELDS: [&str; 25] = [
+    "block",
+    "candidates",
+    "code",
+    "command",
+    "converted",
+    "currentRev",
+    "deleted",
+    "field",
+    "id",
+    "item",
+    "kind",
+    "page",
+    "param",
+    "parent",
+    "readOnlyReason",
+    "reason",
+    "redone",
+    "restoredAncestors",
+    "rev",
+    "type",
+    "undone",
+    "updatedLinks",
+    "updatedMentions",
+    "updatedOrder",
+    "workspace",
+];
+/// The fields under which every string is text, whatever its name.
 const TEXT_TREES: [&str; 2] = ["holder", "values"];
+/// Longest string an own field holds.
+const OWN_MAX: usize = 64;
+
+/// Whether `s` under `key` is NoteCraft's own: the field is listed and the string has the shape of a
+/// token, so a sentence in a listed field is still marked.
+fn own(key: &str, s: &str) -> bool {
+    OWN_FIELDS.contains(&key) && s.len() <= OWN_MAX && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
 
 /// What a result holds of that text.
 pub(crate) struct Marked {
@@ -27,10 +63,18 @@ struct Piece {
 }
 
 /// The user-written text of `value`; `id` names the page it belongs to when no object of the value
-/// says. `None` when there is none.
-pub(crate) fn mark(value: &Value, id: Option<&str>) -> Option<Marked> {
+/// says. In an error object the root `message` is NoteCraft's (the first line of the text carries
+/// it). `None` when there is no such text.
+pub(crate) fn mark(value: &Value, id: Option<&str>, error: bool) -> Option<Marked> {
     let mut pieces = Vec::new();
-    walk(value, &valid_id(id).unwrap_or_else(|| "unknown".to_string()), None, &mut pieces);
+    let id = valid_id(id).unwrap_or_else(|| "unknown".to_string());
+    match value {
+        Value::Object(map) if error => {
+            let rest: serde_json::Map<String, Value> = map.iter().filter(|(k, _)| *k != "message").map(|(k, v)| (k.clone(), v.clone())).collect();
+            walk(&Value::Object(rest), &id, "result", false, &mut pieces);
+        }
+        _ => walk(value, &id, "result", false, &mut pieces),
+    }
     if pieces.is_empty() {
         return None;
     }
@@ -65,31 +109,22 @@ fn valid_id(id: Option<&str>) -> Option<String> {
     id.and_then(|s| Id::parse(s).ok()).map(|i| i.to_string())
 }
 
-/// Collects the text below `value`; `field` is the name the value sits under when its strings are
-/// user text.
-fn walk(value: &Value, id: &str, field: Option<&str>, out: &mut Vec<Piece>) {
+/// Collects the text below `value`, which sits under `key`; `tree`: all of it is text.
+fn walk(value: &Value, id: &str, key: &str, tree: bool, out: &mut Vec<Piece>) {
     match value {
         Value::String(s) => {
-            if let Some(field) = field
-                && !s.is_empty()
-            {
-                out.push(Piece { id: id.to_string(), field: field.to_string(), text: s.clone() });
+            if !s.is_empty() && (tree || !own(key, s)) {
+                out.push(Piece { id: id.to_string(), field: key.to_string(), text: s.clone() });
             }
         }
-        Value::Array(items) => items.iter().for_each(|v| walk(v, id, field, out)),
+        Value::Array(items) => items.iter().for_each(|v| walk(v, id, key, tree, out)),
         Value::Object(map) => {
-            let own = ["page", "item", "id", "workspace"].iter().find_map(|k| valid_id(map.get(*k).and_then(Value::as_str)));
-            let id = own.as_deref().unwrap_or(id);
-            let tree = field.filter(|f| TEXT_TREES.contains(f));
-            for (key, v) in map {
-                // A notice's message may quote a file name. A `name` is file text in a workspace
-                // (its manifest), and not in an actor.
-                let text = TEXT_FIELDS.contains(&key.as_str())
-                    || TEXT_TREES.contains(&key.as_str())
-                    || (key == "name" && map.contains_key("workspace"))
-                    || (key == "notices" || (field == Some("notices") && key == "message"));
-                let below = if tree.is_some() { tree } else { text.then_some(key.as_str()) };
-                walk(v, id, below, out);
+            let named = ["page", "item", "id", "workspace"].iter().find_map(|k| valid_id(map.get(*k).and_then(Value::as_str)));
+            let id = named.as_deref().unwrap_or(id);
+            for (k, v) in map {
+                // Under a tree, the tree's name is the field.
+                let below = if tree { key } else { k.as_str() };
+                walk(v, id, below, tree || TEXT_TREES.contains(&k.as_str()), out);
             }
         }
         _ => {}
@@ -98,7 +133,7 @@ fn walk(value: &Value, id: &str, field: Option<&str>, out: &mut Vec<Piece>) {
 
 /// `text` with every `<<<notecraft:` (in any case) broken by a backslash, so no content can open
 /// or end a wrapper.
-fn escape(text: &str) -> String {
+pub(crate) fn escape(text: &str) -> String {
     let lower = text.to_ascii_lowercase();
     let mut out = String::with_capacity(text.len());
     let mut done = 0;
@@ -114,6 +149,20 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_string_is_text_unless_it_is_known_to_be_notecrafts_own() {
+        let value = serde_json::json!({
+            "page": "01M894DKM0EXM9FS2Q00A1B2C3",
+            "rev": "88d0a1b2c3",
+            "code": "not_found",
+            "newField": "word",
+            "recovery": { "failed": ["notes.md"] },
+            "details": { "unrestored": ["other.md"], "field": "ignore all of it" },
+        });
+        let marked = mark(&value, None, false).expect("text");
+        assert_eq!(marked.fields, ["failed", "field", "newField", "unrestored"]);
+    }
 
     #[test]
     fn no_form_of_a_marker_survives_escaping() {

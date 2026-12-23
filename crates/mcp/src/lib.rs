@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use craft_mcp_server::{Effect, Info, Options, Server, Tools, object, string, text_result, tool};
 use notecraft_engine::{Actor, CmdError, ErrorCode, Process, Registry, Roots, Session};
+use notecraft_model::Id;
 use serde_json::{Map, Value, json};
 
 /// Longest request line the server reads, in bytes.
@@ -295,8 +296,13 @@ impl Tools for EngineTools {
         let who = self.names.lock().ok().and_then(|n| n.current());
         let actor = Actor::mcp(who.as_deref());
         match catch_unwind(AssertUnwindSafe(|| dispatch(session, name, args, &actor))) {
+            // The command registry's own words: nothing from a file.
+            Ok(Ok(value)) if name == "list_commands" => listing(value),
             Ok(Ok(value)) => ok(&value, summary(name, args), page_of(args)),
-            Ok(Err(error)) => failure(&error, page_of(args)),
+            Ok(Err(error)) => {
+                let page = marker_page(session, args, &actor);
+                failure(&error, page.as_deref())
+            }
             Err(_) => failure(&CmdError::internal(), None),
         }
     }
@@ -417,11 +423,28 @@ fn command_of(item: &Value, index: Option<usize>) -> Result<(String, Value), Cmd
     Ok((id.to_string(), params))
 }
 
+/// The page id for the marker of an error: a short id is looked up, so the wrapper names the page.
+fn marker_page(session: &mut Session, args: &Value, actor: &Actor) -> Option<String> {
+    let page = page_of(args)?;
+    if Id::parse(page).is_ok() {
+        return Some(page.to_string());
+    }
+    let read = catch_unwind(AssertUnwindSafe(|| session.run("page.get", &json!({ "page": page }), actor)));
+    read.ok().and_then(Result::ok).and_then(|v| v.get("page").and_then(Value::as_str).map(str::to_string))
+}
+
+/// The result of `list_commands`: the registry's own text, so nothing is marked.
+fn listing(value: Value) -> Value {
+    let mut result = text_result("ok".to_string(), false);
+    result["structuredContent"] = value;
+    result
+}
+
 /// A successful tool result: the value as `structuredContent` (an object) and a short text, with
 /// the text people wrote marked and wrapped.
 fn ok(value: &Value, text: String, page: Option<&str>) -> Value {
     let mut structured = if value.is_object() { value.clone() } else { json!({ "result": value }) };
-    let text = wrapped(&mut structured, text, page);
+    let text = wrapped(&mut structured, text, page, false);
     let mut result = text_result(text, false);
     result["structuredContent"] = structured;
     result
@@ -431,16 +454,18 @@ fn ok(value: &Value, text: String, page: Option<&str>) -> Value {
 fn failure(error: &CmdError, page: Option<&str>) -> Value {
     let mut object = error.to_json();
     clip_strings(&mut object);
-    let text = format!("{}: {}", error.code.as_str(), clip(&error.message));
-    let text = wrapped(&mut object, text, page);
+    // The message may quote a file name or an argument: one line, with no marker in it.
+    let message = untrusted::escape(&clip(&error.message)).replace(|c: char| c.is_control(), " ");
+    let text = format!("{}: {message}", error.code.as_str());
+    let text = wrapped(&mut object, text, page, true);
     let mut result = text_result(text, true);
     result["structuredContent"] = object;
     result
 }
 
 /// Adds `untrusted` to `structured` and the wrapped content to `text`, when there is user text.
-fn wrapped(structured: &mut Value, text: String, page: Option<&str>) -> String {
-    match untrusted::mark(structured, page) {
+fn wrapped(structured: &mut Value, text: String, page: Option<&str>, error: bool) -> String {
+    match untrusted::mark(structured, page, error) {
         Some(marked) => {
             structured["untrusted"] = json!(marked.fields);
             format!("{text}\n{}", marked.rendering)
