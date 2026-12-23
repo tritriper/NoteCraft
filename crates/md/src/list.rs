@@ -3,8 +3,9 @@
 //! A list is a flat sequence of items in file order, each with its depth, so nothing here recurses
 //! on the input. An item holds inline text only: a list with anything else in an item (a second
 //! paragraph, code, a quote, a heading, a numbered to-do, more than `MAX_LIST_DEPTH` levels) has
-//! no model and stays raw. A changed list is written in the canonical form: `- `, `- [ ] `,
-//! `- [x] ` or numbers from 1, children indented under their parent's text.
+//! no model and stays raw. A new list is written in the canonical form: `- `, `- [ ] `, `- [x] `
+//! or numbers from 1, children indented under their parent's text; a list that was read is
+//! written over its own source (`patch` module).
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
@@ -31,11 +32,11 @@ pub struct ListItem {
 }
 
 /// An item as the parser reports it, before its text is read.
-struct Found {
+pub(crate) struct Found {
     depth: u8,
     numbered: bool,
     checked: Option<bool>,
-    start: usize,
+    pub(crate) start: usize,
     end: usize,
     first_inline: Option<usize>,
     paragraph: bool,
@@ -43,12 +44,17 @@ struct Found {
 }
 
 /// The item structure of a list block's source; `None` when the model cannot hold it.
-fn found(src: &str) -> Option<Vec<Found>> {
+pub(crate) fn found(src: &str) -> Option<Vec<Found>> {
     let mut lists: Vec<bool> = Vec::new();
     let mut items: Vec<Found> = Vec::new();
     let mut open: Vec<usize> = Vec::new();
     let mut roots = 0usize;
-    for (event, span) in Parser::new_ext(src, options()).into_offset_iter() {
+    let parser = Parser::new_ext(src, options());
+    // A link reference definition has no event: rewriting the list would drop it.
+    if parser.reference_definitions().iter().next().is_some() {
+        return None;
+    }
+    for (event, span) in parser.into_offset_iter() {
         let inline = match event {
             Event::Start(Tag::List(start)) => {
                 if lists.is_empty() {
@@ -122,7 +128,7 @@ fn found(src: &str) -> Option<Vec<Found>> {
 }
 
 /// What follows the list marker (and the to-do box), as an offset in `item`.
-fn content_start(item: &str, task: bool) -> Option<usize> {
+pub(crate) fn content_start(item: &str, task: bool) -> Option<usize> {
     const BLANK: [char; 4] = [' ', '\t', '\r', '\n'];
     let marker = item.trim_start_matches(BLANK);
     let rest = match marker.strip_prefix(['-', '*', '+']) {
@@ -206,7 +212,7 @@ pub(crate) fn read_list(src: &str) -> Option<Vec<ListItem>> {
 }
 
 /// The text of one item as it is written after its marker.
-fn item_source(text: &str) -> Result<String, TextError> {
+pub(crate) fn item_source(text: &str) -> Result<String, TextError> {
     if text.is_empty() {
         return Ok(String::new());
     }

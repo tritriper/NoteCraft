@@ -1,5 +1,5 @@
 //! Acceptance tests of US-L1-04, engine half: lists and to-dos through `page.get`, `block.*`,
-//! `select.set` and `text.*` (AT-L1-04-a to -d). Every check reads the file back.
+//! `select.set` and `text.*` (AT-L1-04-a to -f). Every check reads the file back.
 
 use std::path::PathBuf;
 
@@ -172,7 +172,7 @@ fn at_l1_04_b_ticking_a_to_do_writes_an_x_and_only_a_to_do_can_be_ticked() {
     let mut w = W::new("keep  me\n\n* [ ] task\n* plain\n\n* untouched\n");
     let (task, plain) = (w.id(1), w.id(2));
     w.ok("block.setChecked", json!({ "block": task, "checked": true }));
-    assert_eq!(w.body(), "keep  me\n\n- [x] task\n- plain\n- untouched\n");
+    assert_eq!(w.body(), "keep  me\n\n* [x] task\n* plain\n\n* untouched\n");
     assert_eq!(w.blocks()[1]["checked"], true);
     let e = w.err("block.setChecked", json!({ "block": plain, "checked": true }));
     assert_eq!(e.code.as_str(), "invalid_params");
@@ -200,7 +200,7 @@ fn an_untouched_list_keeps_its_bytes_when_another_block_changes() {
     // A changed CRLF list is written with CRLF.
     let b = w.id(1);
     w.ok("block.setChecked", json!({ "block": b, "checked": false }));
-    assert_eq!(w.body(), "- a\r\n  - [ ] b\r\n\r\nnew\r\n\r\n5) c\r\n6) d\r\n");
+    assert_eq!(w.body(), "*   a\r\n    * [ ] b\r\n\r\nnew\r\n\r\n5) c\r\n6) d\r\n");
 }
 
 // ---- AT-L1-04-c ----
@@ -218,13 +218,136 @@ fn at_l1_04_c_enter_in_an_empty_item_makes_a_paragraph() {
     assert_eq!(w.body(), "- a\n- [ ] b\n\ndone\n");
 }
 
+// ---- AT-L1-04-e ----
+
 #[test]
-fn enter_in_an_empty_nested_item_outdents_it_into_a_paragraph() {
-    let mut w = W::new("- a\n  - &nbsp;\n- c\n");
-    w.caret(1, 0);
+fn at_l1_04_e_enter_in_an_empty_item_two_levels_deep_moves_out_one_level_at_a_time() {
+    let mut w = W::new("- a\n  - b\n    - &nbsp;\n");
+    let empty = w.id(2);
+    w.caret(2, 0);
     w.enter();
-    assert_eq!(w.shape(), ["bulleted:0:a", "paragraph:0:", "bulleted:0:c"]);
-    assert_eq!(w.body(), "- a\n\n&nbsp;\n\n- c\n");
+    assert_eq!(w.shape(), ["bulleted:0:a", "bulleted:1:b", "bulleted:1:"]);
+    w.enter();
+    assert_eq!(w.shape(), ["bulleted:0:a", "bulleted:1:b", "bulleted:0:"]);
+    w.enter();
+    assert_eq!(w.shape(), ["bulleted:0:a", "bulleted:1:b", "paragraph:0:"]);
+    assert_eq!(w.body(), "- a\n  - b\n\n&nbsp;\n");
+    assert_eq!(w.id(2), empty, "the block keeps its id");
+}
+
+// ---- AT-L1-04-f ----
+
+#[test]
+fn at_l1_04_f_changing_one_item_of_a_loose_list_changes_only_its_lines() {
+    let body = "* [ ] a\n\n* [ ] b\n\n* [ ] c\n";
+    let mut w = W::new(body);
+    let b = w.id(1);
+    w.ok("block.setChecked", json!({ "block": b, "checked": true }));
+    assert_eq!(w.body(), "* [ ] a\n\n* [x] b\n\n* [ ] c\n");
+    w.ok("block.setText", json!({ "block": b, "markdown": "B" }));
+    assert_eq!(w.body(), "* [ ] a\n\n* [x] B\n\n* [ ] c\n");
+}
+
+#[test]
+fn other_items_keep_their_own_spelling_when_one_changes() {
+    let body = "+   one\n      more\n\n\n+   two\n    + [X]  sub\n+ three\n";
+    let mut w = W::new(body);
+    let three = w.id(3);
+    w.ok("block.setText", json!({ "block": three, "markdown": "3" }));
+    assert_eq!(w.body(), body.replace("three", "3"));
+    let crlf = "1) a\r\n\r\n2) b\r\n";
+    let mut w = W::new(crlf);
+    let b = w.id(1);
+    w.ok("block.setText", json!({ "block": b, "markdown": "B" }));
+    assert_eq!(w.body(), crlf.replace('b', "B"));
+}
+
+#[test]
+fn a_new_item_takes_the_spacing_and_marker_of_its_neighbours() {
+    let mut w = W::new("* a\n\n* b\n");
+    let a = w.id(0);
+    w.ok("block.insert", json!({ "type": "bulleted", "after": a, "markdown": "new" }));
+    assert_eq!(w.body(), "* a\n\n* new\n\n* b\n");
+    w.ok("block.insert", json!({ "type": "bulleted", "markdown": "end" }));
+    assert_eq!(w.body(), "* a\n\n* new\n\n* b\n\n* end\n");
+    w.ok("block.delete", json!({ "block": a }));
+    assert_eq!(w.body(), "* new\n\n* b\n\n* end\n");
+    let mut w = W::new("* a\n* b\n");
+    let a = w.id(0);
+    w.ok("block.insert", json!({ "type": "todo", "after": a, "markdown": "new" }));
+    assert_eq!(w.body(), "* a\n* [ ] new\n* b\n");
+}
+
+#[test]
+fn a_loose_numbered_list_is_renumbered_and_keeps_its_blank_lines() {
+    let mut w = W::new("1) a\n\n2) b\n\n3) c\n");
+    let a = w.id(0);
+    w.ok("block.insert", json!({ "type": "numbered", "after": a, "markdown": "new" }));
+    assert_eq!(w.body(), "1) a\n\n2) new\n\n3) b\n\n4) c\n");
+    // Ten and over is one column wider: what is under the item moves with it.
+    let mut w = W::new("9. a\n\n9. b\n   - child\n");
+    let mut last = w.id(0);
+    for n in 0..8 {
+        last = w.ok("block.insert", json!({ "type": "numbered", "after": last, "markdown": n.to_string() }))["block"].as_str().unwrap().to_string();
+    }
+    assert!(w.body().ends_with("10. b\n    - child\n"), "{:?}", w.body());
+    assert_eq!(w.shape().last().unwrap(), "bulleted:1:child");
+}
+
+// ---- separate lists ----
+
+#[test]
+fn lists_that_were_separate_when_read_are_not_merged() {
+    for (body, changed) in [("* keep\n\n- [ ] t\n", "* keep\n\n- [x] t\n"), ("* keep\n- [ ] t\n", "* keep\n\n- [x] t\n")] {
+        let mut w = W::new(body);
+        let t = w.id(1);
+        w.ok("block.setChecked", json!({ "block": t, "checked": true }));
+        assert_eq!(w.body(), changed);
+    }
+    let mut w = W::new("1) keep\n\n1. b\n");
+    let b = w.id(1);
+    w.ok("block.setText", json!({ "block": b, "markdown": "B" }));
+    assert_eq!(w.body(), "1) keep\n\n1. B\n");
+}
+
+#[test]
+fn numbered_lists_that_become_adjacent_are_renumbered() {
+    let mut w = W::new("1. a\n\ntext\n\n1. b\n");
+    let text = w.id(1);
+    w.ok("block.delete", json!({ "block": text }));
+    assert_eq!(w.body(), "1. a\n2. b\n");
+    // Lists with different markers stay apart, each as it was.
+    let mut w = W::new("* a\n\ntext\n\n- b\n");
+    let text = w.id(1);
+    w.ok("block.delete", json!({ "block": text }));
+    assert_eq!(w.body(), "* a\n\n- b\n");
+}
+
+/// A link reference definition has no block of its own inside a list: the list is kept raw.
+#[test]
+fn a_reference_definition_in_a_list_is_never_dropped() {
+    let body = "- [ ] a\n  - b\n\n  [r]: /x\n- c\n\nsee [r]\n";
+    let mut w = W::new(body);
+    assert!(w.shape()[0].starts_with("raw:0:"), "{:?}", w.shape());
+    let see = w.id(1);
+    w.ok("block.setText", json!({ "block": see, "markdown": "look [r]" }));
+    assert_eq!(w.body(), body.replace("see", "look"));
+}
+
+#[test]
+fn a_paragraph_inserted_after_a_nested_item_goes_after_the_whole_item() {
+    let mut w = W::new("- a\n  - b\n  - c\n- d\n");
+    let b = w.id(1);
+    w.ok("block.insert", json!({ "type": "paragraph", "after": b, "markdown": "new" }));
+    assert_eq!(w.shape(), ["bulleted:0:a", "bulleted:1:b", "bulleted:1:c", "paragraph:0:new", "bulleted:0:d"]);
+}
+
+#[test]
+fn a_list_mark_that_cannot_convert_is_typed_as_text() {
+    let mut w = W::new("x\n\n    code\n");
+    w.caret(0, 0);
+    w.typed("- ");
+    assert_eq!(w.shape(), ["paragraph:0:- x", "raw:0:code"]);
 }
 
 #[test]
@@ -352,6 +475,17 @@ fn a_write_that_would_change_another_block_is_refused() {
     let x = w.id(0);
     let e = w.err("block.turnInto", json!({ "block": x, "type": "bulleted" }));
     assert_eq!(e.code.as_str(), "invalid_params", "{e}");
+    assert!(e.message.contains("code"), "the message names what is in the way: {e}");
+    assert_eq!(w.body(), before);
+}
+
+#[test]
+fn a_refused_delete_says_what_is_in_the_way() {
+    let mut w = W::new("- a\n\nx\n\n    code\n");
+    let before = w.body();
+    let x = w.id(1);
+    let e = w.err("block.delete", json!({ "block": x }));
+    assert!(e.message.contains("code"), "{e}");
     assert_eq!(w.body(), before);
 }
 

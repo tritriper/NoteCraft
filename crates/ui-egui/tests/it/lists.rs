@@ -1,4 +1,4 @@
-//! US-L1-04: lists and to-dos in the window, driven by keys and clicks (AT-L1-04-a to -d).
+//! US-L1-04: lists and to-dos in the window, driven by keys and clicks (AT-L1-04-a to -f).
 use std::path::PathBuf;
 
 use egui::accesskit::{Role, Toggled};
@@ -164,6 +164,40 @@ fn at_l1_04_c_enter_in_an_empty_item_makes_a_paragraph() {
     assert_eq!((b.len(), b[1].role, b[1].focused), (2, Role::Paragraph, true), "{b:?}");
     p.type_keys("done");
     assert_eq!(p.body(), "- one\n\ndone\n");
+}
+
+#[test]
+fn at_l1_04_e_enter_in_an_empty_item_two_levels_deep_moves_out_one_level_at_a_time() {
+    let mut p = Page::new("e", "- a\n  - b\n    - &nbsp;\n");
+    p.go_into(2);
+    for level in [Some(2), Some(1)] {
+        p.key(Key::Enter);
+        let b = blocks(&p.h);
+        assert_eq!((b.len(), b[2].role, b[2].level, b[2].focused), (3, Role::ListItem, level, true), "{b:?}");
+    }
+    p.key(Key::Enter);
+    let b = blocks(&p.h);
+    assert_eq!((b.len(), b[2].role, b[2].focused), (3, Role::Paragraph, true), "{b:?}");
+    assert_eq!(p.body(), "- a\n  - b\n\n&nbsp;\n");
+}
+
+#[test]
+fn at_l1_04_f_ticking_one_item_of_a_loose_list_keeps_the_other_lines() {
+    let mut p = Page::new("f", "* [ ] a\n\n* [ ] b\n\n* [ ] c\n");
+    let at = p.checkbox(1).center();
+    p.click_at(at);
+    assert_eq!(p.body(), "* [ ] a\n\n* [x] b\n\n* [ ] c\n");
+}
+
+/// Tab still leaves a paragraph (no trap), and says why it did not nest.
+#[test]
+fn tab_on_a_paragraph_says_there_is_nothing_to_indent_under() {
+    let mut p = Page::new("para", "one\n\ntwo\n");
+    p.go_into(1);
+    p.key(Key::Tab);
+    assert_eq!(p.body(), "one\n\ntwo\n");
+    assert!(p.h.state().status().contains("Nothing to indent under"), "{:?}", p.h.state().status());
+    assert!(blocks(&p.h).iter().all(|b| !b.focused));
 }
 
 #[test]

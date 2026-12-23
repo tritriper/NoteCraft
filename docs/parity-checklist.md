@@ -44,11 +44,11 @@ Covered: 18 of 143.
 - [ ] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
 - [x] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
 - [x] F-BL-04 — To-dos (P)
-- [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs and headings only; quote is a later story
+- [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story
 - [ ] F-BL-06 — Callout (kind and optional emoji) (P)
 - [ ] F-BL-07 — Code block with language and highlighting (P)
-- [ ] F-BL-08 — Divider (P) — not yet: block.insert makes paragraphs and headings only; divider is a later story
-- [ ] F-BL-09 — Toggle (collapsible block with children) (P) — not yet: block.insert makes paragraphs and headings only; toggle is a later story
+- [ ] F-BL-08 — Divider (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story
+- [ ] F-BL-09 — Toggle (collapsible block with children) (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story
 - [ ] F-BL-10 — Image (copied into the workspace) (P)
 - [ ] F-BL-11 — File attachment (P)
 - [ ] F-BL-12 — Simple table (P)

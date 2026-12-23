@@ -360,6 +360,15 @@ impl NotecraftApp {
         // Only a block that already had the focus takes Tab: a Tab that brought the focus here
         // must not also indent.
         let tab = known.is_some() && self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(Block::is_item);
+        // In a paragraph Tab leaves the editor (no trap); say why nothing was nested
+        // (SPEC §5.1.4: paragraphs nest only under blocks a later version adds).
+        if known.is_some() && self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| b.kind == BlockType::Paragraph) {
+            if ui.input(|i| i.key_pressed(Key::Tab) && i.modifiers.is_none()) {
+                self.status = tr("Nothing to indent under.").to_owned();
+            } else if ui.input(|i| i.key_pressed(Key::Tab) && i.modifiers.shift_only()) {
+                self.status = tr("Already at the top level.").to_owned();
+            }
+        }
         for input in take_input(ui, tab) {
             if !self.edit_key(ui, input) {
                 ui.memory_mut(|m| m.request_focus(page_region));

@@ -322,13 +322,13 @@ pub const ROWS: &[Row] = &[
 /// Rows whose commands exist but whose story has not landed: they never count as covered, and the
 /// generated checklist prints the reason. F-PG-10 (order keys after merges) names `page.move`,
 /// which US-L1-02 registered; the merge behaviour is US-L1-19. F-BL-05/08/09 name `block.insert`,
-/// which US-L1-03 registered for paragraphs and headings only.
+/// which makes paragraphs, headings (US-L1-03), lists and to-dos (US-L1-04) only.
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-PG-10", "merge behaviour is US-L1-19"),
     ("F-DB-03", "rows are L2"),
-    ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
-    ("F-BL-08", "block.insert makes paragraphs and headings only; divider is a later story"),
-    ("F-BL-09", "block.insert makes paragraphs and headings only; toggle is a later story"),
+    ("F-BL-05", "block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story"),
+    ("F-BL-08", "block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story"),
+    ("F-BL-09", "block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story"),
 ];
 
 /// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.

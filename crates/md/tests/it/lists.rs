@@ -1,7 +1,7 @@
 //! US-L1-04: lists and to-dos in the file (file-format §4.5 and §8), their round trip and the
 //! hostile inputs of the list reader.
 
-use notecraft_md::{BlockKind, Document, ListItem, ListKind, TextBlock, TextKind, render_list};
+use notecraft_md::{BlockKind, Document, ListItem, ListKind, TextBlock, TextKind, render_list, rewrite_list};
 
 fn item(depth: u8, kind: ListKind, text: &str) -> ListItem {
     ListItem { depth, kind, text: text.to_string() }
@@ -101,6 +101,8 @@ fn forms_the_model_cannot_hold_stay_raw() {
         "- a\n\n  [r]: /x\n",
         "- | a |\n  |---|\n",
         "- - a\n\n  b\n",
+        "- a\n  - b\n\n  [r]: /x\n- c\n",
+        "- a\n  - b\n\n  [r]: /x\n",
     ] {
         let doc = Document::parse(source);
         assert_eq!(doc.kind(0), Some(BlockKind::List), "{source:?}");
@@ -147,8 +149,8 @@ fn a_thousand_levels_and_a_hundred_thousand_items_are_read_without_trouble() {
 
 #[test]
 fn hostile_list_shapes_never_panic_and_round_trip() {
-    const PIECES: [&str; 18] =
-        ["- ", "* ", "1. ", "10) ", "[ ] ", "[x]", "  ", "\t", "\n", "\r\n", "\r", "#", ">", "a", "\\", "---", "```", "&nbsp;"];
+    const PIECES: [&str; 19] =
+        ["- ", "* ", "1. ", "10) ", "[ ] ", "[x]", "  ", "\t", "\n", "\r\n", "\r", "#", ">", "a", "\\", "---", "```", "&nbsp;", "[r]: /x\n"];
     let mut seed: u64 = 0x1157_1234_abcd_ef01;
     let mut next = move || {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -162,6 +164,17 @@ fn hostile_list_shapes_never_panic_and_round_trip() {
         for pos in 0..doc.len() {
             let Some(list) = doc.list_items(pos) else { continue };
             let written = render_list(&list).unwrap_or_else(|e| panic!("{source:?} is read but cannot be written: {e:?}"));
+            let definitions = |s: &str| s.matches("[r]: /x").count();
+            assert_eq!(definitions(&written), definitions(doc.block_text(pos).unwrap()), "{source:?} -> {written:?}");
+            // Rewritten from its own source, with one item changed, it reads back too.
+            let mut patched: Vec<(ListItem, Option<(usize, usize)>)> = list.iter().cloned().enumerate().map(|(i, x)| (x, Some((0, i)))).collect();
+            let at = next() % patched.len();
+            patched[at].0.text = "z".to_string();
+            let expected: Vec<ListItem> = patched.iter().map(|p| p.0.clone()).collect();
+            let kept = rewrite_list(&[doc.block_text(pos).unwrap()], &patched).unwrap_or_else(|e| panic!("{source:?}: {e:?}"));
+            let again = Document::parse(&format!("{kept}\n"));
+            let read: Vec<ListItem> = (0..again.len()).filter_map(|p| again.list_items(p)).flatten().collect();
+            assert_eq!(read, expected, "{source:?} -> {kept:?}");
             {
                 let again = Document::parse(&format!("{written}\n"));
                 let read: Vec<ListItem> = (0..again.len()).filter_map(|p| again.list_items(p)).flatten().collect();

@@ -7,7 +7,9 @@
 //! block table by page version and are never written.
 
 use notecraft_md::frontmatter;
-use notecraft_md::{BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, Slot, TextBlock, TextError, TextKind, render_list, render_text};
+use notecraft_md::{
+    BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, TextBlock, TextError, TextKind, render_text, rewrite_list,
+};
 use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
@@ -148,7 +150,10 @@ enum Content {
 struct Node {
     id: Id,
     /// The document block it was read from, while it can still be written from there.
+    /// For a new list item, the list it was made in.
     from: Option<usize>,
+    /// For a list item as it was read: (document block, item of its list).
+    origin: Origin,
     content: Content,
 }
 
@@ -183,7 +188,7 @@ impl Node {
     /// The block becomes a text block of `kind` holding `text`.
     fn make_text(&mut self, kind: TextKind, text: String) {
         if !matches!(self.content, Content::Text(_)) {
-            self.from = None;
+            (self.from, self.origin) = (None, None);
         }
         self.content = Content::Text(TextBlock { kind, text });
     }
@@ -192,7 +197,7 @@ impl Node {
     fn make_item(&mut self, kind: ListKind, text: String) {
         let depth = self.depth();
         if !matches!(self.content, Content::Item(_)) {
-            self.from = None;
+            (self.from, self.origin) = (None, None);
         }
         self.content = Content::Item(ListItem { depth, kind, text });
     }
@@ -238,9 +243,11 @@ fn normalize(nodes: &mut [Node]) {
 
 /// Consecutive items written as one list of the document.
 struct Chunk {
+    /// The first and last lists as read that it takes items from.
     origin: Option<usize>,
+    last: Option<usize>,
     numbered: bool,
-    items: Vec<ListItem>,
+    items: Vec<(ListItem, Origin)>,
 }
 
 enum Piece {
@@ -298,7 +305,7 @@ impl Open {
     }
 
     /// The file body with the blocks as they are now. Unchanged blocks keep their bytes; a
-    /// changed list is written canonically.
+    /// changed list is written over its own source.
     fn render(&self, field: &str) -> Result<String, CmdError> {
         let mut doc = self.doc.clone();
         let original: HashMap<usize, Vec<ListItem>> = (0..doc.len()).filter_map(|p| Some((p, doc.list_items(p)?))).collect();
@@ -330,21 +337,36 @@ impl Open {
                             if item.depth > 0 || (c.numbered == numbered && (node.from.is_none() || c.origin.is_none() || node.from == c.origin)) =>
                         {
                             c.origin = c.origin.or(node.from);
-                            c.items.push(item.clone());
+                            c.last = node.from.or(c.last);
+                            c.items.push((item.clone(), node.origin));
                         }
-                        _ => pieces.push(Piece::List(Chunk { origin: node.from, numbered, items: vec![item.clone()] })),
+                        _ => {
+                            pieces.push(Piece::List(Chunk { origin: node.from, last: node.from, numbered, items: vec![(item.clone(), node.origin)] }))
+                        }
                     }
                 }
             }
         }
-        let unchanged = |c: &Chunk| c.origin.and_then(|p| original.get(&p)).is_some_and(|items| *items == c.items);
-        // Two lists of one kind that now touch would read as one: write them as one.
+        // Whether the chunk is one list as read, so its bytes stay.
+        let unchanged = |c: &Chunk| {
+            let Some((p, items)) = c.origin.and_then(|p| Some((p, original.get(&p)?))) else { return false };
+            items.len() == c.items.len() && c.items.iter().zip(items).enumerate().all(|(i, (x, was))| x.0 == *was && x.1 == Some((p, i)))
+        };
+        // Lists that a change brought together and that would read as one (same marker) are
+        // written as one, so numbers run on. Lists that were neighbours as read stay apart.
+        let join = |a: &Chunk, b: &Chunk| {
+            let apart_as_read = a.last.zip(b.origin).is_some_and(|(p, q)| p + 1 == q);
+            let symbol = |p: Option<usize>| p.and_then(|p| self.doc.list_symbol(p));
+            let alike = symbol(a.last).zip(symbol(b.origin)).is_none_or(|(x, y)| x == y);
+            a.numbered == b.numbered && alike && !apart_as_read
+        };
         let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
         for piece in pieces {
             match (merged.last_mut(), piece) {
-                (Some(Piece::List(a)), Piece::List(b)) if a.numbered == b.numbered && !(unchanged(a) && unchanged(&b)) => {
+                (Some(Piece::List(a)), Piece::List(b)) if join(a, &b) => {
                     a.items.extend(b.items);
                     a.origin = a.origin.or(b.origin);
+                    a.last = b.last.or(a.last);
                 }
                 (_, piece) => merged.push(piece),
             }
@@ -355,7 +377,7 @@ impl Open {
                 Piece::Slot(s) => s,
                 Piece::List(c) => match c.origin.filter(|_| unchanged(&c)) {
                     Some(p) => Slot::Keep(p),
-                    None => Slot::Write { from: c.origin, kind: BlockKind::List, source: render_list(&c.items).map_err(|e| text_error(e, field))? },
+                    None => Slot::Write { from: c.origin, kind: BlockKind::List, source: self.list_source(&c).map_err(|e| text_error(e, field))? },
                 },
             });
         }
@@ -368,11 +390,45 @@ impl Open {
         if lists && body != self.text {
             let read = contents(&Document::parse(&body));
             if !read.iter().map(|(_, c)| c).eq(self.nodes.iter().map(|n| &n.content)) {
-                return Err(invalid(field, "this cannot be written here: the text next to it would be read differently")
-                    .with_detail("reason", "unrepresentable"));
+                let at = read.iter().zip(&self.nodes).take_while(|((_, c), n)| *c == n.content).count();
+                return Err(invalid(field, &self.in_the_way(at)).with_detail("reason", "unrepresentable"));
             }
         }
         Ok(body)
+    }
+
+    fn list_source(&self, chunk: &Chunk) -> Result<String, TextError> {
+        // The lists as read that the items come from, and each item's place in them.
+        let mut lists: Vec<usize> = Vec::new();
+        let mut items = chunk.items.clone();
+        for (_, origin) in &mut items {
+            if let Some((pos, _)) = origin {
+                let n = lists.iter().position(|p| p == pos).unwrap_or_else(|| {
+                    lists.push(*pos);
+                    lists.len() - 1
+                });
+                *pos = n;
+            }
+        }
+        // A list made of new items only still follows the list it was made in.
+        lists.extend(chunk.origin.filter(|_| lists.is_empty()));
+        let sources: Vec<&str> = lists.iter().filter_map(|p| self.doc.block_text(*p)).collect();
+        rewrite_list(&sources, &items)
+    }
+
+    /// Why the blocks cannot be written, naming the block kept as written near block `at`.
+    fn in_the_way(&self, at: usize) -> String {
+        let near = (at.saturating_sub(1)..=at + 1).filter_map(|i| self.node(i)).find_map(|n| match &n.content {
+            Content::Raw(text) => Some((self.doc.kind(n.from?)?, text)),
+            _ => None,
+        });
+        let what = match near {
+            Some((BlockKind::Code, t)) if !t.starts_with("```") && !t.starts_with("~~~") => "the indented code",
+            Some((BlockKind::Code, _)) => "the code block",
+            Some(_) => "the block kept as written",
+            None => "the text",
+        };
+        format!("this cannot be done here: {what} next to it would then be read differently; nothing was changed. Move or delete that block first")
     }
 }
 
@@ -409,7 +465,17 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
             fresh
         }
     };
-    let nodes: Vec<Node> = blocks.into_iter().zip(ids).map(|((pos, content), id)| Node { id, from: Some(pos), content }).collect();
+    // The place of each item in its list.
+    let mut list = (usize::MAX, 0);
+    let nodes: Vec<Node> = blocks
+        .into_iter()
+        .zip(ids)
+        .map(|((pos, content), id)| {
+            list = if list.0 == pos { (pos, list.1 + 1) } else { (pos, 0) };
+            let origin = matches!(content, Content::Item(_)).then_some(list);
+            Node { id, from: Some(pos), origin, content }
+        })
+        .collect();
     let had_items = nodes.iter().any(|n| n.item().is_some());
     Ok(Open { page, text, doc, nodes, had_items })
 }
@@ -627,7 +693,13 @@ fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             {
                 return Err(invalid("after", "this block is not a child of the parent given"));
             }
-            (open.subtree_end(after), depth)
+            // A block that is not a list item ends the list: it goes after the whole item,
+            // so the items that follow stay nested.
+            let top = match kind {
+                Type::Text(_) => (0..=after).rev().find(|i| open.node(*i).is_some_and(|n| n.depth() == 0)).unwrap_or(after),
+                Type::Item(_) => after,
+            };
+            (open.subtree_end(top), depth)
         }
         (None, Some((at, depth))) => (open.subtree_end(at), depth),
         (None, None) => (open.nodes.len(), 0),
@@ -638,7 +710,16 @@ fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         Type::Item(kind) => Content::Item(ListItem { depth, kind, text }),
     };
     let id = ctx.new_id()?;
-    open.nodes.insert(at.min(open.nodes.len()), Node { id, from: None, content });
+    // A new item follows the list it is put in.
+    let from = match &content {
+        Content::Item(new) => {
+            let near = at.checked_sub(1).and_then(|i| open.node(i));
+            near.filter(|n| n.item().is_some_and(|x| x.depth > 0 || (x.kind == ListKind::Numbered) == (new.kind == ListKind::Numbered)))
+                .and_then(|n| n.from)
+        }
+        _ => None,
+    };
+    open.nodes.insert(at.min(open.nodes.len()), Node { id, from, origin: None, content });
     let rev = stage(ctx, &mut open, "markdown")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }
@@ -852,17 +933,31 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let paragraph = matches!(c.content, Content::Text(TextBlock { kind: TextKind::Paragraph, .. }));
     let mark = if paragraph && typed == " " && c.from == c.to { shortcut(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
     c.node()?.set_text(new_text);
+    let convert = |node: &mut Node, kind: Type| {
+        let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
+        match kind {
+            Type::Text(kind) => node.make_text(kind, rest),
+            Type::Item(kind) => node.make_item(kind, rest),
+        }
+    };
+    // A mark whose block cannot be written here stays the text that was typed.
+    let mark = mark.filter(|(kind, _)| {
+        let typed = c.open.nodes.clone();
+        if let Some(node) = c.open.nodes.get_mut(c.i) {
+            convert(node, *kind);
+        }
+        normalize(&mut c.open.nodes);
+        let written = c.open.render("text").is_ok();
+        c.open.nodes = typed;
+        written
+    });
     if let Some((kind, name)) = mark {
         // The typed characters first, as a state of their own that undo comes back to.
         let body = c.open.render("text")?;
         let mid = final_text(ctx, &c.open, body)?;
         ctx.set_mid(&c.open.page.path, mid.as_bytes());
         ctx.session().block_ids().borrow_mut().put(&c.open.page.path, &digest(mid.as_bytes()), ids(&c.open));
-        let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
-        match kind {
-            Type::Text(kind) => c.node()?.make_text(kind, rest),
-            Type::Item(kind) => c.node()?.make_item(kind, rest),
-        }
+        convert(c.node()?, kind);
         set_selection(ctx, page, c.block, 0, 0);
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")?, "converted": name }));
@@ -945,14 +1040,19 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
         Content::Item(i) => Some(i.clone()),
         _ => None,
     };
-    // Enter in an empty item: the list ends here (outdented to the top, then a paragraph).
-    if item.as_ref().is_some_and(|i| i.text.is_empty()) {
-        c.node()?.make_text(TextKind::Paragraph, String::new());
+    // Enter in an empty item: one level out; at the top level the list ends with a paragraph.
+    if let Some(empty) = item.as_ref().filter(|i| i.text.is_empty()) {
+        if empty.depth > 0 {
+            shift(&mut c.open, c.i, false);
+        } else {
+            c.node()?.make_text(TextKind::Paragraph, String::new());
+        }
         set_selection(ctx, page, c.block, 0, 0);
         let rev = stage(ctx, &mut c.open, "text")?;
         return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
     }
     let id = ctx.new_id()?;
+    let from = item.as_ref().and_then(|_| c.open.node(c.i)?.from);
     let (at, content) = match item {
         Some(item) => {
             let fresh = |depth, text| {
@@ -976,7 +1076,7 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
             (c.i + 1, Content::Text(TextBlock { kind: TextKind::Paragraph, text: right }))
         }
     };
-    c.open.nodes.insert(at, Node { id, from: None, content });
+    c.open.nodes.insert(at, Node { id, from, origin: None, content });
     let rev = stage(ctx, &mut c.open, "text")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }

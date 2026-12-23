@@ -12,9 +12,11 @@
 pub mod frontmatter;
 pub mod links;
 mod list;
+mod patch;
 mod text;
 
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
+pub use patch::{Origin, rewrite_list};
 pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;
