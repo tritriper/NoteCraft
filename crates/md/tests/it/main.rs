@@ -3,6 +3,7 @@
 //! never depend on a checkout's conversion settings.
 
 mod links;
+mod lists;
 mod reader;
 mod roundtrip;
 mod text;

@@ -5,13 +5,16 @@
 //! the byte span it occupies (ADR 0011). Writing re-emits the source and only replaces blocks that
 //! were edited, so an untouched file is byte-identical and an edit changes nothing outside its own
 //! block (file-format.md §1: unchanged blocks keep their source text). Paragraphs and headings 1
-//! to 3 have a text model (`text` module, US-L1-03); blocks can be inserted and removed.
+//! to 3 have a text model (`text` module, US-L1-03), lists an item model (`list` module,
+//! US-L1-04); blocks can be inserted, removed and rearranged.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod frontmatter;
 pub mod links;
+mod list;
 mod text;
 
+pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;
@@ -57,6 +60,16 @@ struct Item {
     orig: Option<usize>,
     kind: BlockKind,
     edit: Option<String>,
+}
+
+/// One block of a new working sequence (see [`Document::arrange`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    /// The block now at this position, as it is.
+    Keep(usize),
+    /// A block written anew. `from` is the position it takes the place of, whose line ending it
+    /// keeps.
+    Write { from: Option<usize>, kind: BlockKind, source: String },
 }
 
 /// A parsed Markdown file. Positions given to the editing methods index the working sequence (the
@@ -117,6 +130,23 @@ fn raw_part(gap: &str) -> Option<Range<usize>> {
     first.map(|f| f..last)
 }
 
+/// A list's span as whole lines: from the start of its first line (its indentation is part of
+/// its structure) to the end of its last line that is not blank (blank lines separate blocks).
+fn list_span(body: &str, span: Range<usize>, floor: usize) -> Range<usize> {
+    let before = body.get(floor..span.start).unwrap_or("");
+    let line = before.rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let indented = before.get(line..).is_some_and(|s| !s.is_empty() && s.chars().all(|c| c == ' ' || c == '\t'));
+    let start = if indented { floor + line } else { span.start };
+    let text = body.get(start..span.end).unwrap_or("");
+    let kept = text.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let tail = text.get(kept..).unwrap_or("");
+    let end = tail.find(['\n', '\r']).map_or(span.end, |i| {
+        let eol = if tail.get(i..).is_some_and(|t| t.starts_with("\r\n")) { 2 } else { 1 };
+        start + kept + i + eol
+    });
+    start..end
+}
+
 /// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
 fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
     let mut out = Vec::with_capacity(parsed.len());
@@ -149,6 +179,7 @@ impl Document {
         let mut depth = 0usize;
         let mut floor = 0usize;
         let mut push = |kind: BlockKind, span: Range<usize>| {
+            let span = if kind == BlockKind::List { list_span(body, span, floor) } else { span };
             let ok = span.start >= floor && span.start <= span.end && body.is_char_boundary(span.start) && body.is_char_boundary(span.end);
             if ok {
                 floor = span.end;
@@ -271,6 +302,58 @@ impl Document {
         true
     }
 
+    /// Makes the working sequence `slots`: blocks kept, rewritten, added or (left out) removed.
+    /// The front matter stays first and as it is. Returns `false`, with nothing changed, when a
+    /// slot names no block or would move or rewrite the front matter.
+    pub fn arrange(&mut self, slots: Vec<Slot>) -> bool {
+        let front = self.kind(0) == Some(BlockKind::FrontMatter);
+        if front && slots.first() != Some(&Slot::Keep(0)) {
+            return false;
+        }
+        let same = slots.len() == self.items.len() && slots.iter().enumerate().all(|(n, s)| *s == Slot::Keep(n));
+        if same {
+            return true;
+        }
+        let crlf = self.crlf();
+        let mut used = vec![false; self.blocks.len()];
+        let mut items = Vec::with_capacity(slots.len());
+        for (n, slot) in slots.into_iter().enumerate() {
+            let mut item = match slot {
+                Slot::Keep(p) => match self.items.get(p) {
+                    Some(item) if !(front && p == 0 && n != 0) => item.clone(),
+                    _ => return false,
+                },
+                Slot::Write { from, kind, source } => {
+                    if kind == BlockKind::FrontMatter || (front && from == Some(0)) {
+                        return false;
+                    }
+                    let old = from.and_then(|p| self.block_text(p));
+                    let ending =
+                        old.and_then(|o| ["\r\n", "\n", "\r"].into_iter().find(|e| o.ends_with(e))).unwrap_or(if crlf { "\r\n" } else { "\n" });
+                    let block_crlf = crlf || old.is_some_and(|o| o.contains("\r\n"));
+                    let orig = from.and_then(|p| self.items.get(p)).and_then(|i| i.orig);
+                    Item { orig, kind, edit: Some(Self::shaped(&source, ending, block_crlf)) }
+                }
+            };
+            // Each block as read is in one place only; a second block made from it is new.
+            if let Some(flag) = item.orig.and_then(|o| used.get_mut(o)) {
+                if *flag {
+                    item.orig = None;
+                }
+                *flag = true;
+            }
+            items.push(item);
+        }
+        self.items = items;
+        self.dirty = true;
+        true
+    }
+
+    /// Whether the block is a list, as read or as it is now, and was rewritten.
+    fn rewritten_list(&self, item: &Item) -> bool {
+        item.edit.is_some() && (item.kind == BlockKind::List || item.orig.and_then(|o| self.blocks.get(o)).is_some_and(|b| b.kind == BlockKind::List))
+    }
+
     /// The file text: the source with edited blocks replaced and everything else untouched. A
     /// document that was not changed is returned as it was read. After a change, blocks that
     /// followed each other as read keep the text between them; any other neighbours are separated
@@ -285,6 +368,8 @@ impl Document {
             out.push_str(self.source.get(..first.span.start).unwrap_or(""));
         }
         let mut prev: Option<usize> = None;
+        // Whether the block before is a list that was rewritten.
+        let mut after_list = false;
         for (n, item) in self.items.iter().enumerate() {
             if n > 0 {
                 match (prev, item.orig) {
@@ -294,6 +379,12 @@ impl Document {
                             _ => "",
                         };
                         out.push_str(gap);
+                        // A rewritten list and its neighbour need a blank line between them, or
+                        // one could read as part of the other.
+                        let breaks = gap.matches('\n').count() + usize::from(out.ends_with("\n\n") || out.ends_with("\n\r\n"));
+                        if (after_list || self.rewritten_list(item)) && breaks == 0 {
+                            out.push_str(eol);
+                        }
                     }
                     _ => {
                         if !out.ends_with('\n') && !out.ends_with('\r') {
@@ -305,6 +396,7 @@ impl Document {
             }
             out.push_str(self.block_text(n).unwrap_or(""));
             prev = item.orig;
+            after_list = self.rewritten_list(item);
         }
         if let (Some(p), Some(last)) = (prev, self.blocks.last())
             && p + 1 == self.blocks.len()

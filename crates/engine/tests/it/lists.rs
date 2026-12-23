@@ -1,0 +1,362 @@
+//! Acceptance tests of US-L1-04, engine half: lists and to-dos through `page.get`, `block.*`,
+//! `select.set` and `text.*` (AT-L1-04-a to -d). Every check reads the file back.
+
+use std::path::PathBuf;
+
+use notecraft_engine::{Actor, CmdError, Session};
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+struct W {
+    _dir: TempDir,
+    ws: PathBuf,
+    s: Session,
+    page: String,
+    path: String,
+    head: String,
+}
+
+impl W {
+    /// A workspace with one page whose body is exactly `body`.
+    fn new(body: &str) -> W {
+        let dir = TempDir::new();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut s = Session::new(registry());
+        let made = s.run("workspace.create", &path_param(&project), &Actor::app()).unwrap();
+        let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
+        let r = s.run("page.create", &json!({ "title": "T", "markdown": "seed" }), &Actor::app()).unwrap();
+        let (page, path) = (r["page"].as_str().unwrap().to_string(), r["path"].as_str().unwrap().to_string());
+        let text = std::fs::read_to_string(ws.join(&path)).unwrap();
+        let head = text.split("seed").next().unwrap().to_string();
+        std::fs::write(ws.join(&path), format!("{head}{body}")).unwrap();
+        W { _dir: dir, ws, s, page, path, head }
+    }
+
+    fn ok(&mut self, id: &str, mut params: Value) -> Value {
+        if id.starts_with("block.") || id == "select.set" || id == "page.get" {
+            params["page"] = json!(self.page);
+        }
+        self.s.run(id, &params, &Actor::app()).unwrap_or_else(|e| panic!("{id} {params} failed: {e}"))
+    }
+
+    fn err(&mut self, id: &str, mut params: Value) -> CmdError {
+        if id.starts_with("block.") {
+            params["page"] = json!(self.page);
+        }
+        self.s.run(id, &params, &Actor::app()).expect_err("the command should fail")
+    }
+
+    fn body(&self) -> String {
+        let text = std::fs::read_to_string(self.ws.join(&self.path)).unwrap();
+        text.strip_prefix(&self.head).unwrap_or_else(|| panic!("front matter changed: {text:?}")).to_string()
+    }
+
+    fn blocks(&mut self) -> Vec<Value> {
+        self.ok("page.get", json!({ "format": "blocks" }))["blocks"].as_array().unwrap().clone()
+    }
+
+    fn id(&mut self, n: usize) -> String {
+        self.blocks()[n]["block"].as_str().unwrap().to_string()
+    }
+
+    /// The blocks as `type:depth:text`, the depth read from the `parent` links.
+    fn shape(&mut self) -> Vec<String> {
+        let blocks = self.blocks();
+        let mut depth: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        blocks
+            .iter()
+            .map(|b| {
+                let d = b["parent"].as_str().map_or(0, |p| depth[p] + 1);
+                depth.insert(b["block"].as_str().unwrap().to_string(), d);
+                let mut t = b["type"].as_str().unwrap().to_string();
+                if b["checked"] == true {
+                    t.push('+');
+                }
+                format!("{t}:{d}:{}", b["markdown"].as_str().unwrap())
+            })
+            .collect()
+    }
+
+    fn caret(&mut self, n: usize, at: usize) {
+        let block = self.id(n);
+        self.ok("select.set", json!({ "block": block, "from": at, "to": at }));
+    }
+
+    fn enter(&mut self) {
+        self.ok("text.splitBlock", json!({}));
+    }
+
+    fn backspace(&mut self) {
+        self.ok("text.delete", json!({ "direction": "backward" }));
+    }
+
+    fn typed(&mut self, text: &str) {
+        for c in text.chars() {
+            self.ok("text.insert", json!({ "text": c.to_string() }));
+        }
+    }
+
+    fn undo(&mut self) {
+        self.ok("edit.undo", json!({}));
+    }
+}
+
+#[test]
+fn page_get_shows_each_item_as_a_block_with_its_parent() {
+    let mut w = W::new("* a\n  * [x] b\n\n1) c\n");
+    assert_eq!(w.shape(), ["bulleted:0:a", "todo+:1:b", "numbered:0:c"]);
+    let blocks = w.blocks();
+    assert_eq!(blocks[1]["parent"], blocks[0]["block"]);
+    assert_eq!(blocks[0]["checked"], Value::Null);
+}
+
+// ---- AT-L1-04-a ----
+
+#[test]
+fn at_l1_04_a_indent_nests_under_the_previous_sibling_and_outdent_undoes_it() {
+    let mut w = W::new("Intro\n\n- a\n- b\n  - c\n- d\n");
+    let b = w.id(2);
+    w.ok("block.indent", json!({ "block": b }));
+    assert_eq!(w.body(), "Intro\n\n- a\n  - b\n    - c\n- d\n");
+    assert_eq!(w.id(2), b, "the block keeps its id");
+    w.ok("block.outdent", json!({ "block": b }));
+    assert_eq!(w.body(), "Intro\n\n- a\n- b\n  - c\n- d\n");
+    w.undo();
+    w.undo();
+    assert_eq!(w.body(), "Intro\n\n- a\n- b\n  - c\n- d\n");
+}
+
+#[test]
+fn indent_on_a_first_item_or_outdent_at_top_level_is_disabled_and_changes_nothing() {
+    let mut w = W::new("* a\n* b\n  * c\n\ntext\n");
+    let before = w.body();
+    for (command, n) in [("block.indent", 0), ("block.indent", 2), ("block.outdent", 0), ("block.indent", 3), ("block.outdent", 3)] {
+        let block = w.id(n);
+        let e = w.err(command, json!({ "block": block }));
+        assert_eq!(e.code.as_str(), "disabled", "{command} on block {n}: {e}");
+    }
+    assert_eq!(w.body(), before);
+}
+
+#[test]
+fn indent_stops_at_the_depth_limit() {
+    let mut body: String = (0..32).map(|d| format!("{}- x\n", "  ".repeat(d))).collect();
+    body.push_str(&format!("{}- y\n", "  ".repeat(31)));
+    let mut w = W::new(&body);
+    let last = w.id(32);
+    assert_eq!(w.err("block.indent", json!({ "block": last })).code.as_str(), "disabled");
+    assert_eq!(w.body(), body);
+}
+
+#[test]
+fn a_stale_expected_rev_writes_nothing() {
+    let mut w = W::new("- a\n- b\n- [ ] c\n");
+    let before = w.body();
+    let (b, c) = (w.id(1), w.id(2));
+    for (command, params) in [
+        ("block.indent", json!({ "block": b, "expectedRev": "nope" })),
+        ("block.outdent", json!({ "block": b, "expectedRev": "nope" })),
+        ("block.setChecked", json!({ "block": c, "checked": true, "expectedRev": "nope" })),
+    ] {
+        assert_eq!(w.err(command, params).code.as_str(), "conflict", "{command}");
+    }
+    assert_eq!(w.body(), before);
+}
+
+// ---- AT-L1-04-b ----
+
+#[test]
+fn at_l1_04_b_ticking_a_to_do_writes_an_x_and_only_a_to_do_can_be_ticked() {
+    let mut w = W::new("keep  me\n\n* [ ] task\n* plain\n\n* untouched\n");
+    let (task, plain) = (w.id(1), w.id(2));
+    w.ok("block.setChecked", json!({ "block": task, "checked": true }));
+    assert_eq!(w.body(), "keep  me\n\n- [x] task\n- plain\n- untouched\n");
+    assert_eq!(w.blocks()[1]["checked"], true);
+    let e = w.err("block.setChecked", json!({ "block": plain, "checked": true }));
+    assert_eq!(e.code.as_str(), "invalid_params");
+    w.undo();
+    assert_eq!(w.body(), "keep  me\n\n* [ ] task\n* plain\n\n* untouched\n");
+}
+
+#[test]
+fn ticking_with_the_same_state_keeps_the_bytes_and_records_no_step() {
+    let mut w = W::new("* [ ] task\n");
+    let task = w.id(0);
+    let steps = w.s.history().len();
+    w.ok("block.setChecked", json!({ "block": task, "checked": false }));
+    assert_eq!(w.body(), "* [ ] task\n");
+    assert_eq!(w.s.history().len(), steps);
+}
+
+#[test]
+fn an_untouched_list_keeps_its_bytes_when_another_block_changes() {
+    let body = "*   a\r\n    * [X] b\r\n\r\ntext\r\n\r\n5) c\r\n6) d\r\n";
+    let mut w = W::new(body);
+    let text = w.id(2);
+    w.ok("block.setText", json!({ "block": text, "markdown": "new" }));
+    assert_eq!(w.body(), body.replace("text", "new"));
+    // A changed CRLF list is written with CRLF.
+    let b = w.id(1);
+    w.ok("block.setChecked", json!({ "block": b, "checked": false }));
+    assert_eq!(w.body(), "- a\r\n  - [ ] b\r\n\r\nnew\r\n\r\n5) c\r\n6) d\r\n");
+}
+
+// ---- AT-L1-04-c ----
+
+#[test]
+fn at_l1_04_c_enter_in_an_empty_item_makes_a_paragraph() {
+    let mut w = W::new("- a\n- [ ] b\n");
+    w.caret(1, 1);
+    w.enter();
+    assert_eq!(w.shape(), ["bulleted:0:a", "todo:0:b", "todo:0:"]);
+    w.enter();
+    assert_eq!(w.shape(), ["bulleted:0:a", "todo:0:b", "paragraph:0:"]);
+    assert_eq!(w.body(), "- a\n- [ ] b\n\n&nbsp;\n");
+    w.typed("done");
+    assert_eq!(w.body(), "- a\n- [ ] b\n\ndone\n");
+}
+
+#[test]
+fn enter_in_an_empty_nested_item_outdents_it_into_a_paragraph() {
+    let mut w = W::new("- a\n  - &nbsp;\n- c\n");
+    w.caret(1, 0);
+    w.enter();
+    assert_eq!(w.shape(), ["bulleted:0:a", "paragraph:0:", "bulleted:0:c"]);
+    assert_eq!(w.body(), "- a\n\n&nbsp;\n\n- c\n");
+}
+
+#[test]
+fn enter_splits_an_item_into_the_same_type_unchecked() {
+    let mut w = W::new("- [x] HelloWorld\n");
+    w.caret(0, 5);
+    w.enter();
+    assert_eq!(w.body(), "- [x] Hello\n- [ ] World\n");
+    // At the start of an item an empty one goes before it.
+    w.caret(1, 0);
+    w.enter();
+    assert_eq!(w.shape(), ["todo+:0:Hello", "todo:0:", "todo:0:World"]);
+    // In an item with children the new one is its first child, and they stay together.
+    let mut w = W::new("1. a\n   1. b\n");
+    w.caret(0, 1);
+    w.enter();
+    assert_eq!(w.shape(), ["numbered:0:a", "numbered:1:", "numbered:1:b"]);
+}
+
+// ---- AT-L1-04-d ----
+
+#[test]
+fn at_l1_04_d_an_item_inserted_in_the_middle_renumbers_the_list_from_one() {
+    let mut w = W::new("3. one\n3. two\n3. three\n\ntail\n");
+    let one = w.id(0);
+    w.ok("block.insert", json!({ "type": "numbered", "after": one, "markdown": "new" }));
+    assert_eq!(w.body(), "1. one\n2. new\n3. two\n4. three\n\ntail\n");
+    w.caret(1, 3);
+    w.enter();
+    assert_eq!(w.body(), "1. one\n2. new\n3.\n4. two\n5. three\n\ntail\n");
+}
+
+// ---- block.insert / turnInto / delete ----
+
+#[test]
+fn block_insert_adds_the_three_list_types_under_a_parent_or_after_a_subtree() {
+    let mut w = W::new("- a\n  - b\n- c\n");
+    let a = w.id(0);
+    w.ok("block.insert", json!({ "type": "todo", "parent": a, "markdown": "last child", "props": { "checked": true } }));
+    assert_eq!(w.body(), "- a\n  - b\n  - [x] last child\n- c\n");
+    w.ok("block.insert", json!({ "type": "bulleted", "after": a, "markdown": "after a" }));
+    assert_eq!(w.body(), "- a\n  - b\n  - [x] last child\n- after a\n- c\n");
+    w.ok("block.insert", json!({ "type": "numbered", "markdown": "end" }));
+    assert_eq!(w.shape().last().unwrap(), "numbered:0:end");
+    let before = w.body();
+    for params in [
+        json!({ "type": "bulleted", "props": { "checked": true } }),
+        json!({ "type": "paragraph", "parent": a }),
+        json!({ "type": "todo", "props": { "level": 2 } }),
+    ] {
+        assert_eq!(w.err("block.insert", params).code.as_str(), "invalid_params");
+    }
+    assert_eq!(w.body(), before);
+}
+
+#[test]
+fn turning_an_item_with_children_into_a_paragraph_moves_the_children_out_after_it() {
+    let mut w = W::new("- a\n- b\n  - c\n    - d\n- e\n");
+    let b = w.id(1);
+    w.ok("block.turnInto", json!({ "block": b, "type": "paragraph" }));
+    assert_eq!(w.body(), "- a\n\nb\n\n- c\n  - d\n- e\n");
+    assert_eq!(w.id(1), b);
+    w.ok("block.turnInto", json!({ "block": b, "type": "todo" }));
+    assert_eq!(w.shape(), ["bulleted:0:a", "todo:0:b", "bulleted:0:c", "bulleted:1:d", "bulleted:0:e"]);
+    w.ok("block.turnInto", json!({ "block": b, "type": "numbered" }));
+    assert_eq!(w.body(), "- a\n\n1. b\n\n- c\n  - d\n- e\n");
+}
+
+#[test]
+fn deleting_an_item_deletes_its_children() {
+    let mut w = W::new("- a\n  - b\n    - c\n- d\n");
+    let b = w.id(1);
+    w.ok("block.delete", json!({ "block": b }));
+    assert_eq!(w.body(), "- a\n- d\n");
+}
+
+// ---- text.delete ----
+
+#[test]
+fn backspace_at_the_start_of_an_item_makes_a_paragraph_and_again_merges_it() {
+    let mut w = W::new("- a\n- [ ] b\n");
+    w.caret(1, 0);
+    w.backspace();
+    assert_eq!(w.body(), "- a\n\nb\n");
+    w.backspace();
+    assert_eq!(w.body(), "- ab\n");
+}
+
+// ---- Markdown shortcuts ----
+
+#[test]
+fn list_shortcuts_convert_a_paragraph_as_their_own_undo_step() {
+    for (marker, kind, written) in [
+        ("-", "bulleted", "- x\n"),
+        ("*", "bulleted", "- x\n"),
+        ("1.", "numbered", "1. x\n"),
+        ("[]", "todo", "- [ ] x\n"),
+        ("[ ]", "todo", "- [ ] x\n"),
+    ] {
+        let mut w = W::new("&nbsp;\n");
+        w.caret(0, 0);
+        w.typed(marker);
+        w.typed(" ");
+        assert_eq!(w.shape(), [format!("{kind}:0:")], "{marker:?}");
+        w.typed("x");
+        assert_eq!(w.body(), written, "{marker:?}");
+        w.undo();
+        w.undo();
+        assert_eq!(w.shape(), [format!("paragraph:0:{marker} ")], "one undo gives the typed characters back");
+    }
+    // Not at the start of a paragraph: just text.
+    let mut w = W::new("- a\n\n## h\n");
+    w.caret(0, 0);
+    w.typed("- ");
+    w.caret(1, 0);
+    w.typed("- ");
+    assert_eq!(w.shape(), ["bulleted:0:- a", "heading:0:- h"]);
+}
+
+/// What the file cannot keep is refused, never written as something else.
+#[test]
+fn a_write_that_would_change_another_block_is_refused() {
+    let mut w = W::new("x\n\n    code\n");
+    let before = w.body();
+    let x = w.id(0);
+    let e = w.err("block.turnInto", json!({ "block": x, "type": "bulleted" }));
+    assert_eq!(e.code.as_str(), "invalid_params", "{e}");
+    assert_eq!(w.body(), before);
+}
+
+#[test]
+fn a_list_the_model_cannot_hold_stays_one_raw_block() {
+    let mut w = W::new("- a\n\n  second paragraph\n");
+    assert_eq!(w.shape(), ["raw:0:- a\n\n  second paragraph"]);
+}

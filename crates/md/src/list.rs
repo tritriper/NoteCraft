@@ -1,0 +1,300 @@
+//! The model of bulleted, numbered and to-do lists (US-L1-04, file-format.md §4.5).
+//!
+//! A list is a flat sequence of items in file order, each with its depth, so nothing here recurses
+//! on the input. An item holds inline text only: a list with anything else in an item (a second
+//! paragraph, code, a quote, a heading, a numbered to-do, more than `MAX_LIST_DEPTH` levels) has
+//! no model and stays raw. A changed list is written in the canonical form: `- `, `- [ ] `,
+//! `- [x] ` or numbers from 1, children indented under their parent's text.
+
+use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+
+use crate::text::{has_blank_line, read, render_text, unescape_line};
+use crate::{BlockKind, Document, TextError, TextKind, options};
+
+/// The most levels of items a list can have (file-format §10: block nesting depth 32).
+pub const MAX_LIST_DEPTH: u8 = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListKind {
+    Bulleted,
+    Numbered,
+    /// Checked or not.
+    Todo(bool),
+}
+
+/// One item: how deep it is nested (0 at top level), what it is and its inline Markdown text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    pub depth: u8,
+    pub kind: ListKind,
+    pub text: String,
+}
+
+/// An item as the parser reports it, before its text is read.
+struct Found {
+    depth: u8,
+    numbered: bool,
+    checked: Option<bool>,
+    start: usize,
+    end: usize,
+    first_inline: Option<usize>,
+    paragraph: bool,
+    nested: bool,
+}
+
+/// The item structure of a list block's source; `None` when the model cannot hold it.
+fn found(src: &str) -> Option<Vec<Found>> {
+    let mut lists: Vec<bool> = Vec::new();
+    let mut items: Vec<Found> = Vec::new();
+    let mut open: Vec<usize> = Vec::new();
+    let mut roots = 0usize;
+    for (event, span) in Parser::new_ext(src, options()).into_offset_iter() {
+        let inline = match event {
+            Event::Start(Tag::List(start)) => {
+                if lists.is_empty() {
+                    roots += 1;
+                }
+                if let Some(item) = open.last().and_then(|i| items.get_mut(*i))
+                    && !item.nested
+                {
+                    item.nested = true;
+                    item.end = span.start;
+                }
+                lists.push(start.is_some());
+                if roots > 1 || lists.len() > usize::from(MAX_LIST_DEPTH) {
+                    return None;
+                }
+                false
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+                false
+            }
+            Event::Start(Tag::Item) => {
+                open.push(items.len());
+                items.push(Found {
+                    depth: u8::try_from(lists.len().checked_sub(1)?).ok()?,
+                    numbered: *lists.last()?,
+                    checked: None,
+                    start: span.start,
+                    end: span.end,
+                    first_inline: None,
+                    paragraph: false,
+                    nested: false,
+                });
+                false
+            }
+            Event::End(TagEnd::Item) => {
+                open.pop();
+                false
+            }
+            Event::Start(Tag::Paragraph) => {
+                let item = items.get_mut(*open.last()?)?;
+                if item.paragraph || item.nested {
+                    return None;
+                }
+                item.paragraph = true;
+                false
+            }
+            Event::TaskListMarker(checked) => {
+                items.get_mut(*open.last()?)?.checked = Some(checked);
+                false
+            }
+            Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Link { .. } | Tag::Image { .. })
+            | Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::FootnoteReference(_)
+            | Event::SoftBreak
+            | Event::HardBreak => true,
+            Event::End(_) => false,
+            _ => return None,
+        };
+        if inline {
+            let item = items.get_mut(*open.last()?)?;
+            if item.nested {
+                return None;
+            }
+            item.first_inline.get_or_insert(span.start);
+        }
+    }
+    (!items.is_empty()).then_some(items)
+}
+
+/// What follows the list marker (and the to-do box), as an offset in `item`.
+fn content_start(item: &str, task: bool) -> Option<usize> {
+    const BLANK: [char; 4] = [' ', '\t', '\r', '\n'];
+    let marker = item.trim_start_matches(BLANK);
+    let rest = match marker.strip_prefix(['-', '*', '+']) {
+        Some(r) => r,
+        None => marker.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(['.', ')'])?,
+    };
+    let mut rest = rest.trim_start_matches(BLANK);
+    if task {
+        rest = rest.strip_prefix('[')?.get(1..)?.strip_prefix(']')?.trim_start_matches(BLANK);
+    }
+    Some(item.len() - rest.len())
+}
+
+/// The item's text lines: continuation lines without their indentation, no blank lines at the end.
+fn content_lines(content: &str) -> String {
+    let normal = content.replace("\r\n", "\n");
+    let mut lines: Vec<&str> = normal.split('\n').collect();
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
+    }
+    lines.iter().enumerate().map(|(i, l)| if i == 0 { *l } else { l.trim_start_matches([' ', '\t']) }).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether an item whose first line is `line` would read as something else than that text: a
+/// to-do box, or dashes that make a divider with the `-` marker. Any backslashes before are
+/// counted in, so text typed like the escape is escaped in turn.
+fn item_special(line: &str) -> bool {
+    let core = line.trim_start_matches('\\');
+    let boxed = ["[ ]", "[x]", "[X]"].iter().any(|b| core.strip_prefix(b).is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t'])));
+    let dashes = core.starts_with('-') && core.chars().all(|c| matches!(c, '-' | ' ' | '\t')) && core.matches('-').count() > 1;
+    boxed || dashes
+}
+
+fn item_text(content: &str) -> Option<String> {
+    if content.is_empty() {
+        return Some(String::new());
+    }
+    if has_blank_line(content) {
+        return None;
+    }
+    let (first, rest) = content.split_once('\n').map_or((content, None), |(f, r)| (f, Some(r)));
+    match first.strip_prefix('\\').filter(|p| item_special(p)) {
+        Some(plain) => {
+            let mut lines = vec![plain.to_string()];
+            lines.extend(rest.into_iter().flat_map(|r| r.split('\n')).enumerate().map(|(i, l)| unescape_line(l, i + 1)));
+            Some(lines.join("\n"))
+        }
+        None => read(BlockKind::Paragraph, content).map(|b| b.text),
+    }
+}
+
+/// The items of a list block's source, in file order; `None` when the model cannot hold it.
+pub(crate) fn read_list(src: &str) -> Option<Vec<ListItem>> {
+    // A lone CR cannot be written back.
+    if src.replace("\r\n", "").contains('\r') {
+        return None;
+    }
+    found(src)?
+        .into_iter()
+        .map(|f| {
+            let item = src.get(f.start..f.end)?;
+            let at = content_start(item, f.checked.is_some())?;
+            let content = content_lines(item.get(at..)?);
+            // Bytes the parser swallows without an event (a link reference definition) would be
+            // lost: the first text must be the first thing after the marker.
+            let from = f.start + at;
+            let escaped = from + usize::from(content.starts_with('\\'));
+            let seen = match f.first_inline {
+                Some(i) => i == from || i == escaped,
+                None => content.is_empty(),
+            };
+            let kind = match (f.numbered, f.checked) {
+                (false, None) => ListKind::Bulleted,
+                (true, None) => ListKind::Numbered,
+                (false, Some(c)) => ListKind::Todo(c),
+                (true, Some(_)) => return None,
+            };
+            Some(ListItem { depth: f.depth, kind, text: seen.then(|| item_text(&content))?? })
+        })
+        .collect()
+}
+
+/// The text of one item as it is written after its marker.
+fn item_source(text: &str) -> Result<String, TextError> {
+    if text.is_empty() {
+        return Ok(String::new());
+    }
+    let (source, _) = render_text(TextKind::Paragraph, text)?;
+    let first = text.split('\n').next().unwrap_or("");
+    if !item_special(first) {
+        return Ok(source);
+    }
+    Ok(match source.split_once('\n') {
+        Some((_, rest)) => format!("\\{first}\n{rest}"),
+        None => format!("\\{first}"),
+    })
+}
+
+/// One canonical form of the list; `empty` is what an item without text holds.
+fn written(items: &[ListItem], sources: &[String], empty: &str) -> Result<String, TextError> {
+    let mut out = String::new();
+    // Per depth: the column of the marker, and the last number given there.
+    let mut columns: Vec<usize> = vec![0];
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut deepest_allowed = 0usize;
+    for (item, source) in items.iter().zip(sources) {
+        let depth = usize::from(item.depth);
+        if depth > deepest_allowed || item.depth >= MAX_LIST_DEPTH {
+            return Err(TextError::Unrepresentable);
+        }
+        deepest_allowed = depth + 1;
+        numbers.resize(depth + 1, 0);
+        let number = numbers.get_mut(depth).ok_or(TextError::Unrepresentable)?;
+        *number = if item.kind == ListKind::Numbered { *number + 1 } else { 0 };
+        let marker = match item.kind {
+            ListKind::Bulleted => "-".to_string(),
+            ListKind::Todo(false) => "- [ ]".to_string(),
+            ListKind::Todo(true) => "- [x]".to_string(),
+            ListKind::Numbered => format!("{number}."),
+        };
+        // A to-do's children sit under its box, two columns in.
+        let width = if item.kind == ListKind::Numbered { marker.len() + 1 } else { 2 };
+        columns.truncate(depth + 1);
+        let column = columns.last().copied().unwrap_or(0);
+        columns.push(column + width);
+        let text = if source.is_empty() { empty } else { source };
+        for (i, line) in text.split('\n').enumerate() {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            if i == 0 {
+                out.extend(std::iter::repeat_n(' ', column));
+                out.push_str(&marker);
+                // A to-do needs the space after its box to be a to-do.
+                if !line.is_empty() || matches!(item.kind, ListKind::Todo(_)) {
+                    out.push(' ');
+                }
+            } else {
+                out.extend(std::iter::repeat_n(' ', column + width));
+            }
+            out.push_str(line);
+        }
+    }
+    Ok(out)
+}
+
+/// The source of a list (no final line break). The items must be one list: all numbered or all
+/// not at depth 0, each at most one level under the item before it. `Err` when a text cannot be
+/// written or the result would not read back as these items.
+pub fn render_list(items: &[ListItem]) -> Result<String, TextError> {
+    if items.is_empty() {
+        return Err(TextError::Unrepresentable);
+    }
+    let sources = items.iter().map(|i| item_source(&i.text)).collect::<Result<Vec<_>, _>>()?;
+    // A bare marker for an empty item where it reads back; else the empty paragraph's marker.
+    for empty in ["", "&nbsp;"] {
+        let out = written(items, &sources, empty)?;
+        let doc = Document::parse(&format!("{out}\n"));
+        if doc.len() == 1 && doc.list_items(0).as_deref() == Some(items) {
+            return Ok(out);
+        }
+    }
+    Err(TextError::Unrepresentable)
+}
+
+impl Document {
+    /// The items of the list at `pos`; `None` when the block is not a list the model can hold
+    /// (it is then a raw block).
+    pub fn list_items(&self, pos: usize) -> Option<Vec<ListItem>> {
+        if self.kind(pos)? != BlockKind::List {
+            return None;
+        }
+        read_list(self.block_text(pos)?)
+    }
+}

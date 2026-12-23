@@ -1,15 +1,17 @@
-//! `page.get`, `block.insert`, `block.setText`, `block.turnInto`, `block.delete`, `select.set` and
-//! `text.insert`, `text.delete`, `text.splitBlock` (commands.md §3 and §4, US-L1-03, ADR 0019).
+//! `page.get`, `block.insert`, `block.setText`, `block.turnInto`, `block.delete`, `block.indent`,
+//! `block.outdent`, `block.setChecked`, `select.set` and `text.insert`, `text.delete`,
+//! `text.splitBlock` (commands.md §3 and §4, US-L1-03 and US-L1-04, ADR 0018 and 0019).
 //!
 //! A page is read as the file says it (ADR 0011); a command changes the blocks it names and the
 //! file keeps every other block's bytes. Block ids are session ids: they live in the session's
 //! block table by page version and are never written.
 
 use notecraft_md::frontmatter;
-use notecraft_md::{BlockKind, Document, TextBlock, TextError, TextKind};
+use notecraft_md::{BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, Slot, TextBlock, TextError, TextKind, render_list, render_text};
 use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
+use std::collections::HashMap;
 
 use super::page::{invalid, keyed_text, read_text, required_id, rev_of, unreadable};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
@@ -29,7 +31,7 @@ static PAGE_GET_FIELDS: [Field; 2] = [
 ];
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
-    Field { name: "checked", kind: Kind::Bool, required: false, description: "to-do state (a later story)" },
+    Field { name: "checked", kind: Kind::Bool, required: false, description: "to-do state" },
     Field { name: "language", kind: Kind::String { max_len: 64 }, required: false, description: "code language (a later story)" },
     Field { name: "kind", kind: Kind::String { max_len: 64 }, required: false, description: "callout kind (a later story)" },
     Field { name: "icon", kind: Kind::String { max_len: 32 }, required: false, description: "callout icon (a later story)" },
@@ -41,12 +43,12 @@ static INSERT_FIELDS: [Field; 7] = [
         name: "type",
         kind: Kind::String { max_len: 32 },
         required: true,
-        description: "paragraph or heading (other types come in later stories)",
+        description: "paragraph, heading, bulleted, numbered or todo (other types come in later stories)",
     },
     Field { name: "after", kind: Kind::Id, required: false, description: "the block to insert after; absent: at the end" },
-    Field { name: "parent", kind: Kind::Id, required: false, description: "a parent block (nesting comes in a later story)" },
+    Field { name: "parent", kind: Kind::Id, required: false, description: "the list item to nest a new list item under" },
     Field { name: "markdown", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: false, description: "the inline Markdown text" },
-    Field { name: "props", kind: Kind::Object(&PROPS_FIELDS), required: false, description: "level for a heading" },
+    Field { name: "props", kind: Kind::Object(&PROPS_FIELDS), required: false, description: "level for a heading, checked for a to-do" },
     Field {
         name: "expectedRev",
         kind: Kind::String { max_len: 64 },
@@ -68,7 +70,7 @@ static SET_TEXT_FIELDS: [Field; 4] = [
 static TURN_FIELDS: [Field; 5] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
-    Field { name: "type", kind: Kind::String { max_len: 32 }, required: true, description: "paragraph or heading" },
+    Field { name: "type", kind: Kind::String { max_len: 32 }, required: true, description: "paragraph, heading, bulleted, numbered or todo" },
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
     Field {
         name: "expectedRev",
@@ -80,6 +82,17 @@ static TURN_FIELDS: [Field; 5] = [
 static BLOCK_FIELDS: [Field; 3] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
+static CHECK_FIELDS: [Field; 4] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "block", kind: Kind::Id, required: true, description: "the to-do" },
+    Field { name: "checked", kind: Kind::Bool, required: true, description: "ticked or not" },
     Field {
         name: "expectedRev",
         kind: Kind::String { max_len: 64 },
@@ -120,28 +133,142 @@ fn no_caret(id: &str) -> CmdError {
 
 // ---- reading a page ----
 
-/// A page's file read for block commands: the text, the parsed document and the block ids of the
-/// body (the blocks after a front matter), parallel to the body blocks of the document.
+/// What a block of the page holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Content {
+    Text(TextBlock),
+    /// One item of a list (US-L1-04): each item is a block, nested by its depth.
+    Item(ListItem),
+    /// Kept as written; the text without its final line ending.
+    Raw(String),
+}
+
+/// One block of the page as the commands see it.
+#[derive(Debug, Clone)]
+struct Node {
+    id: Id,
+    /// The document block it was read from, while it can still be written from there.
+    from: Option<usize>,
+    content: Content,
+}
+
+impl Node {
+    fn item(&self) -> Option<&ListItem> {
+        match &self.content {
+            Content::Item(i) => Some(i),
+            _ => None,
+        }
+    }
+
+    fn depth(&self) -> u8 {
+        self.item().map_or(0, |i| i.depth)
+    }
+
+    fn text(&self) -> Option<&str> {
+        match &self.content {
+            Content::Text(t) => Some(&t.text),
+            Content::Item(i) => Some(&i.text),
+            Content::Raw(_) => None,
+        }
+    }
+
+    fn set_text(&mut self, text: String) {
+        match &mut self.content {
+            Content::Text(t) => t.text = text,
+            Content::Item(i) => i.text = text,
+            Content::Raw(_) => {}
+        }
+    }
+
+    /// The block becomes a text block of `kind` holding `text`.
+    fn make_text(&mut self, kind: TextKind, text: String) {
+        if !matches!(self.content, Content::Text(_)) {
+            self.from = None;
+        }
+        self.content = Content::Text(TextBlock { kind, text });
+    }
+
+    /// The block becomes a list item of `kind`; an item keeps its depth.
+    fn make_item(&mut self, kind: ListKind, text: String) {
+        let depth = self.depth();
+        if !matches!(self.content, Content::Item(_)) {
+            self.from = None;
+        }
+        self.content = Content::Item(ListItem { depth, kind, text });
+    }
+}
+
+/// The blocks of a document after its front matter: every item of a list the model holds is a
+/// block of its own; each with the document block it stands in.
+fn contents(doc: &Document) -> Vec<(usize, Content)> {
+    let off = usize::from(doc.kind(0) == Some(BlockKind::FrontMatter));
+    let mut out = Vec::new();
+    for pos in off..doc.len() {
+        if let Some(items) = doc.list_items(pos) {
+            out.extend(items.into_iter().map(|i| (pos, Content::Item(i))));
+        } else if let Some(text) = doc.text_block(pos) {
+            out.push((pos, Content::Text(text)));
+        } else {
+            let raw = doc.block_text(pos).unwrap_or("").trim_end_matches(['\r', '\n']);
+            out.push((pos, Content::Raw(raw.to_string())));
+        }
+    }
+    out
+}
+
+/// Gives every item a depth at most one under the item before it, keeping who is under whom: an
+/// item whose parent is gone, or is no longer a list item, moves out.
+fn normalize(nodes: &mut [Node]) {
+    // The depths, as they were, of the open ancestors.
+    let mut above: Vec<u8> = Vec::new();
+    for node in nodes {
+        match &mut node.content {
+            Content::Item(item) => {
+                while above.last().is_some_and(|d| *d >= item.depth) {
+                    above.pop();
+                }
+                let old = item.depth;
+                item.depth = u8::try_from(above.len()).unwrap_or(MAX_LIST_DEPTH);
+                above.push(old);
+            }
+            _ => above.clear(),
+        }
+    }
+}
+
+/// Consecutive items written as one list of the document.
+struct Chunk {
+    origin: Option<usize>,
+    numbered: bool,
+    items: Vec<ListItem>,
+}
+
+enum Piece {
+    Slot(Slot),
+    List(Chunk),
+}
+
+/// A page's file read for block commands: the text, the parsed document and its blocks.
 struct Open {
     page: Page,
     text: String,
     doc: Document,
-    ids: Vec<Id>,
-    /// 1 when the document starts with the front matter.
-    off: usize,
+    nodes: Vec<Node>,
+    /// Whether the page had a list item when it was read.
+    had_items: bool,
 }
 
 impl Open {
-    fn text_block(&self, i: usize) -> Option<TextBlock> {
-        self.doc.text_block(self.off + i)
+    fn node(&self, i: usize) -> Option<&Node> {
+        self.nodes.get(i)
     }
 
     fn find(&self, p: &Map<String, Value>, field: &str) -> Result<usize, CmdError> {
         let gone = |what: String| CmdError::new(ErrorCode::NotFound, what).with_detail("field", field);
         match required_id(p, field)? {
-            IdRef::Full(id) => self.ids.iter().position(|x| *x == id).ok_or_else(|| gone(format!("no block {id} on this page (block ids last for one session and one version of the page; a change made outside, or a very old version, gives new ids: read the page again with page.get)"))),
+            IdRef::Full(id) => self.nodes.iter().position(|x| x.id == id).ok_or_else(|| gone(format!("no block {id} on this page (block ids last for one session and one version of the page; a change made outside, or a very old version, gives new ids: read the page again with page.get)"))),
             IdRef::Short(s) => {
-                let found: Vec<usize> = self.ids.iter().enumerate().filter(|(_, id)| id.ends_with_short(&s)).map(|(i, _)| i).collect();
+                let found: Vec<usize> = self.nodes.iter().enumerate().filter(|(_, n)| n.id.ends_with_short(&s)).map(|(i, _)| i).collect();
                 match found.as_slice() {
                     [one] => Ok(*one),
                     [] => Err(gone(format!("no block ending in {s} on this page"))),
@@ -151,22 +278,108 @@ impl Open {
         }
     }
 
-    fn set(&mut self, i: usize, kind: TextKind, text: &str, field: &str) -> Result<(), CmdError> {
-        self.doc.set_text_block(self.off + i, kind, text).map(drop).map_err(|e| text_error(e, field))
+    /// The position after block `i` and everything nested under it.
+    fn subtree_end(&self, i: usize) -> usize {
+        let Some(depth) = self.node(i).and_then(Node::item).map(|n| n.depth) else { return i + 1 };
+        let under = self.nodes.iter().skip(i + 1).take_while(|n| n.item().is_some_and(|x| x.depth > depth)).count();
+        i + 1 + under
     }
 
-    fn remove(&mut self, i: usize) {
-        self.doc.remove_block(self.off + i);
-        if i < self.ids.len() {
-            self.ids.remove(i);
+    /// Whether the item at `i` has an earlier item of the same list at the same depth.
+    fn has_previous_sibling(&self, i: usize) -> bool {
+        let depth = self.node(i).map_or(0, Node::depth);
+        self.nodes
+            .iter()
+            .take(i)
+            .rev()
+            .map(Node::item)
+            .take_while(|n| n.is_some_and(|x| x.depth >= depth))
+            .any(|n| n.is_some_and(|x| x.depth == depth))
+    }
+
+    /// The file body with the blocks as they are now. Unchanged blocks keep their bytes; a
+    /// changed list is written canonically.
+    fn render(&self, field: &str) -> Result<String, CmdError> {
+        let mut doc = self.doc.clone();
+        let original: HashMap<usize, Vec<ListItem>> = (0..doc.len()).filter_map(|p| Some((p, doc.list_items(p)?))).collect();
+        let mut pieces: Vec<Piece> = Vec::with_capacity(self.nodes.len() + 1);
+        if doc.kind(0) == Some(BlockKind::FrontMatter) {
+            pieces.push(Piece::Slot(Slot::Keep(0)));
         }
+        for node in &self.nodes {
+            match &node.content {
+                Content::Raw(_) => pieces.extend(node.from.map(|p| Piece::Slot(Slot::Keep(p)))),
+                Content::Text(block) => {
+                    let slot = match node.from.filter(|p| doc.text_block(*p).as_ref() == Some(block)) {
+                        Some(p) => Slot::Keep(p),
+                        None => {
+                            let (source, _) = render_text(block.kind, &block.text).map_err(|e| text_error(e, field))?;
+                            let kind = match block.kind {
+                                TextKind::Paragraph => BlockKind::Paragraph,
+                                TextKind::Heading(_) => BlockKind::Heading,
+                            };
+                            Slot::Write { from: node.from, kind, source }
+                        }
+                    };
+                    pieces.push(Piece::Slot(slot));
+                }
+                Content::Item(item) => {
+                    let numbered = item.kind == ListKind::Numbered;
+                    match pieces.last_mut() {
+                        Some(Piece::List(c))
+                            if item.depth > 0 || (c.numbered == numbered && (node.from.is_none() || c.origin.is_none() || node.from == c.origin)) =>
+                        {
+                            c.origin = c.origin.or(node.from);
+                            c.items.push(item.clone());
+                        }
+                        _ => pieces.push(Piece::List(Chunk { origin: node.from, numbered, items: vec![item.clone()] })),
+                    }
+                }
+            }
+        }
+        let unchanged = |c: &Chunk| c.origin.and_then(|p| original.get(&p)).is_some_and(|items| *items == c.items);
+        // Two lists of one kind that now touch would read as one: write them as one.
+        let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            match (merged.last_mut(), piece) {
+                (Some(Piece::List(a)), Piece::List(b)) if a.numbered == b.numbered && !(unchanged(a) && unchanged(&b)) => {
+                    a.items.extend(b.items);
+                    a.origin = a.origin.or(b.origin);
+                }
+                (_, piece) => merged.push(piece),
+            }
+        }
+        let mut slots = Vec::with_capacity(merged.len());
+        for piece in merged {
+            slots.push(match piece {
+                Piece::Slot(s) => s,
+                Piece::List(c) => match c.origin.filter(|_| unchanged(&c)) {
+                    Some(p) => Slot::Keep(p),
+                    None => Slot::Write { from: c.origin, kind: BlockKind::List, source: render_list(&c.items).map_err(|e| text_error(e, field))? },
+                },
+            });
+        }
+        if !doc.arrange(slots) {
+            return Err(text_error(TextError::Unrepresentable, field));
+        }
+        let body = doc.write();
+        // Around lists, what stands next to a block can change what it is: read the result back.
+        let lists = self.had_items || self.nodes.iter().any(|n| n.item().is_some());
+        if lists && body != self.text {
+            let read = contents(&Document::parse(&body));
+            if !read.iter().map(|(_, c)| c).eq(self.nodes.iter().map(|n| &n.content)) {
+                return Err(invalid(field, "this cannot be written here: the text next to it would be read differently")
+                    .with_detail("reason", "unrepresentable"));
+            }
+        }
+        Ok(body)
     }
 }
 
 fn text_error(e: TextError, field: &str) -> CmdError {
     let message = match e {
         TextError::LineBreak => "a heading is one line",
-        TextError::BlankLine => "a blank line would split this paragraph in two; make a new block instead",
+        TextError::BlankLine => "a blank line would split this block in two; make a new block instead",
         TextError::ReservedForm => "this text has the form the file keeps for an image, an attachment or an embedded view; it is not text",
         TextError::Unrepresentable => "this text cannot be written as a block: it would read back as something else",
     };
@@ -185,19 +398,20 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     }
     let (text, bytes) = read_text(ctx, &page)?;
     let doc = Document::parse(&text);
-    let off = usize::from(doc.kind(0) == Some(BlockKind::FrontMatter));
-    let n = doc.len().saturating_sub(off);
+    let blocks = contents(&doc);
     let dg = digest(&bytes);
-    let known = ctx.session().block_ids().borrow().get(&page.path, &dg).filter(|v| v.len() == n).cloned();
+    let known = ctx.session().block_ids().borrow().get(&page.path, &dg).filter(|v| v.len() == blocks.len()).cloned();
     let ids = match known {
         Some(v) => v,
         None => {
-            let fresh = (0..n).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?;
+            let fresh = (0..blocks.len()).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?;
             ctx.session().block_ids().borrow_mut().put(&page.path, &dg, fresh.clone());
             fresh
         }
     };
-    Ok(Open { page, text, doc, ids, off })
+    let nodes: Vec<Node> = blocks.into_iter().zip(ids).map(|((pos, content), id)| Node { id, from: Some(pos), content }).collect();
+    let had_items = nodes.iter().any(|n| n.item().is_some());
+    Ok(Open { page, text, doc, nodes, had_items })
 }
 
 fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
@@ -216,23 +430,29 @@ fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open
     Ok(open)
 }
 
-/// The file text after the document's changes; an adopted file gets its front matter with its
-/// first write (ADR 0015).
-fn final_text(ctx: &Ctx<'_>, open: &Open) -> Result<String, CmdError> {
-    let body = open.doc.write();
+/// The file text for the body's new text; an adopted file gets its front matter with its first
+/// write (ADR 0015).
+fn final_text(ctx: &Ctx<'_>, open: &Open, body: String) -> Result<String, CmdError> {
     if body == open.text || open.page.adopted.is_none() {
         return Ok(body);
     }
     keyed_text(ctx, &open.page, &body, "id", Some(&open.page.id.to_string()))
 }
 
-/// Stages the page file and remembers the ids of its new version; returns the new `rev`.
-fn stage(ctx: &mut Ctx<'_>, open: &Open) -> Result<String, CmdError> {
-    let text = final_text(ctx, open)?;
+fn ids(open: &Open) -> Vec<Id> {
+    open.nodes.iter().map(|n| n.id).collect()
+}
+
+/// Stages the page file and remembers the ids of its new version; returns the new `rev`. `field`
+/// names the parameter to blame when the blocks cannot be written.
+fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdError> {
+    normalize(&mut open.nodes);
+    let body = open.render(field)?;
+    let text = final_text(ctx, open, body)?;
     if text != open.text {
         ctx.write(&open.page.path, text.as_bytes());
     }
-    ctx.session().block_ids().borrow_mut().put(&open.page.path, &digest(text.as_bytes()), open.ids.clone());
+    ctx.session().block_ids().borrow_mut().put(&open.page.path, &digest(text.as_bytes()), ids(open));
     Ok(rev_of(text.as_bytes()))
 }
 
@@ -250,16 +470,47 @@ fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
 
 // ---- page.get ----
 
-fn block_json(open: &Open, i: usize) -> Value {
-    let id = open.ids.get(i).map(ToString::to_string);
-    match open.text_block(i) {
-        Some(TextBlock { kind: TextKind::Paragraph, text }) => json!({ "block": id, "type": "paragraph", "markdown": text }),
-        Some(TextBlock { kind: TextKind::Heading(level), text }) => json!({ "block": id, "type": "heading", "level": level, "markdown": text }),
-        None => {
-            let raw = open.doc.block_text(open.off + i).unwrap_or("").trim_end_matches(['\r', '\n']);
-            json!({ "block": id, "type": "raw", "markdown": raw })
-        }
+fn type_name(kind: ListKind) -> &'static str {
+    match kind {
+        ListKind::Bulleted => "bulleted",
+        ListKind::Numbered => "numbered",
+        ListKind::Todo(_) => "todo",
     }
+}
+
+/// The blocks of a page as `page.get` gives them; a nested list item names its parent.
+fn blocks_json(open: &Open) -> Vec<Value> {
+    // The ids of the items above the current one, one per depth.
+    let mut above: Vec<Id> = Vec::new();
+    open.nodes
+        .iter()
+        .map(|n| {
+            let id = n.id.to_string();
+            let depth = usize::from(n.depth());
+            above.truncate(if n.item().is_some() { depth } else { 0 });
+            let out = match &n.content {
+                Content::Text(TextBlock { kind: TextKind::Paragraph, text }) => json!({ "block": id, "type": "paragraph", "markdown": text }),
+                Content::Text(TextBlock { kind: TextKind::Heading(level), text }) => {
+                    json!({ "block": id, "type": "heading", "level": level, "markdown": text })
+                }
+                Content::Raw(text) => json!({ "block": id, "type": "raw", "markdown": text }),
+                Content::Item(item) => {
+                    let mut out = json!({ "block": id, "type": type_name(item.kind), "markdown": item.text });
+                    if let Some(o) = out.as_object_mut() {
+                        if let ListKind::Todo(checked) = item.kind {
+                            o.insert("checked".to_string(), json!(checked));
+                        }
+                        if let Some(parent) = above.last() {
+                            o.insert("parent".to_string(), json!(parent.to_string()));
+                        }
+                    }
+                    above.push(n.id);
+                    out
+                }
+            };
+            out
+        })
+        .collect()
 }
 
 fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -283,8 +534,7 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let blocks = p.get("format").and_then(Value::as_str) == Some("blocks");
     if let Some(o) = out.as_object_mut() {
         if blocks {
-            let list: Vec<Value> = (0..open.ids.len()).map(|i| block_json(&open, i)).collect();
-            o.insert("blocks".to_string(), Value::Array(list));
+            o.insert("blocks".to_string(), Value::Array(blocks_json(&open)));
         } else {
             let body = frontmatter::split_front_matter(&open.text).1;
             o.insert("markdown".to_string(), json!(body));
@@ -296,11 +546,14 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 // ---- block.* ----
 
 fn unsupported_type(ty: &str) -> CmdError {
-    let known = ["bulleted", "numbered", "todo", "quote", "callout", "code", "divider", "toggle", "image", "file", "table", "embed", "view"];
+    let known = ["quote", "callout", "code", "divider", "toggle", "image", "file", "table", "embed", "view"];
     if known.contains(&ty) {
-        invalid("type", &format!("the {ty} block type comes in a later story; only paragraph and heading are available now"))
-            .with_detail("reason", "unsupported")
-            .with_detail("type", ty)
+        invalid(
+            "type",
+            &format!("the {ty} block type comes in a later story; only paragraph, heading, bulleted, numbered and todo are available now"),
+        )
+        .with_detail("reason", "unsupported")
+        .with_detail("type", ty)
     } else {
         invalid("type", &format!("unknown block type {ty:?}")).with_detail("reason", "unknown_type")
     }
@@ -314,53 +567,94 @@ fn level_of(level: Option<u64>, field: &str) -> Result<u8, CmdError> {
     }
 }
 
-fn kind_param(ty: &str, level: Option<u64>, field: &str) -> Result<TextKind, CmdError> {
-    match ty {
-        "paragraph" => {
-            if level.is_some() {
-                return Err(invalid(field, "a paragraph has no level"));
-            }
-            Ok(TextKind::Paragraph)
-        }
-        "heading" => Ok(TextKind::Heading(level_of(level, field)?)),
-        other => Err(unsupported_type(other)),
+/// A block type a command can make.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Type {
+    Text(TextKind),
+    Item(ListKind),
+}
+
+fn kind_param(ty: &str, level: Option<u64>, field: &str) -> Result<Type, CmdError> {
+    let kind = match ty {
+        "heading" => return Ok(Type::Text(TextKind::Heading(level_of(level, field)?))),
+        "paragraph" => Type::Text(TextKind::Paragraph),
+        "bulleted" => Type::Item(ListKind::Bulleted),
+        "numbered" => Type::Item(ListKind::Numbered),
+        "todo" => Type::Item(ListKind::Todo(false)),
+        other => return Err(unsupported_type(other)),
+    };
+    if level.is_some() {
+        return Err(invalid(field, "only a heading has a level"));
     }
+    Ok(kind)
 }
 
 fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let ty = p.get("type").and_then(Value::as_str).unwrap_or("");
     let props = p.get("props").and_then(Value::as_object);
-    if let Some(props) = props
-        && let Some(k) = props.keys().find(|k| *k != "level")
-    {
-        return Err(invalid(&format!("props.{k}"), "this property does not apply to a paragraph or heading").with_detail("reason", "unsupported"));
+    let known = match ty {
+        "heading" => "level",
+        "todo" => "checked",
+        _ => "",
+    };
+    if let Some(k) = props.and_then(|o| o.keys().find(|k| *k != known)) {
+        return Err(invalid(&format!("props.{k}"), "this property does not apply to this block type").with_detail("reason", "unsupported"));
     }
-    let kind = kind_param(ty, props.and_then(|o| o.get("level")).and_then(Value::as_u64), "props.level")?;
-    if p.contains_key("parent") {
-        return Err(invalid("parent", "blocks do not nest yet; nesting comes in a later story").with_detail("reason", "unsupported"));
+    let mut kind = kind_param(ty, props.and_then(|o| o.get("level")).and_then(Value::as_u64), "props.level")?;
+    if let Type::Item(ListKind::Todo(checked)) = &mut kind {
+        *checked = props.and_then(|o| o.get("checked")).and_then(Value::as_bool).unwrap_or(false);
+    }
+    if p.contains_key("parent") && !matches!(kind, Type::Item(_)) {
+        return Err(invalid("parent", "only list items nest under a block for now").with_detail("reason", "unsupported"));
     }
     let mut open = open_param(ctx, p, true)?;
-    let at = match p.get("after") {
-        Some(_) => open.find(p, "after")? + 1,
-        None => open.ids.len(),
+    let parent = match p.get("parent") {
+        Some(_) => {
+            let at = open.find(p, "parent")?;
+            let depth = open.node(at).and_then(Node::item).map(|i| i.depth).ok_or_else(|| invalid("parent", "this block holds no children"))?;
+            if depth + 1 >= MAX_LIST_DEPTH {
+                return Err(invalid("parent", "blocks cannot nest deeper than 32 levels").with_detail("reason", "too_deep"));
+            }
+            Some((at, depth + 1))
+        }
+        None => None,
+    };
+    let (at, depth) = match (p.get("after"), parent) {
+        (Some(_), parent) => {
+            let after = open.find(p, "after")?;
+            let depth = open.node(after).map_or(0, Node::depth);
+            if let Some((at, child)) = parent
+                && !(after > at && after < open.subtree_end(at) && depth == child)
+            {
+                return Err(invalid("after", "this block is not a child of the parent given"));
+            }
+            (open.subtree_end(after), depth)
+        }
+        (None, Some((at, depth))) => (open.subtree_end(at), depth),
+        (None, None) => (open.nodes.len(), 0),
     };
     let text = normal(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
-    open.doc.insert_text_block(open.off + at, kind, &text).map_err(|e| text_error(e, "markdown"))?;
+    let content = match kind {
+        Type::Text(kind) => Content::Text(TextBlock { kind, text }),
+        Type::Item(kind) => Content::Item(ListItem { depth, kind, text }),
+    };
     let id = ctx.new_id()?;
-    open.ids.insert(at, id);
-    let rev = stage(ctx, &open)?;
+    open.nodes.insert(at.min(open.nodes.len()), Node { id, from: None, content });
+    let rev = stage(ctx, &mut open, "markdown")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }
 
 fn set_text(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
-    let cur = open.text_block(i).ok_or_else(|| invalid("block", "this block has no text (it is kept as it is)").with_detail("reason", "no_text"))?;
     let text = normal(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
-    if text != cur.text {
-        open.set(i, cur.kind, &text, "markdown")?;
-    }
-    Ok(json!({ "rev": stage(ctx, &open)? }))
+    let node = open
+        .nodes
+        .get_mut(i)
+        .filter(|n| n.text().is_some())
+        .ok_or_else(|| invalid("block", "this block has no text (it is kept as it is)").with_detail("reason", "no_text"))?;
+    node.set_text(text);
+    Ok(json!({ "rev": stage(ctx, &mut open, "markdown")? }))
 }
 
 fn turn_into(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -368,20 +662,75 @@ fn turn_into(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let kind = kind_param(ty, p.get("level").and_then(Value::as_u64), "level")?;
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
-    let cur = open
-        .text_block(i)
-        .ok_or_else(|| invalid("block", "this block cannot be turned into text (it is kept as it is)").with_detail("reason", "incompatible"))?;
-    if cur.kind != kind {
-        open.set(i, kind, &cur.text, "block")?;
+    let incompatible = || invalid("block", "this block cannot be turned into text (it is kept as it is)").with_detail("reason", "incompatible");
+    let node = open.nodes.get_mut(i).ok_or_else(incompatible)?;
+    let text = node.text().ok_or_else(incompatible)?.to_string();
+    match kind {
+        Type::Text(kind) => node.make_text(kind, text),
+        Type::Item(kind) => {
+            // A to-do stays ticked.
+            let keep = node.item().map(|i| i.kind).filter(|k| matches!((k, kind), (ListKind::Todo(_), ListKind::Todo(_))));
+            node.make_item(keep.unwrap_or(kind), text);
+        }
     }
-    Ok(json!({ "rev": stage(ctx, &open)? }))
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
 fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
-    open.remove(i);
-    Ok(json!({ "rev": stage(ctx, &open)? }))
+    let end = open.subtree_end(i).min(open.nodes.len());
+    open.nodes.drain(i..end);
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+}
+
+/// Moves the item at `i` and what is under it one level in (`deeper`) or out.
+fn shift(open: &mut Open, i: usize, deeper: bool) {
+    let end = open.subtree_end(i);
+    for node in open.nodes.iter_mut().take(end).skip(i) {
+        if let Content::Item(item) = &mut node.content {
+            item.depth = if deeper { item.depth.saturating_add(1) } else { item.depth.saturating_sub(1) };
+        }
+    }
+}
+
+fn indent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let no = |reason: &str| CmdError::disabled("block.indent", reason);
+    let mut open = open_param(ctx, p, true)?;
+    let i = open.find(p, "block")?;
+    if open.node(i).and_then(Node::item).is_none() {
+        return Err(no("only_list_items_nest_for_now"));
+    }
+    if !open.has_previous_sibling(i) {
+        return Err(no("no_previous_sibling"));
+    }
+    let deepest = open.nodes.iter().take(open.subtree_end(i)).skip(i).map(Node::depth).max().unwrap_or(0);
+    if deepest + 1 >= MAX_LIST_DEPTH {
+        return Err(no("too_deep"));
+    }
+    shift(&mut open, i, true);
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+}
+
+fn outdent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let mut open = open_param(ctx, p, true)?;
+    let i = open.find(p, "block")?;
+    if open.node(i).map_or(0, Node::depth) == 0 {
+        return Err(CmdError::disabled("block.outdent", "already_at_top_level"));
+    }
+    shift(&mut open, i, false);
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+}
+
+fn set_checked(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let checked = p.get("checked").and_then(Value::as_bool).ok_or_else(|| invalid("checked", "required"))?;
+    let mut open = open_param(ctx, p, true)?;
+    let i = open.find(p, "block")?;
+    match open.nodes.get_mut(i).map(|n| &mut n.content) {
+        Some(Content::Item(ListItem { kind: ListKind::Todo(state), .. })) => *state = checked,
+        _ => return Err(invalid("block", "this block is not a to-do").with_detail("reason", "not_a_todo")),
+    }
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
 // ---- selection ----
@@ -395,15 +744,16 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let (from, to) = (offset(p, "from")?, offset(p, "to")?);
     let open = open_param(ctx, p, false)?;
     let i = open.find(p, "block")?;
-    let cur = open.text_block(i).ok_or_else(|| invalid("block", "this block has no text to select in").with_detail("reason", "no_text"))?;
-    let len = count(&cur.text);
+    let text =
+        open.node(i).and_then(Node::text).ok_or_else(|| invalid("block", "this block has no text to select in").with_detail("reason", "no_text"))?;
+    let len = count(text);
     if from > to {
         return Err(invalid("from", "from is after to"));
     }
     if to > len {
         return Err(invalid("to", &format!("the block has {len} characters")).with_detail("length", len as u64));
     }
-    let Some(block) = open.ids.get(i).copied() else { return Err(invalid("block", "no such block")) };
+    let Some(block) = open.node(i).map(|n| n.id) else { return Err(invalid("block", "no such block")) };
     let sel = Selection { page: open.page.id, block, from, to };
     let mut state = ctx.session().edit_state().borrow_mut();
     if state.selection != Some(sel) {
@@ -418,10 +768,16 @@ struct Caret {
     open: Open,
     i: usize,
     block: Id,
-    cur: TextBlock,
+    content: Content,
     chars: Vec<char>,
     from: usize,
     to: usize,
+}
+
+impl Caret {
+    fn node(&mut self) -> Result<&mut Node, CmdError> {
+        self.open.nodes.get_mut(self.i).ok_or_else(CmdError::internal)
+    }
 }
 
 fn caret(ctx: &Ctx<'_>, command: &str) -> Result<Caret, CmdError> {
@@ -429,11 +785,12 @@ fn caret(ctx: &Ctx<'_>, command: &str) -> Result<Caret, CmdError> {
     let tree = scan(ctx)?;
     let page = tree.live(sel.page, None).map_err(|_| no_caret(command))?.clone();
     let open = open_page(ctx, page, true)?;
-    let i = open.ids.iter().position(|x| *x == sel.block).ok_or_else(|| no_caret(command))?;
-    let cur = open.text_block(i).ok_or_else(|| no_caret(command))?;
-    let chars: Vec<char> = cur.text.chars().collect();
+    let i = open.nodes.iter().position(|x| x.id == sel.block).ok_or_else(|| no_caret(command))?;
+    let node = open.node(i).ok_or_else(|| no_caret(command))?;
+    let chars: Vec<char> = node.text().ok_or_else(|| no_caret(command))?.chars().collect();
+    let content = node.content.clone();
     let (from, to) = (sel.from.min(chars.len()), sel.to.min(chars.len()));
-    Ok(Caret { open, i, block: sel.block, cur, chars, from, to })
+    Ok(Caret { open, i, block: sel.block, content, chars, from, to })
 }
 
 fn collect(chars: &[char]) -> String {
@@ -450,14 +807,18 @@ fn spliced(chars: &[char], from: usize, to: usize, with: &[char]) -> Vec<char> {
 
 // ---- text.* ----
 
-fn markdown_level(before: &[char]) -> Option<u8> {
+/// The block a Markdown shortcut typed at the start of a paragraph makes, and its name.
+fn shortcut(before: &[char]) -> Option<(Type, &'static str)> {
     let s = collect(before);
-    match s.as_str() {
-        "#" => Some(1),
-        "##" => Some(2),
-        "###" => Some(3),
-        _ => None,
-    }
+    Some(match s.as_str() {
+        "#" => (Type::Text(TextKind::Heading(1)), "heading"),
+        "##" => (Type::Text(TextKind::Heading(2)), "heading"),
+        "###" => (Type::Text(TextKind::Heading(3)), "heading"),
+        "-" | "*" => (Type::Item(ListKind::Bulleted), "bulleted"),
+        "1." => (Type::Item(ListKind::Numbered), "numbered"),
+        "[]" | "[ ]" => (Type::Item(ListKind::Todo(false)), "todo"),
+        _ => return None,
+    })
 }
 
 fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -488,33 +849,38 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let new_chars = spliced(&c.chars, c.from, c.to, &ins);
     let new_text = collect(&new_chars);
     let caret_at = c.from + ins.len();
-    // A Markdown shortcut: `#`, `##` or `###` at the start of a paragraph, then a space.
-    let level =
-        if c.cur.kind == TextKind::Paragraph && typed == " " && c.from == c.to { markdown_level(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
-    if let Some(level) = level {
-        c.open.set(c.i, TextKind::Paragraph, &new_text, "text")?;
-        let mid = final_text(ctx, &c.open)?;
+    // A Markdown shortcut: a block mark at the start of a paragraph, then a space.
+    let paragraph = matches!(c.content, Content::Text(TextBlock { kind: TextKind::Paragraph, .. }));
+    let mark = if paragraph && typed == " " && c.from == c.to { shortcut(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
+    c.node()?.set_text(new_text);
+    if let Some((kind, name)) = mark {
+        // The typed characters first, as a state of their own that undo comes back to.
+        let body = c.open.render("text")?;
+        let mid = final_text(ctx, &c.open, body)?;
         ctx.set_mid(&c.open.page.path, mid.as_bytes());
-        ctx.session().block_ids().borrow_mut().put(&c.open.page.path, &digest(mid.as_bytes()), c.open.ids.clone());
+        ctx.session().block_ids().borrow_mut().put(&c.open.page.path, &digest(mid.as_bytes()), ids(&c.open));
         let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
-        c.open.set(c.i, TextKind::Heading(level), &rest, "text")?;
+        match kind {
+            Type::Text(kind) => c.node()?.make_text(kind, rest),
+            Type::Item(kind) => c.node()?.make_item(kind, rest),
+        }
         set_selection(ctx, page, c.block, 0, 0);
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
-        return Ok(json!({ "rev": stage(ctx, &c.open)?, "converted": "heading" }));
+        return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")?, "converted": name }));
     }
-    c.open.set(c.i, c.cur.kind, &new_text, "text")?;
     set_selection(ctx, page, c.block, caret_at, caret_at);
     ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: caret_at, typed_to: caret_at, converted: false });
-    Ok(json!({ "rev": stage(ctx, &c.open)? }))
+    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
 }
 
-fn unchanged(ctx: &mut Ctx<'_>, c: &Caret) -> CmdResult {
-    let rev = stage(ctx, &c.open)?;
+fn unchanged(ctx: &mut Ctx<'_>, c: &mut Caret) -> CmdResult {
+    let rev = stage(ctx, &mut c.open, "text")?;
     Ok(json!({ "rev": rev, "changed": false }))
 }
 
-fn join_text(into: TextKind, text: &str) -> String {
-    if matches!(into, TextKind::Heading(_)) { text.replace('\n', " ") } else { text.to_string() }
+/// `text` as it joins a block: a heading is one line.
+fn join_text(into: &Content, text: &str) -> String {
+    if matches!(into, Content::Text(TextBlock { kind: TextKind::Heading(_), .. })) { text.replace('\n', " ") } else { text.to_string() }
 }
 
 fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -523,6 +889,7 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut c = caret(ctx, "text.delete")?;
     let page = c.open.page.id;
     let len = c.chars.len();
+    let own = collect(&c.chars);
     let range = if c.from != c.to {
         Some((c.from, c.to))
     } else if backward && c.from > 0 {
@@ -533,40 +900,41 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         None
     };
     if let Some((a, b)) = range {
-        let new_chars = spliced(&c.chars, a, b, &[]);
-        c.open.set(c.i, c.cur.kind, &collect(&new_chars), "text")?;
+        let new_text = collect(&spliced(&c.chars, a, b, &[]));
+        c.node()?.set_text(new_text);
         set_selection(ctx, page, c.block, a, a);
-        return Ok(json!({ "rev": stage(ctx, &c.open)? }));
+        return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
     }
     if backward {
-        // At the start of the block.
-        if let TextKind::Heading(_) = c.cur.kind {
-            c.open.set(c.i, TextKind::Paragraph, &c.cur.text, "text")?;
+        // At the start of the block: a heading or list item becomes a paragraph.
+        if !matches!(c.content, Content::Text(TextBlock { kind: TextKind::Paragraph, .. })) {
+            c.node()?.make_text(TextKind::Paragraph, own);
             set_selection(ctx, page, c.block, 0, 0);
-            return Ok(json!({ "rev": stage(ctx, &c.open)? }));
+            return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
         }
-        let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(ctx, &c) };
-        let Some(prev) = c.open.text_block(prev_i) else { return unchanged(ctx, &c) };
-        let Some(prev_block) = c.open.ids.get(prev_i).copied() else { return unchanged(ctx, &c) };
-        if prev.text.is_empty() {
-            c.open.remove(prev_i);
-            return Ok(json!({ "rev": stage(ctx, &c.open)? }));
+        let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(ctx, &mut c) };
+        let Some(prev) = c.open.nodes.get_mut(prev_i) else { return unchanged(ctx, &mut c) };
+        let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(ctx, &mut c) };
+        if prev_text.is_empty() {
+            c.open.nodes.remove(prev_i);
+            return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
         }
-        let merged = format!("{}{}", prev.text, join_text(prev.kind, &c.cur.text));
-        c.open.set(prev_i, prev.kind, &merged, "text")?;
-        c.open.remove(c.i);
-        let at = count(&prev.text);
+        let merged = format!("{prev_text}{}", join_text(&prev.content, &own));
+        let prev_block = prev.id;
+        prev.set_text(merged);
+        c.open.nodes.remove(c.i);
+        let at = count(&prev_text);
         set_selection(ctx, page, prev_block, at, at);
-        return Ok(json!({ "rev": stage(ctx, &c.open)? }));
+        return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
     }
     // At the end of the block: the next text block joins this one.
     let next_i = c.i + 1;
-    let Some(next) = c.open.text_block(next_i) else { return unchanged(ctx, &c) };
-    let merged = format!("{}{}", c.cur.text, join_text(c.cur.kind, &next.text));
-    c.open.set(c.i, c.cur.kind, &merged, "text")?;
-    c.open.remove(next_i);
+    let Some(next) = c.open.node(next_i).and_then(Node::text) else { return unchanged(ctx, &mut c) };
+    let merged = format!("{own}{}", join_text(&c.content, next));
+    c.node()?.set_text(merged);
+    c.open.nodes.remove(next_i);
     set_selection(ctx, page, c.block, len, len);
-    Ok(json!({ "rev": stage(ctx, &c.open)? }))
+    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
 }
 
 fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
@@ -574,16 +942,47 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let page = c.open.page.id;
     let left = collect(c.chars.get(..c.from).unwrap_or(&[]));
     let right = collect(c.chars.get(c.to..).unwrap_or(&[]));
-    c.open.set(c.i, c.cur.kind, &left, "text")?;
-    c.open.doc.insert_text_block(c.open.off + c.i + 1, TextKind::Paragraph, &right).map_err(|e| text_error(e, "text"))?;
+    let item = match &c.content {
+        Content::Item(i) => Some(i.clone()),
+        _ => None,
+    };
+    // Enter in an empty item: the list ends here (outdented to the top, then a paragraph).
+    if item.as_ref().is_some_and(|i| i.text.is_empty()) {
+        c.node()?.make_text(TextKind::Paragraph, String::new());
+        set_selection(ctx, page, c.block, 0, 0);
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
+    }
     let id = ctx.new_id()?;
-    c.open.ids.insert(c.i + 1, id);
-    set_selection(ctx, page, id, 0, 0);
-    let rev = stage(ctx, &c.open)?;
+    let (at, content) = match item {
+        Some(item) => {
+            let fresh = |depth, text| {
+                let kind = if matches!(item.kind, ListKind::Todo(_)) { ListKind::Todo(false) } else { item.kind };
+                Content::Item(ListItem { depth, kind, text })
+            };
+            if c.from == 0 && c.to == 0 {
+                // At the start: an empty item goes before; the item and its caret stay.
+                (c.i, fresh(item.depth, String::new()))
+            } else {
+                // With children, the new item is the first of them, so they stay together.
+                let parent = c.open.subtree_end(c.i) > c.i + 1 && item.depth + 1 < MAX_LIST_DEPTH;
+                c.node()?.set_text(left);
+                set_selection(ctx, page, id, 0, 0);
+                (c.i + 1, fresh(item.depth + u8::from(parent), right))
+            }
+        }
+        None => {
+            c.node()?.set_text(left);
+            set_selection(ctx, page, id, 0, 0);
+            (c.i + 1, Content::Text(TextBlock { kind: TextKind::Paragraph, text: right }))
+        }
+    };
+    c.open.nodes.insert(at, Node { id, from: None, content });
+    let rev = stage(ctx, &mut c.open, "text")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }
 
-pub(crate) fn specs() -> [CommandSpec; 9] {
+pub(crate) fn specs() -> [CommandSpec; 12] {
     let spec = |id, label, location, shortcut, params, mutates, enabled, run| CommandSpec {
         id,
         label,
@@ -600,6 +999,9 @@ pub(crate) fn specs() -> [CommandSpec; 9] {
         spec("block.setText", "Set block text", "Block › Set text", None, &SET_TEXT_FIELDS, true, enabled, set_text),
         spec("block.turnInto", "Turn block into", "Block › Turn into", Some("Mod+/"), &TURN_FIELDS, true, enabled, turn_into),
         spec("block.delete", "Delete block", "Block › Delete", None, &BLOCK_FIELDS, true, enabled, delete),
+        spec("block.indent", "Indent block", "Block › Indent", Some("Tab"), &BLOCK_FIELDS, true, enabled, indent),
+        spec("block.outdent", "Outdent block", "Block › Outdent", Some("Shift+Tab"), &BLOCK_FIELDS, true, enabled, outdent),
+        spec("block.setChecked", "Tick to-do", "Block › Tick to-do", Some("Mod+Enter"), &CHECK_FIELDS, true, enabled, set_checked),
         spec("select.set", "Set selection", "Edit › Select", None, &SELECT_FIELDS, false, enabled, select_set),
         spec("text.insert", "Insert text", "Edit › Insert text", None, &INSERT_TEXT_FIELDS, true, caret_enabled, text_insert),
         spec("text.delete", "Delete text", "Edit › Delete text", None, &DELETE_TEXT_FIELDS, true, caret_enabled, text_delete),
