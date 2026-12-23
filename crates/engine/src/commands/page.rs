@@ -125,15 +125,49 @@ pub(super) fn unsupported_order() -> CmdError {
         .with_detail("reason", "order_keys_unusable")
 }
 
+/// The bytes of a page's file. A folder without its page has no file, so it reads as empty
+/// without its path being opened: on a case-insensitive file system that path can name another
+/// file.
+pub(super) fn file_bytes(ctx: &Ctx<'_>, page: &Page) -> Result<Option<Vec<u8>>, CmdError> {
+    if page.adopted == Some(Adopted::Folder) {
+        return Ok(Some(Vec::new()));
+    }
+    ctx.read(&page.path)
+}
+
+/// A name as a case-insensitive file system compares it.
+fn case_folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+/// The names in `folder`, case folded.
+pub(super) fn folded_names(ctx: &Ctx<'_>, folder: &str) -> Result<HashSet<String>, CmdError> {
+    Ok(ctx.list(folder)?.iter().map(|e| case_folded(&e.name)).collect())
+}
+
+/// Why the file of a folder without its page can never be written; `None` for every other page.
+/// `names` are the [`folded_names`] of the page's folder.
+pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
+    if page.adopted != Some(Adopted::Folder) {
+        return None;
+    }
+    let name = case_folded(page.path.rsplit('/').next().unwrap_or_default());
+    let error = if name == DB_FILE {
+        CmdError::new(ErrorCode::Unsupported, "a folder named `database` cannot become a page: its file would mark a database")
+            .with_detail("reason", "reserved_name")
+    } else if names.contains(&name) {
+        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another case; nothing was written", page.path))
+            .with_detail("reason", "exists")
+    } else {
+        return None;
+    };
+    Some(error.with_detail("path", page.path.as_str()))
+}
+
 /// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
 /// front matter that is not oversized.
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
-    let bytes = match ctx.read(&page.path)? {
-        Some(bytes) => bytes,
-        // A folder without its page has no file yet: it reads as empty.
-        None if page.adopted == Some(Adopted::Folder) => Vec::new(),
-        None => return Err(CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id))),
-    };
+    let bytes = file_bytes(ctx, page)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
         CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
             .with_detail("path", page.path.as_str())
@@ -187,11 +221,10 @@ fn workspace_created(ctx: &Ctx<'_>) -> Option<String> {
 /// time of the write (ADR 0015, amendment US-L1-17).
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
-    let file_name = page.path.rsplit('/').next().unwrap_or_default();
-    if kind == Adopted::Folder && file_name.eq_ignore_ascii_case(DB_FILE) {
-        return Err(CmdError::new(ErrorCode::Unsupported, "a folder named `database` cannot become a page: its file would mark a database")
-            .with_detail("reason", "reserved_name")
-            .with_detail("path", page.path.as_str()));
+    if kind == Adopted::Folder
+        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+    {
+        return Err(error);
     }
     let mut out = if matches!(kind, Adopted::NoFrontMatter | Adopted::Folder) {
         let (bom, rest) = if text.starts_with('\u{FEFF}') { ("\u{FEFF}", text.get('\u{FEFF}'.len_utf8()..).unwrap_or("")) } else { ("", text) };

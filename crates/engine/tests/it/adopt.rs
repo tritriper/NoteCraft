@@ -209,11 +209,11 @@ fn a_folder_node_never_writes_over_a_file_whose_name_differs_only_in_case() {
     for (id, params) in [
         ("page.rename", json!({ "page": node, "title": "Other" })),
         ("page.trash", json!({ "page": node })),
-        ("page.append", json!({ "page": node, "markdown": "more" })),
+        ("block.insert", json!({ "page": node, "type": "paragraph", "markdown": "more" })),
         ("page.move", json!({ "page": node, "parent": parent["page"] })),
     ] {
         let e = w.err(id, params);
-        assert_eq!((e.code.as_str(), e.details["reason"].as_str()), ("io", Some("exists")), "{id}: {e}");
+        assert_eq!((e.code.as_str(), e.details.get("reason").and_then(Value::as_str)), ("io", Some("exists")), "{id}: {e}");
     }
     assert_eq!(w.files(), before, "nothing was written");
     w.ok("page.move", json!({ "page": child["page"], "parent": null }));
@@ -380,9 +380,8 @@ fn at_l1_17_c_dot_folders_are_never_listed_written_or_removed() {
             kept.extend([rel, temp]);
         }
     }
-    let dot_files = |w: &W| -> BTreeMap<String, Vec<u8>> {
-        w.files().into_iter().filter(|(p, _)| p.split('/').any(|part| DOT.contains(&part))).collect()
-    };
+    let dot_files =
+        |w: &W| -> BTreeMap<String, Vec<u8>> { w.files().into_iter().filter(|(p, _)| p.split('/').any(|part| DOT.contains(&part))).collect() };
     let hidden = dot_files(&w);
     assert_eq!(hidden.len(), kept.len(), "{:?}", hidden.keys());
     w.reopen();

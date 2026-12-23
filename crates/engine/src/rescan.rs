@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{EntryKind, Files};
-use crate::pages::{ROOT, Source, scan_source, strip_md};
+use crate::pages::{ROOT, Source, scan_source, strip_md, unnameable};
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -21,18 +21,33 @@ const HEAD: usize = frontmatter::MAX_BYTES + 8;
 
 /// One page file as last seen: its size and modification time, and the digest of its first
 /// [`HEAD`] bytes (all of it for most pages).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Seen {
     stamp: Option<String>,
     /// `None` when the file could not be read.
     head: Option<String>,
+    /// The digest covers the whole file.
+    whole: bool,
+}
+
+impl Seen {
+    fn of(stamp: Option<String>, head: Option<&[u8]>) -> Seen {
+        let whole = head.is_some_and(|b| b.len() < HEAD);
+        Seen { stamp, head: head.map(|b| digest(b.get(..HEAD).unwrap_or(b))), whole }
+    }
+
+    /// The bytes decide when the digest covers them all: a touch or a checkout that only moves
+    /// the modification time is no change. A larger file also compares the stamp.
+    fn same(&self, other: &Seen) -> bool {
+        self.head == other.head && ((self.whole && other.whole) || self.stamp == other.stamp)
+    }
 }
 
 /// Page files by workspace-relative path.
 pub(crate) type Snapshot = BTreeMap<String, Seen>;
 
 fn seen(files: &dyn Files, path: &str) -> Seen {
-    Seen { stamp: files.stamp(path).ok().flatten(), head: files.read_head(path, HEAD).ok().flatten().map(|b| digest(&b)) }
+    Seen::of(files.stamp(path).ok().flatten(), files.read_head(path, HEAD).ok().flatten().as_deref())
 }
 
 fn is_page_path(path: &str) -> bool {
@@ -46,10 +61,7 @@ pub(crate) fn note_written(snapshot: &mut Snapshot, files: Option<&dyn Files>, p
         return;
     }
     match (after, files) {
-        (Some(bytes), Some(files)) => {
-            let head = bytes.get(..HEAD).unwrap_or(bytes);
-            snapshot.insert(path.to_string(), Seen { stamp: files.stamp(path).ok().flatten(), head: Some(digest(head)) })
-        }
+        (Some(bytes), Some(files)) => snapshot.insert(path.to_string(), Seen::of(files.stamp(path).ok().flatten(), Some(bytes))),
         _ => snapshot.remove(path),
     };
 }
@@ -69,9 +81,10 @@ pub(crate) fn snapshot(files: &dyn Files) -> Result<Snapshot, CmdError> {
         for e in entries.into_iter().filter(|e| !e.name.starts_with('.')) {
             let path = format!("{folder}/{}", e.name);
             match e.kind {
+                EntryKind::Dir if unnameable(&path) => {}
                 EntryKind::Dir if depth < MAX_DEPTH => stack.push((path, depth + 1)),
                 EntryKind::Dir => return Err(limit()),
-                EntryKind::File if strip_md(&e.name).is_some() => {
+                EntryKind::File if strip_md(&e.name).is_some() && !unnameable(&path) => {
                     let file = seen(files, &path);
                     out.insert(path, file);
                 }
@@ -155,7 +168,7 @@ pub(crate) fn run(files: &dyn Files, workspace_id: &str, before: &Snapshot, scop
     for (path, file) in now.iter().filter(|(p, _)| scope.holds(p)) {
         match before.get(path) {
             None => added.push(path.clone()),
-            Some(old) if old != file => changed.push(path.clone()),
+            Some(old) if !old.same(file) => changed.push(path.clone()),
             Some(_) => {}
         }
     }

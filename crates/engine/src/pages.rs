@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use notecraft_md::frontmatter::{self, FenceState, MAX_BYTES, Meta, Value as Yaml};
 use notecraft_model::{Id, order};
+use notecraft_store::{PathError, RelPath};
 use serde_json::{Value, json};
 
 use crate::adopted::adopted_id;
@@ -29,6 +30,12 @@ pub(crate) fn strip_md(name: &str) -> Option<&str> {
     let at = name.len().checked_sub(3)?;
     let (stem, ext) = (name.get(..at)?, name.get(at..)?);
     ext.eq_ignore_ascii_case(".md").then_some(stem)
+}
+
+/// A path the store refuses to open for the names in it (a colon, a Windows device name, a
+/// trailing dot): foreign folders and files can carry one.
+pub(crate) fn unnameable(path: &str) -> bool {
+    RelPath::parse(path).is_err_and(|e| e != PathError::TooLong)
 }
 
 /// Why a page is an adopted file: a Markdown file NoteCraft did not write (ADR 0015).
@@ -206,6 +213,8 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
             }
             let path = format!("{folder}/{}", e.name);
             match e.kind {
+                // Left alone rather than failing the whole tree (docs/gaps.md).
+                EntryKind::Dir if unnameable(&path) => {}
                 EntryKind::Dir if depth < MAX_DEPTH => stack.push((path, depth + 1)),
                 EntryKind::Dir => return Err(limit()),
                 EntryKind::File => {
