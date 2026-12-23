@@ -19,7 +19,7 @@ const ARGS_ENV: &str = "NOTECRAFT_IT_MCP_ARGS";
 const WAIT_ENV: &str = "NOTECRAFT_IT_MCP_WAIT_MS";
 
 /// An MCP client on a child's stdio. Killed and reaped on drop.
-struct Client {
+pub(crate) struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -49,7 +49,7 @@ impl Client {
     }
 
     /// The shipped binary: `notecraft mcp --automation-read-root R --automation-write-root W [--workspace P]`.
-    fn binary(root: &Path, workspace: Option<&Path>) -> Client {
+    pub(crate) fn binary(root: &Path, workspace: Option<&Path>) -> Client {
         Client::binary_as(root, workspace, "it")
     }
 
@@ -138,13 +138,13 @@ impl Client {
     }
 
     /// A `tools/call` result (the call itself must succeed at the protocol level).
-    fn tool(&mut self, name: &str, args: Value) -> Value {
+    pub(crate) fn tool(&mut self, name: &str, args: Value) -> Value {
         let reply = self.request("tools/call", json!({ "name": name, "arguments": args }));
         assert!(reply.get("error").is_none(), "{reply}");
         reply["result"].clone()
     }
 
-    fn execute(&mut self, command: &str, params: Value) -> Value {
+    pub(crate) fn execute(&mut self, command: &str, params: Value) -> Value {
         self.tool("execute", json!({ "command": command, "params": params }))
     }
 
