@@ -378,6 +378,7 @@ fn copy_several_pasted_lines_and_shift_enter_say_they_are_not_available() {
 /// A window so narrow that the second paragraph takes several rows.
 fn wrapped(tag: &str) -> Page {
     let words = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo";
+    let words = [words; 3].join(" ");
     let mut p = Page::new(tag, &format!("prev\n\n{words}\n"));
     p.h.set_size(vec2(360.0, 640.0));
     p.h.run();
@@ -416,6 +417,8 @@ fn up_down_home_and_end_stay_on_their_row_at_a_soft_wrap() {
     p.key(Key::End);
     p.key(Key::End);
     assert_eq!(p.mark(1), second);
+    p.mod_key(Key::Home);
+    p.key(Key::End);
     p.key(Key::Home);
     assert_eq!(p.mark(1), 0, "Home after End goes back along the same row");
     p.key(Key::End);
