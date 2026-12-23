@@ -10,7 +10,8 @@ use crate::app::{Focus, tr};
 use crate::commands::{UI_INSPECT, UI_SCREENSHOT};
 
 /// Commands the palette will not run, with the reason it shows.
-const REFUSED: [(&str, &str); 3] = [
+const REFUSED: [(&str, &str); 4] = [
+    ("page.setMarkdown", "needs the whole text of the page: use Source mode"),
     ("page.move", "needs a page picker for the destination"),
     ("page.delete", "needs the trash view: use Open trash"),
     ("page.restore", "needs the trash view: use Open trash"),

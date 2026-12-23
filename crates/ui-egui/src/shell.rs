@@ -8,9 +8,10 @@ use egui::{Align, Align2, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, 
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR};
+use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::palette::{self, Invocation, Mode, Prompt};
 use crate::shortcut;
+use crate::source;
 use crate::tree::{Key as TreeKey, Row, Step};
 
 /// Where the regions of the last frame stand, for tests and automation.
@@ -112,7 +113,12 @@ impl NotecraftApp {
         }
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
+        // While the source text has focus, keys such as Enter or `Mod+Z` are the editor's.
+        let typing = ui.ctx().memory(|m| m.focused()) == Some(source::editor_id());
         for (id, mods, key, params) in bound {
+            if typing && !id.starts_with("ui.") {
+                continue;
+            }
             let ready = self
                 .registry
                 .get(id)
@@ -353,6 +359,11 @@ impl NotecraftApp {
 
     fn page_ui(&mut self, ui: &mut Ui) {
         let m = self.metrics;
+        // The one switch between the block view and source mode (`source.rs`).
+        if self.source.is_some() {
+            self.source_ui(ui);
+            return;
+        }
         let Some(page) = &self.page else {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
@@ -372,6 +383,7 @@ impl NotecraftApp {
         }
         ui.heading(&title);
         ui.label(tr("This page is read-only until block editing arrives."));
+        let source = ui.button(tr("Source")).clicked();
         ui.add_space(m.gap);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match &page.body {
             Body::Text(text) => {
@@ -381,6 +393,9 @@ impl NotecraftApp {
                 ui.label(tr(why));
             }
         });
+        if source {
+            let _ = self.run_command(UI_SOURCE_MODE, &json!({ "on": true }));
+        }
     }
 
     fn trash_ui(&mut self, ui: &mut Ui) {
@@ -688,7 +703,7 @@ impl NotecraftApp {
     fn focus_pass(&mut self, ctx: &egui::Context) {
         let id_of = |f: Focus, app: &NotecraftApp| match f {
             Focus::Tree => app.tree.cursor.as_deref().map(row_id),
-            Focus::Page => Some(page_id()),
+            Focus::Page => Some(if app.source.is_some() { source::editor_id() } else { page_id() }),
             Focus::Status => Some(status_id()),
             Focus::Palette => Some(palette_input_id()),
         };

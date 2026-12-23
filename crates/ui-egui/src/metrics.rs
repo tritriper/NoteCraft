@@ -29,6 +29,8 @@ pub struct Metrics {
     pub body_size: f32,
     pub heading_size: f32,
     pub caption_size: f32,
+    /// Size of the monospace face (`typography.mono`).
+    pub mono_size: f32,
     pub focus_width: f32,
     pub control_height: f32,
 }
@@ -50,6 +52,7 @@ impl Metrics {
         body_size: 13.0,
         heading_size: 18.0,
         caption_size: 11.0,
+        mono_size: 12.0,
         focus_width: 2.0,
         control_height: 24.0,
     };
@@ -74,6 +77,7 @@ impl Metrics {
             body_size: t.typography.body.size,
             heading_size: t.typography.heading.size,
             caption_size: t.typography.caption.size,
+            mono_size: t.typography.mono.size,
             focus_width: t.stroke.focus,
             control_height: control,
         }
