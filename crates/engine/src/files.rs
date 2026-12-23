@@ -45,6 +45,11 @@ pub trait Files {
             b
         }))
     }
+    /// The size and modification time of a file, as an opaque text that changes when either
+    /// does; `None` when it does not exist or the port does not know. The default does not.
+    fn stamp(&self, _path: &str) -> Result<Option<String>, FileError> {
+        Ok(None)
+    }
     /// The entries of a folder, in name order; an absent folder is empty. The default has none,
     /// so a port that cannot list shows an empty tree.
     fn list(&self, _folder: &str) -> Result<Vec<DirEntry>, FileError> {
@@ -126,6 +131,10 @@ impl Files for DiskFiles {
 
     fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
         self.0.read_head(&rel(path)?, max).map_err(|e| file_error(path, &e))
+    }
+
+    fn stamp(&self, path: &str) -> Result<Option<String>, FileError> {
+        self.0.stamp(&rel(path)?).map_err(|e| file_error(path, &e))
     }
 
     fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {

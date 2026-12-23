@@ -45,3 +45,11 @@ The spec room's gate 2.1/2.2 changes four rows above; where they differ, this am
 - **`trashed` (§4.1).** `false`, `null`, `~` and an empty value mean not in the trash; any other value, a list or a block scalar included, means in the trash. `page.restore` on a page whose `trashed` key is present but not in force writes nothing and succeeds; on a page without the key it is still `not_found`.
 - **`page.create` (commands §0.9).** A `markdown` whose front matter was dropped (all but `title` and `icon`) gives `notices: [{code: "front_matter_ignored", message}]`.
 - Test fixtures that used an unclosed front matter as "unreadable" now use a front matter with a stray line (`---\ntitle: x\nstray\n---`); the test that pinned the invalid-id replacement now pins that it is kept and refused (a spec change, not a weakening).
+
+## Amendment (US-L1-17)
+
+- **`created` of a first write (row 4)** is the workspace's `created` (from `workspace.json`), not the time of the write: two clones must write the same front matter or Git cannot merge their first writes. A manifest without a usable `created` gives no `created` key. Pending the spec room.
+- **What still conflicts.** Two first writes that set different `title`, `order`, `icon` or `trashed` values differ in those lines, and a line merge of two new blocks reports a conflict there. The `id` is the same on both sides.
+- **Folders without a page** (file-format §2.0) are pages in memory: titled after the folder, with the id the file `<folder>.md` would be adopted with. The first command that writes one creates that file. Moving a parent changes the ids of such folders below it, since no file holds them. `workspace.info` does not count them.
+- **Dot files and dot folders** are also left out of `workspace.info` counts and of the crash-leftover sweep (only `.local/` is swept among dot folders).
+- **`workspace.rescan`** compares each page file's size, modification time and first 64 KiB with what the session last knew, returns workspace-relative paths, and drops the undo and redo steps that touch a reloaded file. The notice that tells the user so is US-L1-13.

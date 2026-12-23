@@ -8,13 +8,14 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::schema::ParamsSchema;
 use crate::session::Session;
 
-/// How a command runs. `Undo`, `Redo` and `Lifecycle` are implemented by the session itself.
+/// How a command runs. `Undo`, `Redo`, `Rescan` and `Lifecycle` are implemented by the session itself.
 #[derive(Clone, Copy)]
 pub enum Handler {
     /// Reads and stages through the `Ctx`; the session commits.
     Apply(fn(&mut Ctx<'_>, &Map<String, Value>) -> CmdResult),
     Undo,
     Redo,
+    Rescan,
     /// Opens, creates or closes the session's workspace (ADR 0005 #3).
     Lifecycle(Lifecycle),
 }

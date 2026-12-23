@@ -22,6 +22,7 @@ mod lock;
 mod mentions;
 mod pages;
 mod registry;
+mod rescan;
 mod roots;
 mod schema;
 mod session;
