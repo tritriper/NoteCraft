@@ -360,3 +360,13 @@ fn a_list_the_model_cannot_hold_stays_one_raw_block() {
     let mut w = W::new("- a\n\n  second paragraph\n");
     assert_eq!(w.shape(), ["raw:0:- a\n\n  second paragraph"]);
 }
+
+#[test]
+fn spaces_typed_in_an_item_with_children_are_kept() {
+    let mut w = W::new("- a\n  - b\n");
+    w.caret(0, 1);
+    w.typed(" c ");
+    assert_eq!(w.body(), "- a c \n  - b\n");
+    w.typed("d");
+    assert_eq!(w.shape(), ["bulleted:0:a c d", "bulleted:1:b"]);
+}
