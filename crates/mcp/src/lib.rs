@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use craft_mcp_server::{Effect, Info, Options, Server, Tools, object, string, text_result, tool};
 use notecraft_engine::{Actor, CmdError, ErrorCode, Process, Registry, Roots, Session};
-use notecraft_md::frontmatter::{self, FenceState};
+use notecraft_md::frontmatter;
 use notecraft_model::Id;
 use serde_json::{Map, Value, json};
 
@@ -376,12 +376,12 @@ fn replace_page(session: &mut Session, args: &Value, actor: &Actor) -> Result<Va
     read.insert("format".to_string(), json!("source"));
     let found = session.run("page.get", &Value::Object(read), actor)?;
     let file = found.get("markdown").and_then(Value::as_str).ok_or_else(CmdError::internal)?;
-    if matches!(frontmatter::fence_state(file), FenceState::Unreadable | FenceState::TooLarge) {
+    if let Some(reason) = notecraft_engine::front_matter_problem(file) {
         return Err(CmdError::new(
-            ErrorCode::Corrupt,
-            "the front matter of this page cannot be read, so it cannot be kept; nothing was written. Repair it first",
+            ErrorCode::ReadOnly,
+            "the front matter of this page cannot be read, so it cannot be kept; nothing was written. Repair it in source mode first",
         )
-        .with_detail("reason", "front_matter"));
+        .with_detail("reason", reason));
     }
     let old = frontmatter::split_front_matter(file).1;
     let head = file.strip_suffix(old).ok_or_else(CmdError::internal)?;

@@ -8,7 +8,7 @@
 
 use notecraft_md::frontmatter;
 use notecraft_md::{
-    BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, TextBlock, TextError, TextKind, render_text, rewrite_list,
+    BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, TextBlock, TextError, TextKind, render_text, rewrite_list, same_reading,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -20,6 +20,7 @@ use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_
 use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
+use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::pages::{Adopted, IdRef, Page, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
@@ -240,6 +241,114 @@ fn contents(doc: &Document) -> Vec<(usize, Content)> {
     out
 }
 
+/// The same block without indentation (SPEC "Delete blocks"), indented code as fenced code, in
+/// the line endings it has. `None` when it is not indented, or when no form without the
+/// indentation says what the source says: there is then no other form to give it.
+fn normal_form(kind: BlockKind, source: &str) -> Option<String> {
+    let eol = if source.contains("\r\n") {
+        "\r\n"
+    } else if source.contains('\r') && !source.contains('\n') {
+        "\r"
+    } else {
+        "\n"
+    };
+    let unix = source.replace("\r\n", "\n").replace('\r', "\n");
+    let source = unix.trim_end_matches('\n');
+    let lines = || source.split('\n');
+    let columns = indentation(source).1;
+    if columns == 0 {
+        return None;
+    }
+    let join = |lines: Vec<String>| lines.join("\n");
+    let mut forms: Vec<String> = Vec::with_capacity(2);
+    if kind == BlockKind::Code && columns >= 4 {
+        let text = join(lines().map(|l| dedent(l, 4)).collect());
+        // A fence longer than any run of backticks in the code.
+        let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+        let fence = "`".repeat(longest.max(2) + 1);
+        forms.push(format!("{fence}\n{text}\n{fence}"));
+    } else if matches!(kind, BlockKind::Paragraph | BlockKind::Heading) {
+        // No line of a paragraph keeps any; one that would then start something else is escaped.
+        let plain = join(lines().map(|l| l.trim_start_matches([' ', '\t']).to_string()).collect());
+        let escaped = Document::parse(source).text_block(0).and_then(|b| {
+            let text = join(b.text.split('\n').map(|l| l.trim_start_matches([' ', '\t']).to_string()).collect());
+            render_text(b.kind, &text).ok()
+        });
+        forms.push(plain);
+        forms.extend(escaped.map(|(written, _)| written));
+    } else {
+        // As a viewer takes a container's indentation off (what follows it stays as it is), else
+        // with what is left of each line's own written as spaces.
+        forms.push(join(lines().map(|l| dedent(l, columns)).collect()));
+        forms.push(join(
+            lines()
+                .map(|l| {
+                    let (bytes, width) = indentation(l);
+                    format!("{}{}", " ".repeat(width.saturating_sub(columns)), l.get(bytes..).unwrap_or(""))
+                })
+                .collect(),
+        ));
+    }
+    forms.into_iter().find(|f| same_reading(source, f)).map(|f| f.replace('\n', eol))
+}
+
+/// The leading spaces and tabs of `line`: how many bytes, and how many columns (a tab goes to the
+/// next multiple of 4).
+fn indentation(line: &str) -> (usize, usize) {
+    line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold((0, 0), |(bytes, at), c| (bytes + 1, if c == '\t' { at + 4 - at % 4 } else { at + 1 }))
+}
+
+/// `line` without up to `columns` columns of leading spaces and tabs; a tab that goes past them
+/// leaves the columns past them as spaces.
+fn dedent(line: &str, columns: usize) -> String {
+    let mut column = 0;
+    for (at, c) in line.char_indices() {
+        if column >= columns || !matches!(c, ' ' | '\t') {
+            return format!("{}{}", " ".repeat(column.saturating_sub(columns)), line.get(at..).unwrap_or(""));
+        }
+        column += if c == '\t' { 4 - column % 4 } else { 1 };
+    }
+    " ".repeat(column.saturating_sub(columns))
+}
+
+/// Blocks as they are compared after a change, each with the place of its (first) block. Line
+/// endings do not count. Link reference definitions that became neighbours read as one block and
+/// mean what they did, so a run of them counts as one, however they are indented.
+fn compared(blocks: impl Iterator<Item = Content>) -> Vec<(usize, Content)> {
+    let definitions = |raw: &str| raw.starts_with('[') && !raw.starts_with("[^");
+    let unix = |s: &mut String| {
+        if s.contains('\r') {
+            *s = s.replace("\r\n", "\n").replace('\r', "\n");
+        }
+    };
+    let mut out: Vec<(usize, Content)> = Vec::new();
+    for (at, mut block) in blocks.enumerate() {
+        match &mut block {
+            Content::Text(t) => unix(&mut t.text),
+            Content::Item(i) => unix(&mut i.text),
+            Content::Raw(raw) => {
+                unix(raw);
+                // Four columns in, it is code that starts with a bracket.
+                if indentation(raw).1 < 4 && definitions(raw.trim_start()) {
+                    *raw = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
+                    if let Some((_, Content::Raw(before))) = out.last_mut()
+                        && definitions(before)
+                    {
+                        before.push('\n');
+                        before.push_str(raw);
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push((at, block));
+    }
+    out
+}
+
+/// How many blocks after a deletion may be rewritten to keep them what they were.
+const NEXT_BLOCKS: usize = 4;
+
 /// Gives every item a depth at most one under the item before it, keeping who is under whom: an
 /// item whose parent is gone, or is no longer a list item, moves out.
 fn normalize(nodes: &mut [Node]) {
@@ -282,6 +391,12 @@ pub(super) struct Open {
     nodes: Vec<Node>,
     /// Whether the page had a list item when it was read.
     had_items: bool,
+    /// Where the command took blocks away: the place of the first block after the gap, which may
+    /// have to change its form.
+    removed_at: Option<usize>,
+    /// The blocks as read that are written without their indentation (see [`normal_form`]), with
+    /// that source.
+    plain: HashMap<usize, String>,
 }
 
 impl Open {
@@ -337,7 +452,7 @@ impl Open {
     /// The file body with the blocks as they are now. Unchanged blocks keep their bytes; a
     /// changed list is written over its own source.
     fn render(&self, field: &str) -> Result<String, CmdError> {
-        let mut doc = self.doc.clone();
+        let mut doc = self.plain_doc();
         let original: HashMap<usize, Vec<ListItem>> = (0..doc.len()).filter_map(|p| Some((p, doc.list_items(p)?))).collect();
         let mut pieces: Vec<Piece> = Vec::with_capacity(self.nodes.len() + 1);
         if doc.kind(0) == Some(BlockKind::FrontMatter) {
@@ -407,7 +522,10 @@ impl Open {
                 Piece::Slot(s) => s,
                 Piece::List(c) => match c.origin.filter(|_| unchanged(&c)) {
                     Some(p) => Slot::Keep(p),
-                    None => Slot::Write { from: c.origin, kind: BlockKind::List, source: self.list_source(&c).map_err(|e| text_error(e, field))? },
+                    None => {
+                        let source = self.list_source(&doc, &c).map_err(|e| text_error(e, field))?;
+                        Slot::Write { from: c.origin, kind: BlockKind::List, source }
+                    }
                 },
             });
         }
@@ -415,19 +533,68 @@ impl Open {
             return Err(text_error(TextError::Unrepresentable, field));
         }
         let body = doc.write();
-        // Around lists, what stands next to a block can change what it is: read the result back.
+        // Around lists, and where a block went away, what stands next to a block can change what
+        // it is: read the result back.
         let lists = self.had_items || self.nodes.iter().any(|n| n.item().is_some());
-        if lists && body != self.text {
-            let read = contents(&Document::parse(&body));
-            if !read.iter().map(|(_, c)| c).eq(self.nodes.iter().map(|n| &n.content)) {
-                let at = read.iter().zip(&self.nodes).take_while(|((_, c), n)| *c == n.content).count();
+        if (lists || self.removed_at.is_some()) && body != self.text {
+            let read = compared(contents(&Document::parse(&body)).into_iter().map(|(_, c)| c));
+            let want = compared(self.nodes.iter().map(|n| n.content.clone()));
+            if !read.iter().map(|(_, c)| c).eq(want.iter().map(|(_, c)| c)) {
+                let same = read.iter().zip(&want).take_while(|(a, b)| a.1 == b.1).count();
+                let at = want.get(same).map_or(self.nodes.len(), |w| w.0);
                 return Err(invalid(field, &self.in_the_way(at)).with_detail("reason", "unrepresentable"));
             }
         }
         Ok(body)
     }
 
-    fn list_source(&self, chunk: &Chunk) -> Result<String, TextError> {
+    /// The document with the blocks that are written plainly in that form.
+    fn plain_doc(&self) -> Document {
+        let mut doc = self.doc.clone();
+        for (p, source) in &self.plain {
+            doc.replace_block(*p, source);
+        }
+        doc
+    }
+
+    /// After a deletion that changes how a later block reads: writes the next block after the gap
+    /// that is still indented in its normal form. Only the blocks next to the gap are tried;
+    /// `false` when none of them is left to try.
+    fn write_next_plain(&mut self) -> bool {
+        let Some(at) = self.removed_at else { return false };
+        // A list that goes on around the gap is not the next block.
+        let before = at.checked_sub(1).and_then(|i| self.node(i)).and_then(|n| n.from);
+        let mut next: Vec<usize> = Vec::new();
+        for p in self.nodes.iter().skip(at).filter_map(|n| n.from) {
+            if Some(p) != before && !next.contains(&p) {
+                next.push(p);
+                if next.len() == NEXT_BLOCKS {
+                    break;
+                }
+            }
+        }
+        // One that has no other form is passed over: the rest of a list whose first item went away.
+        let form = |p: usize| self.doc.kind(p).zip(self.doc.block_text(p)).and_then(|(kind, s)| normal_form(kind, s));
+        let Some((p, source)) = next.into_iter().filter(|p| !self.plain.contains_key(p)).find_map(|p| Some((p, form(p)?))) else {
+            return false;
+        };
+        self.plain.insert(p, source);
+        let doc = self.plain_doc();
+        for node in self.nodes.iter_mut().filter(|n| n.from == Some(p)) {
+            match &mut node.content {
+                Content::Raw(raw) => *raw = doc.block_text(p).unwrap_or("").trim_end_matches(['\r', '\n']).to_string(),
+                Content::Text(text) => {
+                    if let Some(read) = doc.text_block(p) {
+                        *text = read;
+                    }
+                }
+                Content::Item(_) => {}
+            }
+        }
+        true
+    }
+
+    fn list_source(&self, doc: &Document, chunk: &Chunk) -> Result<String, TextError> {
         // The lists as read that the items come from, and each item's place in them.
         let mut lists: Vec<usize> = Vec::new();
         let mut items = chunk.items.clone();
@@ -442,7 +609,7 @@ impl Open {
         }
         // A list made of new items only still follows the list it was made in.
         lists.extend(chunk.origin.filter(|_| lists.is_empty()));
-        let sources: Vec<&str> = lists.iter().filter_map(|p| self.doc.block_text(*p)).collect();
+        let sources: Vec<&str> = lists.iter().filter_map(|p| doc.block_text(*p)).collect();
         rewrite_list(&sources, &items)
     }
 
@@ -507,7 +674,7 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
         })
         .collect();
     let had_items = nodes.iter().any(|n| n.item().is_some());
-    Ok(Open { page, text, doc, nodes, had_items })
+    Ok(Open { page, text, doc, nodes, had_items, removed_at: None, plain: HashMap::new() })
 }
 
 pub(super) fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
@@ -543,7 +710,19 @@ fn ids(open: &Open) -> Vec<Id> {
 /// names the parameter to blame when the blocks cannot be written.
 fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdError> {
     normalize(&mut open.nodes);
-    let body = open.render(field)?;
+    // Each turn writes one more of the few blocks next to a deletion plainly, so this ends soon.
+    // The first refusal is the one said: it names what the person sees.
+    let body = match open.render(field) {
+        Ok(body) => body,
+        Err(refused) => loop {
+            if !open.write_next_plain() {
+                return Err(refused);
+            }
+            if let Ok(body) = open.render(field) {
+                break body;
+            }
+        },
+    };
     let text = final_text(ctx, open, body)?;
     if text != open.text {
         ctx.write(&open.page.path, text.as_bytes());
@@ -619,7 +798,7 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         "title": page.meta.title,
         "parent": parent,
         "order": page.meta.order,
-        "icon": page.meta.icon,
+        "icon": page.meta.icon.as_deref().map(|i| emoji::as_icon(i).unwrap_or_else(|| i.to_string())),
         "created": page.meta.created,
         "trashed": tree.is_hidden(&page),
         "path": page.path,
@@ -831,6 +1010,7 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let i = open.find(p, "block")?;
     let end = open.subtree_end(i).min(open.nodes.len());
     open.nodes.drain(i..end);
+    open.removed_at = Some(i);
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
@@ -1081,12 +1261,14 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(ctx, &mut c) };
         if prev_text.is_empty() {
             c.open.nodes.remove(prev_i);
+            c.open.removed_at = Some(prev_i);
             return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
         }
         let merged = format!("{prev_text}{}", join_text(&prev.content, &own));
         let prev_block = prev.id;
         prev.set_text(merged);
         c.open.nodes.remove(c.i);
+        c.open.removed_at = Some(c.i);
         let at = count(&prev_text);
         set_selection(ctx, page, prev_block, at, at);
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
@@ -1097,6 +1279,7 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let merged = format!("{own}{}", join_text(&c.content, next));
     c.node()?.set_text(merged);
     c.open.nodes.remove(next_i);
+    c.open.removed_at = Some(next_i);
     set_selection(ctx, page, c.block, len, len);
     Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
 }

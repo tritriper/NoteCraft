@@ -177,8 +177,7 @@ fn the_first_write_puts_a_front_matter_on_top_of_the_unchanged_body() {
     assert!(text.ends_with(body), "the body bytes are unchanged: {text:?}");
     let head = &text[..text.len() - body.len()];
     assert!(head.contains(&format!("id: {id}\r\n")) && head.contains("title: My notes\r\n"), "{head:?}");
-    let created = head.lines().find_map(|l| l.strip_prefix("created: ")).expect("created");
-    assert!(created.len() == 20 && created.ends_with('Z'), "{created}");
+    assert!(!head.contains("created"), "its creation time is not known: {head:?}");
     assert!(head.ends_with("---\r\n"));
     assert_eq!(r["rev"].as_str(), Some(&digest(text.as_bytes())[..10]));
 
@@ -207,7 +206,7 @@ fn a_file_with_front_matter_but_no_id_keeps_its_keys_when_first_written() {
     for kept in ["title:   Mine\r\n", "tags: [a,   b]\r\n", "notes: |\r\n  keep\r\n  me\r\n", "---\r\nbody  \r\n"] {
         assert!(text.contains(kept), "{kept:?} lost: {text:?}");
     }
-    assert!(text.contains(&format!("id: {id}\r\n")) && text.contains("created: ") && text.contains("trashed: "), "{text:?}");
+    assert!(text.contains(&format!("id: {id}\r\n")) && !text.contains("created") && text.contains("trashed: "), "{text:?}");
     // The id comes first and the page now carries it: the same page is found after a reopen.
     assert!(text.starts_with(&format!("---\r\nid: {id}\r\n")), "{text:?}");
     w.reopen();

@@ -2,7 +2,8 @@
 //! `withChildren` its subtree, under new ids and file names, right after the original. The copies
 //! are new files staged in one go, so they are one transaction and one undo step. A copy's bytes
 //! are the original's except for the lines of `id`, `created` and, on the page itself, `title` and
-//! `order`: links are not rewritten and keep pointing to the originals. Attachments are shared.
+//! `order`, and for links by path that would not reach the originals from the copy's place: they
+//! are rewritten as `page.move` rewrites them. Attachments are shared.
 
 use std::collections::{HashMap, HashSet};
 
@@ -12,10 +13,10 @@ use notecraft_model::{Id, order, short_id, slug};
 use serde_json::{Map, Value, json};
 
 use super::page::{
-    barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_key, timestamp, unreadable,
+    barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_rewrites, timestamp, unreadable,
     unsupported_order,
 };
-use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, files_below};
+use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, Resolver, files_below, rewritable, rewrite_copy};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
@@ -85,9 +86,9 @@ fn new_folder(map: &HashMap<String, String>, old: &str) -> String {
     }
 }
 
-/// How many links of a copy resolved at the original's place and resolve to nothing at the
-/// copy's (a link by short id still finds the original; one by path to a file that is not copied
-/// does not).
+/// How many links of a copy that the rewrite leaves alone (a query, a form it cannot rewrite
+/// safely) resolved at the original's place and resolve to nothing at the copy's (a link by short
+/// id still finds the original).
 fn left_behind(ctx: &Ctx<'_>, tree: &Tree, text: &str, from_old: &str, from_new: &str) -> Result<usize, CmdError> {
     let found = destinations(text, LINKS_MAX).map_err(|_| {
         CmdError::new(ErrorCode::Io, format!("{from_old} holds too many links to copy safely; nothing was written"))
@@ -95,7 +96,7 @@ fn left_behind(ctx: &Ctx<'_>, tree: &Tree, text: &str, from_old: &str, from_new:
             .with_detail("path", from_old)
     })?;
     let mut count = 0;
-    for d in found {
+    for d in found.into_iter().filter(|d| !rewritable(d, from_old)) {
         let Some(path) = linkpath::plain_path(&d.dest) else { continue };
         let (Some(named), Some(copied)) =
             (linkpath::join(linkpath::folder_of(from_old), &path), linkpath::join(linkpath::folder_of(from_new), &path))
@@ -140,6 +141,8 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let page = tree.live(id, Some("page"))?;
     let mut below = if with_children { subtree(ctx, &tree, page)? } else { Vec::new() };
     if let Some(bad) = std::iter::once(page).chain(below.iter().copied()).find(|q| q.unreadable().is_some()) {
+        // Conflict markers in a front matter make it unreadable: that is a conflict first.
+        read_text(ctx, bad)?;
         return Err(unreadable(bad));
     }
 
@@ -187,6 +190,7 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
     }
 
+    let resolver = Resolver::new(&tree);
     let mut bytes_read = 0usize;
     let mut created: Vec<String> = Vec::new();
     let mut notices: Vec<Value> = Vec::new();
@@ -208,17 +212,18 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
         let is_root = q.path == page.path;
         let root_keys = [("title", frontmatter::scalar(&title)), ("order", frontmatter::scalar(&placed.key))];
-        let out = copy_text(ctx, q, &text, *new, if is_root { &root_keys } else { &[] })?;
+        let broken = left_behind(ctx, &tree, &text, &q.path, path)?;
+        let linked = rewrite_copy(&text, &q.path, path, &resolver)?;
+        let out = copy_text(ctx, q, linked.as_deref().unwrap_or(&text), *new, if is_root { &root_keys } else { &[] })?;
         if is_root {
             root_rev = rev_of(out.as_bytes());
         }
-        let broken = left_behind(ctx, &tree, &text, &q.path, path)?;
         if broken > 0 && notices.len() >= NOTICES_MAX {
             dropped += 1;
         } else if broken > 0 {
             notices.push(json!({
                 "code": "links_not_rewritten",
-                "message": "Some links in this copy point by path to files that were not copied, and do not work from the copy",
+                "message": "Some links in this copy (links with a query, or written in a form that cannot be rewritten safely) do not work from the copy",
                 "path": path,
                 "count": broken,
             }));
@@ -232,15 +237,9 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Neighbours that had to get a key of their own.
-    let mut updated_order: Vec<String> = Vec::new();
-    for (i, key) in &placed.rewrites {
-        let Some(sibling) = siblings.get(*i) else { continue };
-        let (text, _) = read_text(ctx, sibling)?;
-        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
-        updated_order.push(sibling.id.to_string());
-    }
+    let updated_order = stage_rewrites(ctx, &siblings, &placed.rewrites)?;
 
-    let mut result = json!({ "page": created.first(), "rev": root_rev, "created": created });
+    let mut result = json!({ "page": created.first(), "rev": root_rev, "path": paths.first(), "created": created });
     if let Some(o) = result.as_object_mut() {
         if !updated_order.is_empty() {
             o.insert("updatedOrder".to_string(), json!(updated_order));
