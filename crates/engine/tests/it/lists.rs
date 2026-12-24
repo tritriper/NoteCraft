@@ -359,17 +359,48 @@ fn a_paragraph_inserted_after_a_nested_item_goes_after_the_whole_item() {
     assert_eq!(w.shape(), ["bulleted:0:a", "bulleted:1:b", "bulleted:1:c", "paragraph:0:new", "bulleted:0:d"]);
 }
 
-/// Without the block between them, the indented block would be read as part of the item.
+/// SPEC "Delete blocks": without the block between them, the indented block would be read as part
+/// of what comes before, so it is rewritten in its normal form and stays what it was.
 #[test]
-fn deleting_what_keeps_an_indented_block_out_of_a_list_is_refused() {
-    for indented in ["    code\n", "  p\n"] {
-        let body = format!("- a\n\nx\n\n{indented}");
+fn deleting_what_keeps_an_indented_block_out_of_a_list_rewrites_that_block() {
+    for (before, indented, normal) in [
+        ("- a", "    code\n      more", "```\ncode\n  more\n```"),
+        ("- a", "    ```\n    in", "````\n```\nin\n````"),
+        ("- a", "  p", "p"),
+        ("- a", "  > q\n  > r", "> q\n> r"),
+        ("* a", "  - b\n  - c", "- b\n- c"),
+        // A list kept as written, and a footnote, take what is indented under them too.
+        ("- a\n\n  [r]: /u", "    code", "```\ncode\n```"),
+        ("t[^1]\n\n[^1]: note", "    code", "```\ncode\n```"),
+    ] {
+        let body = format!("{before}\n\nx\n\n{indented}\n\ntail\n");
         let mut w = W::new(&body);
-        let x = w.id(1);
-        let e = w.err("block.delete", json!({ "block": x }));
-        assert_eq!(e.details.get("reason"), Some(&json!("unrepresentable")), "{indented:?}: {e}");
-        assert_eq!(w.body(), body);
+        let kinds: Vec<String> = w.shape().iter().map(|s| s.split(':').next().unwrap().to_string()).collect();
+        let x = (0..kinds.len()).find(|n| w.blocks()[*n]["markdown"] == "x").unwrap();
+        let id = w.id(x);
+        w.ok("block.delete", json!({ "block": id }));
+        assert_eq!(w.body(), format!("{before}\n\n{normal}\n\ntail\n"), "{indented:?}");
+        assert_eq!(w.blocks().len(), kinds.len() - 1, "only the deleted block is gone: {:?}", w.shape());
+        w.ok("edit.undo", json!({}));
+        assert_eq!(w.body(), body, "one step");
     }
+}
+
+#[test]
+fn a_backspace_that_removes_the_empty_block_before_rewrites_the_indented_block_too() {
+    let mut w = W::new("- a\n\n&nbsp;\n\n  p\n");
+    w.caret(2, 0);
+    w.ok("text.delete", json!({ "direction": "backward" }));
+    assert_eq!(w.body(), "- a\n\np\n");
+}
+
+#[test]
+fn definitions_that_become_neighbours_do_not_stop_a_deletion() {
+    let mut w = W::new("- [a] [b]\n\n[a]: /1\n\nx\n\n[b]: /2\n");
+    let x = (0..w.blocks().len()).find(|n| w.blocks()[*n]["markdown"] == "x").unwrap();
+    let id = w.id(x);
+    w.ok("block.delete", json!({ "block": id }));
+    assert_eq!(w.body(), "- [a] [b]\n\n[a]: /1\n\n[b]: /2\n");
 }
 
 #[test]
@@ -509,14 +540,17 @@ fn a_write_that_would_change_another_block_is_refused() {
     assert_eq!(w.body(), before);
 }
 
+/// A block kept as written that is not indented has no other form: the deletion is refused, and
+/// the message says what is in the way.
 #[test]
 fn a_refused_delete_says_what_is_in_the_way() {
-    let mut w = W::new("- a\n\nx\n\n    code\n");
-    let before = w.body();
+    let body = "- a\n\n  [r]: /u\n\nx\n\n- b\n";
+    let mut w = W::new(body);
     let x = w.id(1);
     let e = w.err("block.delete", json!({ "block": x }));
-    assert!(e.message.contains("code"), "{e}");
-    assert_eq!(w.body(), before);
+    assert_eq!(e.details.get("reason"), Some(&json!("unrepresentable")), "{e}");
+    assert!(e.message.contains("block kept as written"), "{e}");
+    assert_eq!(w.body(), body);
 }
 
 #[test]
