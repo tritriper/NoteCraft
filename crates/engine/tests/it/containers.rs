@@ -699,6 +699,189 @@ fn segment_of(blocks: &[Value], n: usize, segments: &[String]) -> usize {
     segments.iter().position(|s| s.contains(word)).unwrap()
 }
 
+/// One block of the page of odd layouts, and what to check it against.
+struct At<'a> {
+    w: W,
+    body: &'a str,
+    eol: &'a str,
+    segments: &'a [String],
+    blocks: Vec<Value>,
+    n: usize,
+    wrong: Vec<String>,
+}
+
+impl At<'_> {
+    fn of(&self, name: &str) -> String {
+        self.blocks[self.n][name].as_str().unwrap_or("").to_string()
+    }
+
+    fn what(&self, command: &str, p: &Value) -> String {
+        format!("{command} {p} on {} {} {:?}: {:?}", self.n, self.of("type"), self.of("markdown"), self.w.body())
+    }
+
+    /// Whether nothing is under the block.
+    fn leaf(&self) -> bool {
+        self.blocks.get(self.n + 1).is_none_or(|next| next["parent"] != self.blocks[self.n]["block"])
+    }
+
+    fn nothing_to_change(&mut self) {
+        let (n, ty, text) = (self.n, self.of("type"), self.of("markdown"));
+        // Nothing to change: nothing written.
+        let mut same: Vec<(&str, Value)> = vec![("block.setProps", json!({ "props": {} }))];
+        if ty != "divider" {
+            same.push(("block.setText", json!({ "markdown": text })));
+        }
+        match ty.as_str() {
+            "todo" => same.push(("block.setChecked", json!({ "checked": self.blocks[n]["checked"] }))),
+            "code" => same.push(("block.setProps", json!({ "props": { "language": self.blocks[n]["language"] } }))),
+            "callout" => same.push(("block.setProps", json!({ "props": { "kind": self.blocks[n]["kind"], "icon": "" } }))),
+            _ => {}
+        }
+        if ty != "divider" {
+            same.push(("block.turnInto", json!({ "type": ty })));
+            same.push(("text.insert", json!({ "text": "", "at": 0 })));
+            same.push(("text.delete", json!({ "direction": "forward", "unit": "char", "at": usize::MAX, "probe": true })));
+            same.push(("text.toggleMark", json!({ "mark": "bold", "at": 0 })));
+        }
+        for (command, mut params) in same {
+            let o = params.as_object_mut().unwrap();
+            let at = o.remove("at").and_then(|a| a.as_u64());
+            let probe = o.remove("probe").is_some();
+            if let Some(at) = at {
+                let at = at.min(text.chars().count() as u64);
+                let block = self.w.id(n);
+                self.w.ok("select.set", json!({ "block": block, "from": at, "to": at }));
+            } else {
+                params["block"] = json!(self.w.id(n));
+            }
+            match self.w.run(command, params.clone()) {
+                Ok(v) if v["changed"] == false || !probe => {
+                    if self.w.body() != self.body {
+                        self.wrong.push(self.what(command, &params));
+                        std::fs::write(self.w.ws.join(&self.w.path), format!("{}{}", self.w.head, self.body)).unwrap();
+                    }
+                }
+                Ok(_) => {
+                    self.w.undo();
+                }
+                Err(_) => assert_eq!(self.w.body(), self.body),
+            }
+        }
+    }
+
+    fn text_change(&mut self) {
+        let (n, text) = (self.n, self.of("markdown"));
+        // A change of its text changes those bytes and no other.
+        if !text.is_empty() {
+            let word = text.split_whitespace().next().unwrap();
+            for (command, params, new) in [
+                ("block.setText", json!({ "block": self.w.id(n), "markdown": text.replacen(word, "WORD", 1) }), self.body.replacen(word, "WORD", 1)),
+                ("text.insert", json!({ "text": "Z" }), self.body.replacen(word, &format!("Z{word}"), 1)),
+            ] {
+                if command == "text.insert" {
+                    if text.starts_with(char::is_whitespace) {
+                        continue;
+                    }
+                    let block = self.w.id(n);
+                    self.w.ok("select.set", json!({ "block": block, "from": 0, "to": 0 }));
+                }
+                self.w.ok(command, params.clone());
+                // A file without a final newline gets one when it changes (as everywhere).
+                // The edited block itself is written without indentation of its own.
+                let plain = new.replacen("  WORD", "WORD", 1).replacen(&format!("  Z{word}"), &format!("Z{word}"), 1);
+                let got = self.w.body();
+                let trim = |s: &str| s.trim_end_matches(['\r', '\n']).to_string();
+                if trim(&got) != trim(&new) && trim(&got) != trim(&plain) {
+                    self.wrong.push(self.what(command, &params));
+                }
+                self.w.undo();
+                assert_eq!(self.w.body(), self.body);
+            }
+        }
+    }
+
+    fn structure(&mut self) {
+        let (n, ty, text) = (self.n, self.of("type"), self.of("markdown"));
+        let k = segment_of(&self.blocks, n, self.segments);
+        // Structure.
+        let mut actions: Vec<(&str, Value, Option<u64>)> = Vec::new();
+        for ty in ["paragraph", "bulleted", "numbered", "todo", "quote", "callout", "code", "toggle"] {
+            actions.push(("block.turnInto", json!({ "type": ty }), None));
+            actions.push(("block.insert", json!({ "type": ty, "markdown": "new" }), None));
+        }
+        actions.push(("block.insert", json!({ "type": "divider" }), None));
+        for command in ["block.indent", "block.outdent", "block.delete"] {
+            actions.push((command, json!({}), None));
+        }
+        let len = text.chars().count() as u64;
+        for at in [0, len / 2, len] {
+            actions.push(("text.splitBlock", json!({}), Some(at)));
+        }
+        actions.push(("text.delete", json!({ "direction": "backward" }), Some(0)));
+        actions.push(("text.delete", json!({ "direction": "forward" }), Some(len)));
+        for (command, mut params, at) in actions {
+            if at.is_some() && ty == "divider" {
+                continue;
+            }
+            if let Some(at) = at {
+                let block = self.w.id(n);
+                self.w.ok("select.set", json!({ "block": block, "from": at, "to": at }));
+            } else if command == "block.insert" {
+                params["after"] = json!(self.w.id(n));
+            } else {
+                params["block"] = json!(self.w.id(n));
+            }
+            match self.w.run(command, params.clone()) {
+                Err(e) => {
+                    assert_eq!(self.w.body(), self.body, "a refusal writes nothing");
+                    if e.details.get("reason") == Some(&json!("unrepresentable")) {
+                        self.wrong.push(format!("{}: {e}", self.what(command, &params)));
+                    }
+                }
+                Ok(v) => {
+                    if self.w.body() == self.body {
+                        continue;
+                    }
+                    if v["changed"] == false {
+                        self.wrong.push(self.what(command, &params));
+                    }
+                    let new = self.w.body();
+                    // Joining takes a neighbour in; nesting goes into the block before.
+                    let reach = usize::from(command == "text.delete" || command == "block.indent");
+                    let before = self.segments[..k.saturating_sub(reach)].join(self.eol);
+                    let before = before.trim_end_matches(['\r', '\n']);
+                    let after = self.segments.get(k + 1 + reach..).unwrap_or(&[]).join(self.eol);
+                    let after = after.trim_end_matches(['\r', '\n']);
+                    let mut ok = new.starts_with(before) && new.trim_end_matches(['\r', '\n']).ends_with(after);
+                    if command == "block.insert" {
+                        ok &= kept_lines(self.body, &new);
+                    } else if command == "block.delete" && self.leaf() {
+                        // Deleting writes nothing new but the lines that part what was apart.
+                        ok &= new.lines().filter(|l| !self.body.lines().any(|b| b == *l)).all(|l| l.trim_matches(['>', ' ']).is_empty());
+                    } else if self.leaf() && !text.is_empty() && command != "text.delete" {
+                        // The lines that do not hold its text stay.
+                        let word = text.split_whitespace().next().unwrap();
+                        // Its own lines and fences, and the marks of a container it leaves, go with it.
+                        let own = |l: &str| {
+                            l.contains(word)
+                                || text.lines().any(|t| !t.trim().is_empty() && l.contains(t.trim()))
+                                || l.trim_matches(['>', ' ', '`', '~', '\r']).is_empty()
+                                || (ty == "toggle" && l.trim_start().starts_with('<'))
+                        };
+                        let others: String = self.segments[k].lines().filter(|l| !own(l)).map(|l| format!("{l}\n")).collect();
+                        ok &= kept_lines(&others, &new);
+                    }
+                    if !ok {
+                        self.wrong.push(self.what(command, &params));
+                    }
+                    self.w.undo();
+                    assert_eq!(self.w.body(), self.body);
+                }
+            }
+        }
+    }
+}
+
 /// Every command on every block of a page of odd layouts: every byte outside the block concerned
 /// stays, and a command that changes nothing writes nothing.
 #[test]
@@ -713,158 +896,11 @@ fn every_command_leaves_every_byte_outside_its_block() {
         let mut w = W::new(&body);
         let blocks = w.blocks();
         for n in 0..blocks.len() {
-            let ty = blocks[n]["type"].as_str().unwrap().to_string();
-            let text = blocks[n]["markdown"].as_str().unwrap_or("").to_string();
-            let leaf = blocks.get(n + 1).is_none_or(|next| next["parent"] != blocks[n]["block"]);
-            let k = segment_of(&blocks, n, &segments);
-            let what = |command: &str, p: &Value, w: &W| format!("{command} {p} on {n} {ty} {text:?} {eol:?} {final_newline}: {:?}", w.body());
-
-            // Nothing to change: nothing written.
-            let mut same: Vec<(&str, Value)> = vec![("block.setProps", json!({ "props": {} }))];
-            if ty != "divider" {
-                same.push(("block.setText", json!({ "markdown": text })));
-            }
-            match ty.as_str() {
-                "todo" => same.push(("block.setChecked", json!({ "checked": blocks[n]["checked"] }))),
-                "code" => same.push(("block.setProps", json!({ "props": { "language": blocks[n]["language"] } }))),
-                "callout" => same.push(("block.setProps", json!({ "props": { "kind": blocks[n]["kind"], "icon": "" } }))),
-                _ => {}
-            }
-            if ty != "divider" {
-                same.push(("block.turnInto", json!({ "type": ty })));
-                same.push(("text.insert", json!({ "text": "", "at": 0 })));
-                same.push(("text.delete", json!({ "direction": "forward", "unit": "char", "at": usize::MAX, "probe": true })));
-                same.push(("text.toggleMark", json!({ "mark": "bold", "at": 0 })));
-            }
-            for (command, mut params) in same {
-                let o = params.as_object_mut().unwrap();
-                let at = o.remove("at").and_then(|a| a.as_u64());
-                let probe = o.remove("probe").is_some();
-                if let Some(at) = at {
-                    let at = at.min(text.chars().count() as u64);
-                    let block = w.id(n);
-                    w.ok("select.set", json!({ "block": block, "from": at, "to": at }));
-                } else {
-                    params["block"] = json!(w.id(n));
-                }
-                match w.run(command, params.clone()) {
-                    Ok(v) if v["changed"] == false || !probe => {
-                        if w.body() != body {
-                            wrong.push(what(command, &params, &w));
-                            std::fs::write(w.ws.join(&w.path), format!("{}{body}", w.head)).unwrap();
-                        }
-                    }
-                    Ok(_) => {
-                        w.undo();
-                    }
-                    Err(_) => assert_eq!(w.body(), body),
-                }
-            }
-
-            // A change of its text changes those bytes and no other.
-            if !text.is_empty() {
-                let word = text.split_whitespace().next().unwrap();
-                for (command, params, new) in [
-                    ("block.setText", json!({ "block": w.id(n), "markdown": text.replacen(word, "WORD", 1) }), body.replacen(word, "WORD", 1)),
-                    ("text.insert", json!({ "text": "Z" }), body.replacen(word, &format!("Z{word}"), 1)),
-                ] {
-                    if command == "text.insert" {
-                        if text.starts_with(char::is_whitespace) {
-                            continue;
-                        }
-                        let block = w.id(n);
-                        w.ok("select.set", json!({ "block": block, "from": 0, "to": 0 }));
-                    }
-                    w.ok(command, params.clone());
-                    // A file without a final newline gets one when it changes (as everywhere).
-                    // The edited block itself is written without indentation of its own.
-                    let plain = new.replacen("  WORD", "WORD", 1).replacen(&format!("  Z{word}"), &format!("Z{word}"), 1);
-                    let got = w.body();
-                    let trim = |s: &str| s.trim_end_matches(['\r', '\n']).to_string();
-                    if trim(&got) != trim(&new) && trim(&got) != trim(&plain) {
-                        wrong.push(what(command, &params, &w));
-                    }
-                    w.undo();
-                    assert_eq!(w.body(), body);
-                }
-            }
-
-            // Structure.
-            let mut actions: Vec<(&str, Value, Option<u64>)> = Vec::new();
-            for ty in ["paragraph", "bulleted", "numbered", "todo", "quote", "callout", "code", "toggle"] {
-                actions.push(("block.turnInto", json!({ "type": ty }), None));
-                actions.push(("block.insert", json!({ "type": ty, "markdown": "new" }), None));
-            }
-            actions.push(("block.insert", json!({ "type": "divider" }), None));
-            for command in ["block.indent", "block.outdent", "block.delete"] {
-                actions.push((command, json!({}), None));
-            }
-            let len = text.chars().count() as u64;
-            for at in [0, len / 2, len] {
-                actions.push(("text.splitBlock", json!({}), Some(at)));
-            }
-            actions.push(("text.delete", json!({ "direction": "backward" }), Some(0)));
-            actions.push(("text.delete", json!({ "direction": "forward" }), Some(len)));
-            for (command, mut params, at) in actions {
-                if at.is_some() && ty == "divider" {
-                    continue;
-                }
-                if let Some(at) = at {
-                    let block = w.id(n);
-                    w.ok("select.set", json!({ "block": block, "from": at, "to": at }));
-                } else if command == "block.insert" {
-                    params["after"] = json!(w.id(n));
-                } else {
-                    params["block"] = json!(w.id(n));
-                }
-                match w.run(command, params.clone()) {
-                    Err(e) => {
-                        assert_eq!(w.body(), body, "a refusal writes nothing");
-                        if e.details.get("reason") == Some(&json!("unrepresentable")) {
-                            wrong.push(format!("{}: {e}", what(command, &params, &w)));
-                        }
-                    }
-                    Ok(v) => {
-                        if w.body() == body {
-                            continue;
-                        }
-                        if v["changed"] == false {
-                            wrong.push(what(command, &params, &w));
-                        }
-                        let new = w.body();
-                        // Joining takes a neighbour in; nesting goes into the block before.
-                        let reach = usize::from(command == "text.delete" || command == "block.indent");
-                        let before = segments[..k.saturating_sub(reach)].join(eol);
-                        let before = before.trim_end_matches(['\r', '\n']);
-                        let after = segments.get(k + 1 + reach..).unwrap_or(&[]).join(eol);
-                        let after = after.trim_end_matches(['\r', '\n']);
-                        let mut ok = new.starts_with(before) && new.trim_end_matches(['\r', '\n']).ends_with(after);
-                        if command == "block.insert" {
-                            ok &= kept_lines(&body, &new);
-                        } else if command == "block.delete" && leaf {
-                            // Deleting writes nothing new but the lines that part what was apart.
-                            ok &= new.lines().filter(|l| !body.lines().any(|b| b == *l)).all(|l| l.trim_matches(['>', ' ']).is_empty());
-                        } else if leaf && !text.is_empty() && command != "text.delete" {
-                            // The lines that do not hold its text stay.
-                            let word = text.split_whitespace().next().unwrap();
-                            // Its own lines and fences, and the marks of a container it leaves, go with it.
-                            let own = |l: &str| {
-                                l.contains(word)
-                                    || text.lines().any(|t| !t.trim().is_empty() && l.contains(t.trim()))
-                                    || l.trim_matches(['>', ' ', '`', '~', '\r']).is_empty()
-                                    || (ty == "toggle" && l.trim_start().starts_with('<'))
-                            };
-                            let others: String = segments[k].lines().filter(|l| !own(l)).map(|l| format!("{l}\n")).collect();
-                            ok &= kept_lines(&others, &new);
-                        }
-                        if !ok {
-                            wrong.push(what(command, &params, &w));
-                        }
-                        w.undo();
-                        assert_eq!(w.body(), body);
-                    }
-                }
-            }
+            let mut at = At { w, body: &body, eol, segments: &segments, blocks: blocks.clone(), n, wrong: std::mem::take(&mut wrong) };
+            at.nothing_to_change();
+            at.text_change();
+            at.structure();
+            (w, wrong) = (at.w, at.wrong);
         }
     }
     let shown: Vec<&String> = wrong.iter().take(25).collect();
@@ -883,7 +919,7 @@ fn enter_before_the_text_of_a_container_puts_an_empty_paragraph_before_it() {
         w.enter();
         assert_eq!(w.body(), written);
         w.typed("!");
-        assert_eq!(w.body(), written.replacen("&nbsp;\n\n", "&nbsp;\n\n", 1).replacen("ab", "!ab", 1), "the caret stays with its text");
+        assert_eq!(w.body(), written.replacen("ab", "!ab", 1), "the caret stays with its text");
     }
 }
 

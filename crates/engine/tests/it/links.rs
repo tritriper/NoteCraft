@@ -401,7 +401,7 @@ fn links_in_each_kind_of_container_are_backlinks_and_follow_a_move_and_a_rename(
         let a = w.page("A", "x");
         let body = IN_CONTAINERS.replace("(T)", &format!("({})", to(&b))).replace('\n', eol);
         w.set_body(&a, &body);
-        assert_eq!(w.sources(&b), [a.id.clone()]);
+        assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
         let moved_to = w.page("Folder", "x");
         let r = run(&mut w.s, "page.move", json!({ "page": b.id, "parent": moved_to.id }));
         let new = r["path"].as_str().unwrap().strip_prefix("pages/").unwrap().to_string();
@@ -410,7 +410,7 @@ fn links_in_each_kind_of_container_are_backlinks_and_follow_a_move_and_a_rename(
         run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Bee" }));
         let renamed = body.replace(to(&b), &new).replace("[B](", "[Bee](");
         assert_eq!(w.body(&a), renamed, "{eol:?}");
-        assert_eq!(w.sources(&b), [a.id.clone()]);
+        assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
     }
 }
 
@@ -422,7 +422,7 @@ fn a_single_link_in_a_title_or_after_a_rule_in_a_quote_is_a_backlink() {
         let b = w.page("B", "x");
         let a = w.page("A", "x");
         w.set_body(&a, &body.replace("(T)", &format!("({})", to(&b))));
-        assert_eq!(w.sources(&b), [a.id.clone()], "{body:?}");
+        assert_eq!(w.sources(&b), std::slice::from_ref(&a.id), "{body:?}");
     }
 }
 
