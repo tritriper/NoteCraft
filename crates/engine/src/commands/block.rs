@@ -820,8 +820,23 @@ fn set_props(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let i = open.find(p, "block")?;
     let node = open.nodes.get_mut(i).ok_or_else(CmdError::internal)?;
     check_names(&node.content, Some(props))?;
+    let was = node.text().map(str::to_string);
     apply_props(&mut node.content, props)?;
-    Ok(json!({ "rev": stage(ctx, &mut open, "props")? }))
+    let (page, block, is) = (open.page.id, node.id, node.text().map(str::to_string));
+    let rev = stage(ctx, &mut open, "props")?;
+    // A callout's emoji is written before its text: a caret in the text stays where it is in it.
+    if let (Some(was), Some(is)) = (was, is)
+        && was != is
+    {
+        let kept = was.chars().rev().zip(is.chars().rev()).take_while(|(a, b)| a == b).count();
+        let (old, new) = (was.chars().count() - kept, is.chars().count() - kept);
+        if let Some(s) = ctx.session().edit_state().borrow_mut().selection.as_mut().filter(|s| s.page == page && s.block == block) {
+            for at in [&mut s.from, &mut s.to] {
+                *at = if *at >= old { *at - old + new } else { (*at).min(new) };
+            }
+        }
+    }
+    Ok(json!({ "rev": rev }))
 }
 
 fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -1256,13 +1271,14 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
 
 // ---- lines of code ----
 
-/// The indentation `code` already uses: a tab, else the smallest run of spaces, else 4 spaces.
+/// The indentation `code` already uses: a tab, else the smallest run of 2 to 8 spaces, else 4
+/// spaces. One space is the alignment of a comment, a longer run that of something else.
 fn indent_unit(code: &str) -> String {
     let lines = || code.split('\n').filter(|l| !l.trim().is_empty());
     if lines().any(|l| l.starts_with('\t')) {
         return "\t".to_string();
     }
-    let spaces = lines().map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| *n > 0).min();
+    let spaces = lines().map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| (2..=8).contains(n)).min();
     " ".repeat(spaces.unwrap_or(4))
 }
 

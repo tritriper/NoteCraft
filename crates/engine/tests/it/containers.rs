@@ -1033,6 +1033,8 @@ fn lines_of_code_are_indented_with_the_indentation_the_block_uses() {
         // The selected lines, the empty one left empty; a selection ending at a line start leaves it.
         ("ab\n\ncd\nef", 1, 5, "    ab\n\n    cd\nef"),
         ("ab\ncd", 0, 3, "    ab\ncd"),
+        // The one space of a comment is no indentation.
+        ("/**\n * a\n */\nf {\n    x\n}", 0, 0, "    /**\n * a\n */\nf {\n    x\n}"),
     ] {
         let mut w = W::new(&format!("> ```\n> {}\n> ```\n\ntail\n", code.replace('\n', "\n> ")));
         let block = w.id(1);
@@ -1056,4 +1058,31 @@ fn lines_of_code_are_indented_with_the_indentation_the_block_uses() {
     assert_eq!(w.body(), "```\nab\n```\n\np\n");
     w.caret(1, 0);
     assert_eq!(w.err("text.indentLines", json!({})).code.as_str(), "disabled");
+}
+
+/// A run of spaces as long as the page is no indentation: adding it to every line would take more
+/// memory than there is.
+#[test]
+fn a_huge_run_of_spaces_is_not_the_indentation_of_the_lines() {
+    let code = format!("{}x\n{}", " ".repeat(200_000), "a\n".repeat(20_000));
+    let mut w = W::new(&format!("```\n{code}```\n"));
+    let block = w.id(0);
+    w.ok("select.set", json!({ "block": block, "from": 0, "to": code.chars().count() - 1 }));
+    w.ok("text.indentLines", json!({}));
+    assert!(w.body().len() < 2 * code.len(), "{} bytes", w.body().len());
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.body(), format!("```\n{code}```\n"), "one undo step");
+}
+
+#[test]
+fn a_callouts_emoji_leaves_the_caret_where_it_is_in_the_text() {
+    let mut w = W::new("> [!NOTE]\n> ab\n");
+    w.caret(0, 1);
+    let block = w.id(0);
+    for (icon, typed) in [("🎬", "🎬 a1b"), ("❤️", "❤️ a12b"), ("", "a123b")] {
+        w.ok("block.setProps", json!({ "block": block, "props": { "icon": icon } }));
+        let digit = typed.chars().rfind(char::is_ascii_digit).unwrap();
+        w.typed(&digit.to_string());
+        assert_eq!(w.blocks()[0]["markdown"], typed);
+    }
 }

@@ -161,3 +161,16 @@ fn links_in_a_toggle_title_are_links() {
     let source = format!("{}\n[r]: b.md\n", toggle("[B][r]"));
     assert_eq!(text_links(&source, 10).unwrap().iter().map(|l| l.dest.as_str()).collect::<Vec<_>>(), ["b.md"]);
 }
+
+/// A toggle title is HTML: what a rewrite puts there is written so that the title still reads as
+/// one, and a destination with a character reference is rewritten like any other.
+#[test]
+fn a_link_in_a_toggle_title_is_rewritten_as_a_title_is_written() {
+    let toggle = |dest: &str| format!("<details>\n<summary>see [B]({dest}) now</summary>\n\nx\n\n</details>\n");
+    let out = swap(&toggle("b.md"), "b.md", "My notes/b.md").unwrap();
+    assert_eq!(out, toggle("&lt;My notes/b.md>"));
+    assert_eq!(swap(&out, "My notes/b.md", "b.md").unwrap(), toggle("&lt;b.md>"));
+    let out = swap(&toggle("b.md"), "b.md", "R&D/b.md").unwrap();
+    assert_eq!(destinations(&out, 10).unwrap()[0].dest, "R&D/b.md", "{out}");
+    assert_eq!(swap(&toggle("R&amp;D/b.md"), "R&D/b.md", "b.md").unwrap(), toggle("b.md"));
+}
