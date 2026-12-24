@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 
 use egui::accesskit::Role;
+use egui::os::OperatingSystem;
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
@@ -10,7 +11,9 @@ use serde_json::json;
 
 use crate::shell::{Scratch, harness_sized, open, press, registry, workspace};
 
-const MOD_ALT: Modifiers = Modifiers { command: true, alt: true, ..Modifiers::NONE };
+/// Heading 1 to 3 (SPEC §5.1.4), `Ctrl+Shift+digit`: the test window says it runs on Linux on every
+/// machine. `headings_are_on_the_digit_keys_of_each_platform_whatever_the_layout` tests macOS.
+const HEADING: Modifiers = Modifiers { command: true, shift: true, ..Modifiers::NONE };
 
 type H = Harness<'static, NotecraftApp>;
 
@@ -150,12 +153,12 @@ fn texts(h: &H) -> Vec<String> {
 }
 
 #[test]
-fn at_l1_03_a_typing_on_a_new_page_and_mod_alt_2_writes_a_heading_two() {
+fn at_l1_03_a_typing_on_a_new_page_and_the_heading_2_keys_write_a_heading_two() {
     let mut p = Page::new("a", "");
     p.click(0);
     p.type_keys("Hello");
     assert_eq!(p.body(), "Hello\n");
-    press(&mut p.h, MOD_ALT, Key::Num2);
+    press(&mut p.h, HEADING, Key::Num2);
     assert_eq!(p.body(), "## Hello\n");
     let b = blocks(&p.h);
     assert_eq!((b[0].role, b[0].level, b[0].focused), (Role::Heading, Some(2), true), "{b:?}");
@@ -170,7 +173,7 @@ fn at_l1_03_b_one_undo_gives_the_previous_block_and_a_word_is_one_step() {
     p.click(0);
     p.key(Key::End);
     p.type_keys(" there");
-    press(&mut p.h, MOD_ALT, Key::Num1);
+    press(&mut p.h, HEADING, Key::Num1);
     assert_eq!(p.body(), "# Start there\n");
     p.undo();
     assert_eq!(p.body(), "Start there\n");
@@ -349,13 +352,95 @@ fn a_heading_that_ends_in_a_hash_is_shown_without_the_escape_of_the_file() {
     assert_eq!(p.body(), "# C \\#\n");
 }
 
+/// SPEC §5.1.4: in the text Tab nests or does nothing and says so; Escape then Tab, or F6, leaves.
 #[test]
-fn tab_and_shift_tab_both_leave_the_blocks() {
+fn tab_and_shift_tab_stay_in_a_paragraph_and_escape_then_tab_or_f6_leaves() {
     let mut p = Page::new("tab", "one\n\ntwo\n");
-    for mods in [Modifiers::NONE, Modifiers::SHIFT] {
+    for (mods, hint) in [(Modifiers::NONE, "Nothing to indent under"), (Modifiers::SHIFT, "Already at the top level")] {
+        // A paragraph, and the empty line where a new one starts.
+        for empty_line in [false, true] {
+            p.click(1);
+            if empty_line {
+                p.key(Key::End);
+                p.key(Key::ArrowRight);
+            }
+            press(&mut p.h, mods, Key::Tab);
+            assert!(p.h.state().status().contains(hint), "{:?}", p.h.state().status());
+            if !empty_line {
+                assert!(blocks(&p.h)[1].focused, "{mods:?} stays in the text");
+            }
+            p.type_text("!");
+            assert!(p.body().contains('!'), "typing still goes to the text");
+            p.undo();
+            p.key(Key::Escape);
+            press(&mut p.h, mods, Key::Tab);
+            assert!(blocks(&p.h).iter().all(|b| !b.focused), "Escape then {mods:?}+Tab leaves");
+            p.type_text("zzz");
+            assert_eq!(p.body(), "one\n\ntwo\n", "and typing no longer reaches the text");
+        }
         p.click(1);
         press(&mut p.h, mods, Key::Tab);
-        assert!(blocks(&p.h).iter().all(|b| !b.focused), "{mods:?} is not trapped");
+        p.key(Key::F6);
+        assert!(blocks(&p.h).iter().all(|b| !b.focused), "F6 leaves");
+    }
+}
+
+/// One frame with a key press as a platform sends it, and the text it types if it types any.
+fn keystroke(h: &mut H, mods: Modifiers, key: Key, physical: Key, text: Option<&str>) {
+    let events = &mut h.input_mut().events;
+    events.push(Event::ModifiersChanged(mods));
+    events.push(Event::Key { key, physical_key: Some(physical), pressed: true, repeat: false, modifiers: mods });
+    events.extend(text.map(|t| Event::Text(t.to_owned())));
+    events.push(Event::Key { key, physical_key: Some(physical), pressed: false, repeat: false, modifiers: mods });
+    events.push(Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+}
+
+/// AltGr where it is reported as it is pressed: Ctrl and Alt.
+const ALT_GR: Modifiers = Modifiers { ctrl: true, command: true, alt: true, ..Modifiers::NONE };
+
+#[test]
+fn at_l1_25_c_a_character_typed_with_alt_gr_is_inserted_and_runs_nothing() {
+    for os in [OperatingSystem::Windows, OperatingSystem::Nix] {
+        let mut p = Page::new(&format!("altgr-{os:?}"), "a\n");
+        p.h.ctx.set_os(os);
+        p.click(0);
+        p.key(Key::End);
+        // AZERTY: `~` is AltGr+2, `#` AltGr+3, `@` AltGr+0. Reported as Ctrl+Alt, then as no
+        // modifier at all (winit takes AltGr out when it knows the layout has it).
+        for mods in [ALT_GR, Modifiers::NONE] {
+            for (digit, c) in [(Key::Num2, "~"), (Key::Num3, "#"), (Key::Num0, "@")] {
+                keystroke(&mut p.h, mods, digit, digit, Some(c));
+            }
+        }
+        // A text event alone, and a key whose character is that of a shortcut.
+        p.type_text("{");
+        keystroke(&mut p.h, ALT_GR, Key::Z, Key::Z, Some("«"));
+        assert_eq!(texts(&p.h), ["a~#@~#@{«"], "{os:?}");
+        assert_eq!(blocks(&p.h)[0].role, Role::Paragraph, "no heading");
+        // Without its text, Ctrl+Alt still runs nothing: it is never a binding.
+        for key in [Key::Num1, Key::Num2, Key::Num3, Key::Z, Key::Backspace] {
+            keystroke(&mut p.h, ALT_GR, key, key, None);
+        }
+        assert_eq!((texts(&p.h), blocks(&p.h)[0].role), (vec!["a~#@~#@{«".to_owned()], Role::Paragraph), "{os:?}");
+    }
+}
+
+#[test]
+fn headings_are_on_the_digit_keys_of_each_platform_whatever_the_layout() {
+    let mac = Modifiers { mac_cmd: true, command: true, alt: true, ..Modifiers::NONE };
+    let other = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+    for (os, mine, theirs) in [(OperatingSystem::Mac, mac, other), (OperatingSystem::Windows, other, ALT_GR), (OperatingSystem::Nix, other, ALT_GR)] {
+        let mut p = Page::new(&format!("digits-{os:?}"), "text\n");
+        p.h.ctx.set_os(os);
+        p.click(0);
+        // What AZERTY's digit row types without Shift is not a digit: the key's place counts.
+        for (level, physical) in [(1, Key::Num1), (2, Key::Num2), (3, Key::Num3)] {
+            keystroke(&mut p.h, theirs, Key::Quote, physical, None);
+            assert_ne!(blocks(&p.h)[0].level, Some(level), "{os:?}");
+            keystroke(&mut p.h, mine, Key::Quote, physical, None);
+            assert_eq!(blocks(&p.h)[0].level, Some(level), "{os:?}");
+        }
     }
 }
 
