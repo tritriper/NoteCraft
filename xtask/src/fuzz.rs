@@ -2,10 +2,13 @@
 //! test sources, against every reader of hostile bytes. A panic, a broken promise or an input over
 //! its time bound stops the run with the seed and the smallest input found that still does it.
 //!
-//! A case is fixed by the seed and its number, so a failure is found again by the same command. A
-//! stack overflow aborts the process and prints nothing: run again with the same seed.
+//! Each target has its own seeds and its own stream of cases: the case `n` of a target is fixed by
+//! the seed, so a failure is found again by the same command. The target that has had the least
+//! time runs next, so a slow one does not starve the others. The case that runs is kept in a file
+//! under `target/`, for a stack overflow, which aborts the process and prints nothing.
 
 use std::cell::Cell;
+use std::io::{Seek, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::mpsc;
@@ -124,16 +127,22 @@ const MANIFEST: &str = r#"{"format": "notecraft-workspace1", "id": "01JDX3PA00TQ
 fn journal() -> String {
     let hash = "a".repeat(64);
     format!(
-        r#"{{"format": "notecraft-journal1", "txid": "01KB0A1B2C3D4E5F6G7H8J9KMN", "command": "page.create", "actor": {{"kind": "cli", "name": "n"}}, "ops": [{{"op": "delete", "path": "pages/a.md", "before": "{hash}", "after": null}}, {{"op": "write", "path": "pages/b.md", "temp": "pages/.b.md.0.craft_tmp", "before": null, "after": "{hash}"}}]}}"#
+        r#"{{"format": "notecraft-journal1", "txid": "01KB0A1B2C3D4E5F6G7H8J9KMN", "command": "page.create", "actor": {{"kind": "cli", "name": "n"}}, "ops": [{{"op": "delete", "path": "pages/a.md", "before": "{hash}", "after": null}}, {{"op": "write", "path": "pages/b.md", "temp": "pages/.b.md.1-0.craft_tmp", "before": null, "after": "{hash}"}}]}}"#
     )
 }
 
-/// The starting inputs: the corpus, the two JSON files, and the Rust sources of the tests, which
-/// hold many Markdown and front matter literals.
-fn seeds(root: &Path) -> Vec<Vec<u8>> {
+/// The kinds of input: each target is seeded with its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Markdown,
+    Manifest,
+    Journal,
+}
+
+/// The Markdown seeds: the corpus and the Rust sources of the tests, which hold many Markdown and
+/// front matter literals.
+fn markdown_seeds(root: &Path) -> Vec<Vec<u8>> {
     let mut out: Vec<Vec<u8>> = corpus(SEED).into_iter().map(|(_, bytes)| bytes).collect();
-    out.push(MANIFEST.as_bytes().to_vec());
-    out.push(journal().into_bytes());
     let mut sources = Vec::new();
     for name in ["md", "store", "engine"] {
         let folder = root.join("crates").join(name).join("tests/it");
@@ -151,6 +160,39 @@ fn seeds(root: &Path) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+/// Valid manifests: what the readers make of a change to one of them is what is tested.
+fn manifest_seeds() -> Vec<Vec<u8>> {
+    let id = "01JDX3PA00TQ4W8E2R6Y0ZK1MN";
+    [
+        MANIFEST.to_string(),
+        format!(r#"{{"format": "notecraft-workspace1", "id": "{id}"}}"#),
+        format!(r#"{{"format": "notecraft-workspace2", "format_pending": ["later"], "id": "{id}", "name": "n"}}"#),
+        format!("\u{feff}{{\n  \"format\": \"notecraft-workspace1\",\n  \"id\": \"{id}\",\n  \"settings\": {{}}\n}}\n"),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .collect()
+}
+
+/// Valid journals: one operation of each kind, several, and no actor.
+fn journal_seeds() -> Vec<Vec<u8>> {
+    let hash = "a".repeat(64);
+    let head = r#""format": "notecraft-journal1", "txid": "01KB0A1B2C3D4E5F6G7H8J9KMN", "command": "page.move""#;
+    let write = format!(r#"{{"op": "write", "path": "pages/b.md", "temp": "pages/.b.md.1-0.craft_tmp", "before": null, "after": "{hash}"}}"#);
+    let replace =
+        format!(r#"{{"op": "write", "path": "pages/c/d.md", "temp": "pages/c/.d.md.1-1.craft_tmp", "before": "{hash}", "after": "{hash}"}}"#);
+    let delete = format!(r#"{{"op": "delete", "path": "pages/a.md", "before": "{hash}", "after": null}}"#);
+    [
+        journal(),
+        format!(r#"{{{head}, "ops": [{write}]}}"#),
+        format!(r#"{{{head}, "ops": [{delete}]}}"#),
+        format!(r#"{{{head}, "actor": {{"kind": "mcp"}}, "ops": [{write}, {replace}, {delete}]}}"#),
+    ]
+    .into_iter()
+    .map(String::into_bytes)
+    .collect()
 }
 
 /// One to four random edits of a seed.
@@ -201,6 +243,66 @@ fn mutate(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
     data
 }
 
+/// Strings that can stand where a key or a string value stood.
+const JSON_STRINGS: &[&str] = &[
+    r#""""#,
+    r#""write""#,
+    r#""delete""#,
+    r#""pages/a.md""#,
+    r#""pages/../../a""#,
+    r#""/etc/passwd""#,
+    r#"".local/lock""#,
+    r#""CON""#,
+    r#""\u0000""#,
+    r#""\ud800""#,
+    r#""pages/.a.md.1-0.craft_tmp""#,
+    r#""notecraft-workspace99999999999999999999""#,
+    r#""ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff""#,
+];
+
+/// Values that are not strings, and junk that breaks the syntax.
+const JSON_OTHERS: &[&str] = &["null", "true", "0", "-1", "18446744073709551616", "1e999", "[]", "{}", "[[[[[[[[", ",", ":", "\""];
+
+/// One to four edits of a JSON seed. Most swap a whole string or value, so that the result is
+/// still JSON and reaches the checks behind the parser.
+fn mutate_json(rng: &mut Rng, seeds: &[Vec<u8>]) -> Vec<u8> {
+    let mut data = seeds.get(rng.below(seeds.len())).cloned().unwrap_or_default();
+    let pick = |rng: &mut Rng, list: &[&'static str]| list.get(rng.below(list.len())).copied().unwrap_or_default().as_bytes();
+    for _ in 0..1 + rng.below(3) {
+        let at = rng.below(data.len() + 1);
+        match rng.below(10) {
+            0..=6 => {
+                // The strings of the text, as pairs of quotes.
+                let quotes: Vec<usize> = data.iter().enumerate().filter(|(_, b)| **b == b'"').map(|(i, _)| i).collect();
+                let n = rng.below(quotes.len() / 2);
+                if let (Some(&from), Some(&to)) = (quotes.get(2 * n), quotes.get(2 * n + 1)) {
+                    // A key stays a string.
+                    let key = data.get(to + 1) == Some(&b':');
+                    let token = if key || rng.below(3) > 0 { pick(rng, JSON_STRINGS) } else { pick(rng, JSON_OTHERS) };
+                    data.splice(from..=to, token.iter().copied());
+                }
+            }
+            7 => {
+                if let Some(b) = data.get_mut(at) {
+                    *b ^= 1 << rng.below(8);
+                }
+            }
+            8 => {
+                // A stretch again: repeated keys and operations, or a broken one.
+                let end = (at + rng.below(200)).min(data.len());
+                let chunk = data.get(at..end).unwrap_or_default().to_vec();
+                data.splice(at..at, chunk);
+            }
+            _ => {
+                let token = pick(rng, JSON_OTHERS);
+                data.splice(at..(at + rng.below(8)).min(data.len()), token.iter().copied());
+            }
+        }
+        data.truncate(MAX_INPUT);
+    }
+    data
+}
+
 fn check(holds: bool, what: &str) -> Result<(), String> {
     if holds { Ok(()) } else { Err(what.to_string()) }
 }
@@ -214,28 +316,79 @@ fn start_of(text: &str, max: usize) -> &str {
     text.get(..end).unwrap_or("")
 }
 
+/// The text of each block of `doc`, without line endings at its end.
+fn block_texts(doc: &Document) -> Vec<String> {
+    (0..doc.len()).map(|i| doc.block_text(i).unwrap_or("").trim_end_matches(['\r', '\n']).to_string()).collect()
+}
+
+/// Editing one block keeps every byte of the others.
+fn edits_keep_the_rest(text: &str, doc: &Document) -> Result<(), String> {
+    let at = (0..doc.len().min(16)).find(|i| doc.kind(*i) == Some(BlockKind::Paragraph));
+    let Some((pos, span)) = at.and_then(|i| Some((i, doc.blocks().get(i)?.span.clone()))) else { return Ok(()) };
+    let (before, after) = (text.get(..span.start).unwrap_or(""), text.get(span.end..).unwrap_or(""));
+    let kept = after.trim_end_matches(['\r', '\n']);
+    let mut replaced = doc.clone();
+    check(replaced.replace_block(pos, "edited"), "a block that is there was not replaced")?;
+    let out = replaced.write();
+    let rest = out.strip_prefix(before).and_then(|r| r.strip_prefix("edited"));
+    check(rest.is_some_and(|r| r.trim_end_matches(['\r', '\n']).ends_with(kept)), "replacing a block changed bytes outside it")?;
+    let mut removed = doc.clone();
+    check(removed.remove_block(pos), "a block that is there was not removed")?;
+    let out = removed.write();
+    check(out.starts_with(before.trim_end()), "removing a block changed bytes before it")?;
+    let mut from = 0;
+    for other in block_texts(&removed) {
+        let found = out.get(from..).and_then(|o| o.find(&other));
+        check(found.is_some(), "removing a block lost the text of another")?;
+        from += found.unwrap_or(0) + other.len();
+    }
+    let mut added = doc.clone();
+    if added.insert_block(added.len(), BlockKind::Paragraph, "added") {
+        let out = added.write();
+        check(out.starts_with(text.trim_end()) && out.trim_end().ends_with("added"), "adding a block at the end changed what was there")?;
+    }
+    Ok(())
+}
+
+/// What `render_text` and `render_list` write reads back as what they were given.
+fn written_reads_back(doc: &Document) -> Result<(), String> {
+    for pos in 0..doc.len().min(16) {
+        if let Some(block) = doc.text_block(pos)
+            && block.text.len() <= MAX_BLOCK
+            && let Ok((source, text)) = notecraft_md::render_text(block.kind, &block.text)
+        {
+            let again = Document::parse(&format!("{source}\n"));
+            check(
+                again.len() == 1 && again.text_block(0).is_some_and(|b| b.kind == block.kind && b.text == text),
+                "a text block does not read back",
+            )?;
+        }
+        let _ = doc.list_symbol(pos);
+        if let Some(items) = doc.list_items(pos).filter(|i| i.len() <= 64) {
+            if let Ok(source) = notecraft_md::render_list(&items) {
+                check(Document::parse(&format!("{source}\n")).list_items(0).as_ref() == Some(&items), "a list does not read back")?;
+            }
+            let old = doc.block_text(pos).unwrap_or("").to_string();
+            let origins: Vec<_> = items.iter().cloned().enumerate().map(|(i, item)| (item, Some((0, i)))).collect();
+            if let Ok(source) = notecraft_md::rewrite_list(&[&old], &origins) {
+                check(Document::parse(&format!("{source}\n")).list_items(0) == Some(items), "a rewritten list does not read back")?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn markdown(bytes: &[u8]) -> Result<(), String> {
     let text = String::from_utf8_lossy(bytes);
-    let mut doc = Document::parse(&text);
+    let doc = Document::parse(&text);
     check(doc.write() == text, "a document that was not edited is not written as read")?;
     let mut at = 0;
     for block in doc.blocks() {
         check(block.span.start >= at && text.get(block.span.clone()).is_some(), "block spans overlap or cut a character")?;
         at = block.span.end;
     }
-    for pos in 0..doc.len().min(16) {
-        let _ = (doc.text_block(pos), doc.list_symbol(pos));
-        if let Some(items) = doc.list_items(pos).filter(|i| i.len() <= 64) {
-            let _ = notecraft_md::render_list(&items);
-            let source = doc.block_text(pos).unwrap_or("").to_string();
-            let origins: Vec<_> = items.into_iter().enumerate().map(|(i, item)| (item, Some((0, i)))).collect();
-            let _ = notecraft_md::rewrite_list(&[&source], &origins);
-        }
-    }
-    let _ = doc.insert_block(doc.len(), BlockKind::Paragraph, "added");
-    let _ = doc.remove_block(0);
-    let _ = Document::parse(&doc.write());
-    Ok(())
+    edits_keep_the_rest(&text, &doc)?;
+    written_reads_back(&doc)
 }
 
 fn inline(bytes: &[u8]) -> Result<(), String> {
@@ -252,9 +405,22 @@ fn inline(bytes: &[u8]) -> Result<(), String> {
     let chars = block.chars().count();
     let (from, to) = (chars / 3, chars - chars / 3);
     let defs = notecraft_md::Definitions::of(&text).of_text(block);
-    let _ = notecraft_md::toggle_mark_in(block, &defs, from, to, Marks::BOLD);
-    let _ = notecraft_md::toggle_mark_in(block, &defs, from, to, Marks::CODE);
-    let _ = notecraft_md::set_link_in(block, &defs, from, to, Some("a b.md"), "l");
+    // Marks and links change how words look, never which words there are.
+    let words = |t: &str| notecraft_md::pieces(t).iter().map(|p| p.text.as_str()).collect::<String>().replace(['\r', '\n'], " ");
+    let before = words(block);
+    for mark in [Marks::BOLD, Marks::CODE] {
+        if let Ok(Some(changed)) = notecraft_md::toggle_mark_in(block, &defs, from, to, mark)
+            && defs.is_empty()
+        {
+            check(words(&changed.text) == before, "marking text changed its words")?;
+        }
+    }
+    if let Ok(Some(changed)) = notecraft_md::set_link_in(block, &defs, from, to, Some("a b.md"), "l")
+        && defs.is_empty()
+        && from < to
+    {
+        check(words(&changed.text) == before, "linking text changed its words")?;
+    }
     let _ = notecraft_md::link_at_in(block, &defs, from, to);
     let _ = notecraft_md::in_code(block, from, to);
     let _ = notecraft_md::render_text(TextKind::Paragraph, block);
@@ -269,9 +435,12 @@ fn front_matter(bytes: &[u8]) -> Result<(), String> {
     if frontmatter::has_conflict_markers(&text) {
         let _ = frontmatter::conflict_sides(&text);
     }
-    let title = frontmatter::scalar(start_of(&text, 64));
-    if let Ok(written) = frontmatter::set_key(&text, "title", Some(&title)) {
-        check(frontmatter::read_meta(&written).is_ok(), "a key was written into a block that cannot be read back")?;
+    let title = start_of(&text, 64);
+    if let Ok(written) = frontmatter::set_key(&text, "title", Some(&frontmatter::scalar(title))) {
+        check(frontmatter::read_meta(&written).is_ok_and(|m| m.title.as_deref() == Some(title)), "a title that was written reads as another")?;
+        check(frontmatter::split_front_matter(&written).1 == frontmatter::split_front_matter(&text).1, "setting a key changed the body")?;
+        let others = |t: &str| frontmatter::read_entries(t).map(|e| e.into_iter().filter(|e| e.key != "title").collect::<Vec<_>>());
+        check(others(&written) == others(&text), "setting a key changed another")?;
     }
     let _ = frontmatter::set_key(&text, "title", None);
     Ok(())
@@ -283,7 +452,12 @@ fn link_readers(bytes: &[u8]) -> Result<(), String> {
     let _ = links::retitle_links(&text, 100_000, "new *title*", &mut |_| true);
     let same = links::rewrite_link_destinations(&text, 100_000, &mut |raw| Some(raw.to_string()));
     check(matches!(same, Ok(None) | Err(_)), "rewriting every link to where it leads changed the text")?;
-    let _ = links::rewrite_link_destinations(&text, 100_000, &mut |_| Some("moved (1).md".to_string()));
+    let new = "moved-1.md";
+    if let Ok(Some(written)) = links::rewrite_link_destinations(&text, 100_000, &mut |_| Some(new.to_string())) {
+        let offered = |t: &str| links::destinations(t, 100_000).unwrap_or_default().into_iter().filter(|d| d.offered).count();
+        let moved = links::destinations(&written, 100_000).unwrap_or_default().into_iter().filter(|d| d.offered && d.dest == new).count();
+        check(moved == offered(&text), "a link that was rewritten does not lead to its new place")?;
+    }
     Ok(())
 }
 
@@ -312,17 +486,40 @@ fn recovery_journal(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-type Target = (&'static str, fn(&[u8]) -> Result<(), String>);
+type Target = (&'static str, Kind, fn(&[u8]) -> Result<(), String>);
 
 const TARGETS: &[Target] = &[
-    ("markdown", markdown),
-    ("inline", inline),
-    ("front matter", front_matter),
-    ("links", link_readers),
-    ("headings", headings),
-    ("manifest", manifest),
-    ("journal", recovery_journal),
+    ("markdown", Kind::Markdown, markdown),
+    ("inline", Kind::Markdown, inline),
+    ("front matter", Kind::Markdown, front_matter),
+    ("links", Kind::Markdown, link_readers),
+    ("headings", Kind::Markdown, headings),
+    ("manifest", Kind::Manifest, manifest),
+    ("journal", Kind::Journal, recovery_journal),
 ];
+
+/// The cases of one target: a stream of its own, so the same seed gives the same cases however
+/// long each takes.
+struct Cases<'a> {
+    target: Target,
+    rng: Rng,
+    seeds: &'a [Vec<u8>],
+}
+
+impl<'a> Cases<'a> {
+    fn new(seed: u64, index: usize, target: Target, seeds: &'a [Vec<u8>]) -> Cases<'a> {
+        let mixed = Rng::new(seed).next().wrapping_add(u64::try_from(index).unwrap_or(0));
+        Cases { target, rng: Rng::new(mixed), seeds }
+    }
+
+    /// The next input: always a changed seed.
+    fn input(&mut self) -> Vec<u8> {
+        match self.target.1 {
+            Kind::Markdown => mutate(&mut self.rng, self.seeds),
+            Kind::Manifest | Kind::Journal => mutate_json(&mut self.rng, self.seeds),
+        }
+    }
+}
 
 thread_local! {
     /// Set while a case runs on this thread: its panic is reported by the run, not by the hook.
@@ -334,7 +531,7 @@ fn failure(target: Target, input: &[u8]) -> Option<String> {
     let once = || {
         let start = Instant::now();
         QUIET.set(true);
-        let result = panic::catch_unwind(AssertUnwindSafe(|| (target.1)(input)));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| (target.2)(input)));
         QUIET.set(false);
         (result, start.elapsed())
     };
@@ -354,7 +551,7 @@ fn failure(target: Target, input: &[u8]) -> Option<String> {
 }
 
 /// The smallest input found, by taking pieces out, that still fails in the same way.
-fn shrink(target: Target, input: Vec<u8>, what: &str) -> Vec<u8> {
+fn shrink(target: Target, input: Vec<u8>, what: &str, guard: &mut Guard) -> Vec<u8> {
     let slow = what.starts_with("too slow");
     let same = |s: &str| if slow { s.starts_with("too slow") } else { s == what };
     let started = Instant::now();
@@ -365,7 +562,11 @@ fn shrink(target: Target, input: Vec<u8>, what: &str) -> Vec<u8> {
         while at < best.len() && started.elapsed() < Duration::from_secs(60) {
             let mut fewer = best.clone();
             fewer.drain(at..(at + chunk).min(best.len()));
-            if failure(target, &fewer).is_some_and(|f| same(&f)) {
+            // A shorter input may hang: it is watched like any case.
+            guard.enter(&format!("while shrinking, {}: {}", target.0, shown(&fewer)), fewer.len(), None);
+            let failed = failure(target, &fewer);
+            guard.leave();
+            if failed.is_some_and(|f| same(&f)) {
                 best = fewer;
             } else {
                 at += chunk;
@@ -398,8 +599,57 @@ fn watch(current: Current, done: mpsc::Receiver<()>) {
     }
 }
 
-/// How many cases ran.
-pub fn run(root: &Path, seed: u64, budget: Duration) -> Result<u64, String> {
+/// What outlives a case that never returns: the watchdog's note of it, and a file with its bytes,
+/// which is still there after an abort.
+struct Guard {
+    current: Current,
+    /// Kept open and written over from its start: a file that is cut and written again makes some
+    /// file systems flush it, a thousand times slower.
+    file: Option<std::fs::File>,
+}
+
+impl Guard {
+    fn enter(&mut self, what: &str, len: usize, keep: Option<&[u8]>) {
+        if let Some(input) = keep {
+            // Best effort: without the file the run is the same. What an earlier, longer case left
+            // past this one's length is no part of it.
+            if let Some(file) = self.file.as_mut() {
+                let head = format!("{}, {} bytes\n", what.lines().next().unwrap_or(""), input.len());
+                let _ = file.rewind().and_then(|()| file.write_all(&[head.as_bytes(), input].concat()));
+            }
+        }
+        if let Ok(mut now) = self.current.lock() {
+            *now = Some((Instant::now(), bound(len).saturating_mul(HANG), what.to_string()));
+        }
+    }
+
+    fn leave(&mut self) {
+        if let Ok(mut now) = self.current.lock() {
+            *now = None;
+        }
+    }
+}
+
+/// What a target got of a run.
+#[derive(Clone, Debug)]
+pub struct Share {
+    pub target: &'static str,
+    pub cases: u64,
+    pub time: Duration,
+}
+
+impl std::fmt::Display for Share {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} cases in {} ms", self.target, self.cases, self.time.as_millis())
+    }
+}
+
+/// Fuzzes every target for `budget` in all.
+pub fn run(root: &Path, seed: u64, budget: Duration) -> Result<Vec<Share>, String> {
+    run_targets(TARGETS, root, seed, budget)
+}
+
+fn run_targets(targets: &[Target], root: &Path, seed: u64, budget: Duration) -> Result<Vec<Share>, String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let before = panic::take_hook();
@@ -409,40 +659,57 @@ pub fn run(root: &Path, seed: u64, budget: Duration) -> Result<u64, String> {
             }
         }));
     });
-    let seeds = seeds(root);
-    let current: Current = Arc::default();
+    let (markdown, manifests, journals) = (markdown_seeds(root), manifest_seeds(), journal_seeds());
+    let mut streams: Vec<(Cases<'_>, Share)> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, &target)| {
+            let seeds = match target.1 {
+                Kind::Markdown => &markdown,
+                Kind::Manifest => &manifests,
+                Kind::Journal => &journals,
+            };
+            (Cases::new(seed, i, target, seeds), Share { target: target.0, cases: 0, time: Duration::ZERO })
+        })
+        .collect();
+    let folder = root.join("target");
+    let _ = std::fs::create_dir_all(&folder);
+    let file = folder.join(format!("fuzz-case-{}-{seed}", std::process::id()));
+    let mut guard = Guard { current: Arc::default(), file: std::fs::File::create(&file).ok() };
     let (done, waiting) = mpsc::channel();
-    let watched = current.clone();
+    let watched = guard.current.clone();
     let watchdog = std::thread::spawn(move || watch(watched, waiting));
-    let mut rng = Rng::new(seed);
     let started = Instant::now();
-    let mut case = 0u64;
     let outcome = loop {
         if started.elapsed() >= budget {
-            break Ok(case);
+            break Ok(());
         }
-        let index = usize::try_from(case % u64::try_from(TARGETS.len()).unwrap_or(1)).unwrap_or(0);
-        let Some(&target) = TARGETS.get(index) else { break Ok(case) };
-        // Every seed is run as it is before any is mutated.
-        let own = usize::try_from(case).ok().map(|c| c / TARGETS.len()).and_then(|i| seeds.get(i));
-        let input = own.cloned().unwrap_or_else(|| mutate(&mut rng, &seeds));
-        if let Ok(mut now) = current.lock() {
-            let what = format!("seed {seed}, case {case}, {}: {}", target.0, shown(&input));
-            *now = Some((Instant::now(), bound(input.len()).saturating_mul(HANG), what));
-        }
+        let Some((cases, share)) = streams.iter_mut().min_by_key(|(_, s)| s.time) else { break Ok(()) };
+        let (target, number) = (cases.target, share.cases);
+        let input = cases.input();
+        let case = format!("seed {seed}, target `{}`, case {number}", target.0);
+        let what = format!("{case}; its input is in {}\n{}", file.display(), shown(&input));
+        guard.enter(&what, input.len(), Some(&input));
+        let start = Instant::now();
         let failed = failure(target, &input);
-        if let Ok(mut now) = current.lock() {
-            *now = None;
+        guard.leave();
+        share.cases += 1;
+        // A case is never free, or one target would get every turn.
+        share.time += start.elapsed().max(Duration::from_micros(1));
+        if let Some(found) = failed {
+            // Said before shrinking, which may itself not end.
+            eprintln!("fuzz: {case}: {found}\ninput: {}", shown(&input));
+            let small = shrink(target, input, &found, &mut guard);
+            break Err(format!("{case}: {found}\ninput: {}", shown(&small)));
         }
-        if let Some(what) = failed {
-            let small = shrink(target, input, &what);
-            break Err(format!("seed {seed}, case {case}, target `{}`: {what}\ninput: {}", target.0, shown(&small)));
-        }
-        case += 1;
     };
     drop(done);
     let _ = watchdog.join();
-    outcome
+    // After a failure the file stays.
+    if outcome.is_ok() {
+        let _ = std::fs::remove_file(&file);
+    }
+    outcome.map(|()| streams.into_iter().map(|(_, share)| share).collect())
 }
 
 #[cfg(test)]
@@ -453,11 +720,45 @@ mod tests {
     /// cases, since CI machines differ five-fold in speed.
     const PASS: Duration = Duration::from_secs(4);
 
+    fn root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap()
+    }
+
     #[test]
     fn at_l1_21_a_the_readers_survive_a_fixed_seed_fuzz_pass_in_bounded_time() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let ran = run(root, 1, PASS).unwrap_or_else(|e| panic!("{e}"));
-        println!("{ran} cases in {PASS:?}");
+        let shares = run(root(), 1, PASS).unwrap_or_else(|e| panic!("{e}"));
+        for share in &shares {
+            println!("{share}");
+            // A real share of the time, and more than a handful of cases, for every target.
+            assert!(share.time >= PASS / 20 && share.cases >= 5, "{share}");
+        }
+        assert_eq!(shares.len(), TARGETS.len());
+    }
+
+    #[test]
+    fn each_target_gets_changed_seeds_of_its_own_kind_and_seeds_give_other_cases() {
+        let (manifests, journals) = (manifest_seeds(), journal_seeds());
+        assert!(manifests.iter().all(|s| Manifest::parse(s).is_ok()));
+        assert!(journals.iter().all(|s| Journal::parse(s).is_ok()));
+        let first = |seed: u64, seeds: &[Vec<u8>], kind: Kind| -> Vec<Vec<u8>> {
+            let mut cases = Cases::new(seed, 0, ("t", kind, manifest), seeds);
+            (0..1000).map(|_| cases.input()).collect()
+        };
+        for (seeds, kind, reads) in [
+            (&manifests, Kind::Manifest, (|b: &[u8]| Manifest::parse(b).is_ok()) as fn(&[u8]) -> bool),
+            (&journals, Kind::Journal, |b: &[u8]| Journal::parse(b).is_ok()),
+        ] {
+            let inputs = first(1, seeds, kind);
+            // Changed seeds, of which enough still pass every check to reach what lies behind.
+            let changed: Vec<_> = inputs.iter().filter(|i| !seeds.contains(i)).collect();
+            assert!(changed.len() > 800, "{kind:?}: {}", changed.len());
+            let read = changed.iter().filter(|i| reads(i)).count();
+            assert!(read > 30, "{kind:?}: {read} of the changed inputs are read");
+            let refused_as_json = changed.iter().filter(|i| serde_json::from_slice::<serde_json::Value>(i).is_err()).count();
+            assert!(refused_as_json < 700, "{kind:?}: {refused_as_json} are not JSON");
+            assert_eq!(inputs, first(1, seeds, kind));
+            assert_ne!(inputs, first(2, seeds, kind));
+        }
     }
 
     #[test]
@@ -465,9 +766,10 @@ mod tests {
         fn planted(input: &[u8]) -> Result<(), String> {
             check(!input.windows(3).any(|w| w == b"bad"), "found it")
         }
-        let target: Target = ("planted", planted);
+        let target: Target = ("planted", Kind::Markdown, planted);
+        let mut guard = Guard { current: Arc::default(), file: None };
         let input = b"a very bad input".to_vec();
         let what = failure(target, &input).unwrap();
-        assert_eq!(shrink(target, input, &what), b"bad");
+        assert_eq!(shrink(target, input, &what, &mut guard), b"bad");
     }
 }

@@ -215,7 +215,11 @@ fn fuzz_command(args: &[String]) -> ExitCode {
     }
     let result = workspace_root().and_then(|root| fuzz::run(&root, seed, Duration::from_secs(seconds)));
     match result {
-        Ok(cases) => {
+        Ok(shares) => {
+            for share in &shares {
+                println!("{share}");
+            }
+            let cases: u64 = shares.iter().map(|s| s.cases).sum();
             println!("xtask fuzz: {cases} cases in {seconds} s with seed {seed}, no failure");
             ExitCode::SUCCESS
         }
