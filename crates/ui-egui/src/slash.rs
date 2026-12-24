@@ -263,7 +263,7 @@ impl NotecraftApp {
             let block = b.get(n)?;
             // The item a nested list item is under.
             let above = b.get(..n)?.iter().rev().find(|x| x.depth < block.depth);
-            let holder = above.filter(|_| block.is_item()).map(|x| x.id.clone());
+            let holder = above.filter(|x| block.is_item() && x.is_item()).map(|x| x.id.clone());
             Some((p.to_owned(), b.get(n + 1).is_some_and(|c| c.depth > block.depth), holder))
         }) else {
             return;
