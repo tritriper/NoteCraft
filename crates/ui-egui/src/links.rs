@@ -5,12 +5,13 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use egui::accesskit::Role;
 use egui::text::CCursor;
 use egui::{Galley, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 use notecraft_engine::{Actor, IndexStatus, LinkTarget};
-use notecraft_md::{in_code, inline_links, reference_definitions, runs_in};
+use notecraft_md::{in_code, inline_links, runs_in};
 use serde_json::{Value, json};
 
 use crate::app::{Body, NotecraftApp, tr};
@@ -28,8 +29,6 @@ pub(crate) struct LinkView {
     pub(crate) stale: bool,
     /// The open page's text was read again.
     pub(crate) text_changed: bool,
-    /// The reference definitions of the page: what makes `[words][label]` a link.
-    defs: String,
     targets: HashMap<String, LinkTarget>,
     backlinks: Vec<Backlink>,
     /// Why the backlinks cannot be listed.
@@ -44,10 +43,6 @@ struct Backlink {
 }
 
 impl LinkView {
-    pub(crate) fn defs(&self) -> &str {
-        &self.defs
-    }
-
     pub(crate) fn target(&self, dest: &str) -> Option<&LinkTarget> {
         self.targets.get(dest)
     }
@@ -66,7 +61,8 @@ fn chars_to(text: &str, byte: usize) -> usize {
     text.get(..byte).map_or_else(|| text.chars().count(), |s| s.chars().count())
 }
 
-fn spans(text: &str, defs: &str) -> Vec<Span> {
+/// The links of a block's text.
+pub(crate) fn spans(text: &str, defs: &str) -> Vec<Span> {
     if !text.contains(']') {
         return Vec::new();
     }
@@ -187,26 +183,18 @@ impl NotecraftApp {
             return;
         }
         let id = page.id.clone();
-        let (mut defs, mut texts) = (String::new(), Vec::new());
+        let mut dests: Vec<String> = Vec::new();
         if let Body::Blocks(blocks) = &page.body {
-            for b in blocks {
-                if b.kind == BlockType::Raw {
-                    defs.push_str(&b.text);
-                    defs.push_str("\n\n");
-                } else {
-                    texts.push(b.text.as_str());
-                }
+            for b in blocks.iter().filter(|b| b.kind != BlockType::Raw) {
+                dests.extend(self.spans_of(&b.text).iter().map(|s| s.dest.clone()));
             }
         }
-        let defs = reference_definitions(&defs);
-        let mut dests: Vec<String> = texts.iter().flat_map(|t| spans(t, &defs)).map(|s| s.dest).collect();
         dests.sort();
         dests.dedup();
         // Only a link to a Markdown file can name a page.
         dests.retain(|d| d.to_ascii_lowercase().contains(".md"));
         let known = !turned && !self.links.stale && dests.iter().all(|d| self.links.targets.contains_key(d));
         self.links.text_changed = false;
-        self.links.defs = defs;
         if !known {
             let asked: Vec<&str> = dests.iter().map(String::as_str).collect();
             // A failure leaves the links drawn as they are written: none is called broken.
@@ -236,15 +224,15 @@ impl NotecraftApp {
     }
 
     /// The links of `text`, a block of the open page.
-    pub(crate) fn spans_of(&self, text: &str) -> Vec<Span> {
-        spans(text, self.links.defs())
+    pub(crate) fn spans_of(&self, text: &str) -> Arc<[Span]> {
+        self.editor.links_of(text)
     }
 
     /// The widgets of the links of block `n`, over their words.
     pub(crate) fn link_widgets(&self, ui: &mut Ui, n: usize, block: Id, text: &str, place: (&Galley, Pos2, Rect), acts: &mut Vec<LinkAct>) {
         use craft_theme::ColorToken as C;
         let (galley, origin, row) = place;
-        for (k, span) in self.spans_of(text).into_iter().enumerate() {
+        for (k, span) in self.spans_of(text).iter().enumerate() {
             let (why, broken) = match self.links.target(&span.dest) {
                 Some(LinkTarget::Page { trashed: false, title, .. }) => (format!("{}: {title}", tr("Opens the page")), false),
                 Some(LinkTarget::Page { trashed: true, .. }) => (tr("In trash").to_owned(), false),
@@ -310,7 +298,7 @@ impl NotecraftApp {
     pub(crate) fn link_menu_at_caret(&mut self) -> bool {
         let Some((n, from, _)) = self.caret() else { return false };
         let Some(text) = self.block_text(n) else { return false };
-        let Some(span) = self.spans_of(&text).into_iter().find(|s| s.whole.start <= from && from <= s.whole.end) else { return false };
+        let Some(span) = self.spans_of(&text).iter().find(|s| s.whole.start <= from && from <= s.whole.end).cloned() else { return false };
         self.open_menu(n, &span);
         true
     }

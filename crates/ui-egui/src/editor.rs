@@ -2,21 +2,24 @@
 //! and clicks only ever run commands (`select.set`, `text.*`, `block.*`); the caret drawn is the
 //! session's selection, read back after every command (rule 14).
 
+use craft_theme::{Contrast, Rgba, ensure_contrast, text_contrast_min};
 use egui::accesskit::{Role, Toggled};
 use egui::emath::TSTransform;
 use egui::text::{CCursor, LayoutJob, TextFormat, TextWrapping};
 use egui::text_selection::CCursorRange;
 use egui::{
-    Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    Color32, Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    pos2, vec2,
 };
 use notecraft_engine::{Actor, LinkTarget, cluster_end, cluster_start};
-use notecraft_md::{Marks, link_at_in, runs_in};
+use notecraft_md::{Marks, Run, in_code, link_at_in, reference_definitions, runs_in};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
-use crate::links::{LinkAct, Menu, PageList, Picker};
+use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
 
 /// What a block of the open page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,19 +112,80 @@ pub(crate) struct EditorState {
     pub(crate) menu: Option<Menu>,
     /// The page picker.
     pub(crate) picker: Option<Picker>,
+    /// How the texts drawn are styled.
+    styles: RefCell<Styles>,
 }
 
 impl EditorState {
+    /// The links of a block's text of the open page.
+    pub(crate) fn links_of(&self, text: &str) -> Arc<[Span]> {
+        self.styles.borrow_mut().links(text)
+    }
+
     /// Closes what is open under a block.
     pub(crate) fn close_panels(&mut self) {
         (self.link, self.menu, self.picker) = (None, None, None);
     }
 }
 
+/// A block longer than this, in bytes, is drawn without its marks: reading them costs memory in
+/// proportion to the text.
+const STYLED_MAX: usize = 32 << 10;
+/// The most text, in bytes, whose styles are remembered.
+const REMEMBERED_MAX: usize = 1 << 20;
+/// The most texts whose links are remembered.
+const SPANS_MAX: usize = 8_192;
+
+/// The runs of each block text, parsed once rather than at every frame.
+#[derive(Debug, Default)]
+struct Styles {
+    /// The reference definitions of the open page.
+    defs: String,
+    runs: HashMap<String, Arc<[Run]>>,
+    /// The bytes of the texts in `runs`.
+    bytes: usize,
+    /// The links of each block text.
+    spans: HashMap<String, Arc<[Span]>>,
+}
+
+impl Styles {
+    /// The links of a block's text; none in a text too long to be styled.
+    fn links(&mut self, text: &str) -> Arc<[Span]> {
+        if let Some(found) = self.spans.get(text) {
+            return Arc::clone(found);
+        }
+        let found: Arc<[Span]> = if text.len() > STYLED_MAX { Arc::from([]) } else { spans(text, &self.defs).into() };
+        if self.spans.len() >= SPANS_MAX {
+            self.spans.clear();
+        }
+        self.spans.insert(text.to_owned(), Arc::clone(&found));
+        found
+    }
+
+    fn of(&mut self, text: &str) -> Arc<[Run]> {
+        if let Some(found) = self.runs.get(text) {
+            return Arc::clone(found);
+        }
+        let found: Arc<[Run]> = if text.len() > STYLED_MAX {
+            Arc::from([Run { range: 0..text.len(), marks: Marks::NONE, link: false, markup: false }])
+        } else {
+            runs_in(text, &self.defs).into()
+        };
+        if self.bytes + text.len() > REMEMBERED_MAX {
+            self.runs.clear();
+            self.bytes = 0;
+        }
+        self.bytes += text.len();
+        self.runs.insert(text.to_owned(), Arc::clone(&found));
+        found
+    }
+}
+
 /// The link field (SPEC §5.1.5), for the selection of a block.
 #[derive(Debug)]
 struct LinkField {
-    block: String,
+    /// Its block; none: the empty line where a new paragraph starts.
+    block: Option<String>,
     from: usize,
     to: usize,
     /// The link's address as the field was opened.
@@ -146,25 +210,36 @@ enum Pointer {
     Drag(CCursor, CCursor),
 }
 
-/// The word around character `at`, or the run of what is there instead.
+/// The word around character `at`, or the run of what is there instead. It goes by clusters, so
+/// a letter keeps its accents.
 fn word_at(chars: &[char], at: usize) -> (usize, usize) {
-    let class = |c: &char| {
-        if c.is_alphanumeric() || *c == '_' {
+    // Each cluster: where it starts, and what kind its first character is.
+    let mut clusters: Vec<(usize, u8)> = Vec::new();
+    let mut i = 0;
+    while let Some(c) = chars.get(i) {
+        let kind = if c.is_alphanumeric() || *c == '_' {
             0
         } else if c.is_whitespace() {
             1
         } else {
             2
-        }
-    };
-    let at = if chars.get(at).is_none_or(|c| class(c) != 0) && at.checked_sub(1).and_then(|i| chars.get(i)).is_some_and(|c| class(c) == 0) {
-        at - 1
-    } else {
-        at.min(chars.len().saturating_sub(1))
-    };
-    let Some(kind) = chars.get(at).map(class) else { return (0, 0) };
-    let from = chars.iter().take(at).rposition(|c| class(c) != kind).map_or(0, |i| i + 1);
-    let to = chars.iter().skip(at).position(|c| class(c) != kind).map_or(chars.len(), |i| at + i);
+        };
+        clusters.push((i, kind));
+        i = cluster_end(chars, i).max(i + 1);
+    }
+    let mut here = clusters.partition_point(|c| c.0 <= at).saturating_sub(1);
+    let kind_at = |i: usize| clusters.get(i).map(|c| c.1);
+    // Just after a word is in it.
+    if (at >= chars.len() || kind_at(here) != Some(0))
+        && here.checked_sub(1).and_then(kind_at) == Some(0)
+        && clusters.get(here).is_some_and(|c| c.0 == at)
+    {
+        here -= 1;
+    }
+    let Some(kind) = kind_at(here) else { return (0, 0) };
+    let first = clusters.iter().take(here).rposition(|c| c.1 != kind).map_or(0, |i| i + 1);
+    let from = clusters.get(first).map_or(0, |c| c.0);
+    let to = clusters.iter().skip(here).find(|c| c.1 != kind).map_or(chars.len(), |c| c.0);
     (from, to)
 }
 
@@ -334,19 +409,59 @@ fn font_of(app: &NotecraftApp, block: Option<&Block>) -> FontId {
     }
 }
 
+/// The colours of inline text, each with 4.5:1 on every surface it is drawn on.
+struct Inks {
+    text: Color32,
+    delimiter: Color32,
+    link: Color32,
+    page: Color32,
+    code: Color32,
+}
+
+impl NotecraftApp {
+    fn inks(&self) -> Inks {
+        use craft_theme::ColorToken as C;
+        let fallback = Color32::GRAY;
+        let page = self.colour(C::SurfacePage, self.background());
+        let code = self.colour(C::SurfaceSunken, self.background());
+        let rgba = |c: Color32| {
+            let [r, g, b, _] = c.to_array();
+            Rgba::rgb(r, g, b)
+        };
+        let readable = |token| {
+            let min = text_contrast_min(Contrast::Standard);
+            let colour = [page, code].iter().fold(rgba(self.colour(token, fallback)), |c, surface| ensure_contrast(c, rgba(*surface), min));
+            let [r, g, b, _] = colour.0;
+            Color32::from_rgb(r, g, b)
+        };
+        Inks { text: readable(C::TextNormal), delimiter: readable(C::TextMuted), link: readable(C::AccentText), page, code }
+    }
+
+    /// Each colour of inline text with the surface it is drawn on, named, for the contrast check.
+    pub fn inline_contrasts(&self) -> Vec<(&'static str, Color32, Color32)> {
+        let i = self.inks();
+        vec![
+            ("text on the page", i.text, i.page),
+            ("delimiter on the page", i.delimiter, i.page),
+            ("link on the page", i.link, i.page),
+            ("code", i.text, i.code),
+            ("delimiter in code", i.delimiter, i.code),
+            ("link in code", i.link, i.code),
+        ]
+    }
+}
+
 /// The text of a block with its marks and links drawn: the delimiters stay, muted, so every
 /// character of the text has its place. With `bold_only`, all but the bold text is invisible:
 /// the fonts have no bold face, so bold text is painted a second time a little to the side.
-fn styled(app: &NotecraftApp, ui: &Ui, block: &Block, wrap: f32, bold_only: bool) -> LayoutJob {
-    use craft_theme::ColorToken as C;
+fn styled(app: &NotecraftApp, block: &Block, wrap: f32, bold_only: bool) -> LayoutJob {
     let m = app.metrics;
     let font = font_of(app, Some(block));
-    let normal = app.colour(C::TextNormal, ui.visuals().text_color());
-    let muted = app.colour(C::TextMuted, normal);
-    let link = app.colour(C::AccentText, normal);
+    let inks = app.inks();
     let mut job = LayoutJob { wrap: TextWrapping { max_width: wrap, ..TextWrapping::default() }, ..LayoutJob::default() };
     let spans = app.spans_of(&block.text);
-    for run in runs_in(&block.text, app.links.defs()) {
+    let drawn = app.editor.styles.borrow_mut().of(&block.text);
+    for run in drawn.iter() {
         let Some(part) = block.text.get(run.range.clone()) else { continue };
         let code = run.marks.has(Marks::CODE);
         // What the link this run belongs to points at.
@@ -359,16 +474,16 @@ fn styled(app: &NotecraftApp, ui: &Ui, block: &Block, wrap: f32, bold_only: bool
         let broken = target == Some(&LinkTarget::Broken);
         let gone = broken || matches!(target, Some(LinkTarget::Page { trashed: true, .. }));
         let colour = if run.markup || gone {
-            muted
+            inks.delimiter
         } else if run.link {
-            link
+            inks.link
         } else {
-            normal
+            inks.text
         };
         let mut format = TextFormat::simple(font.clone(), colour);
         if code {
             format.font_id = FontId::new(if matches!(block.kind, BlockType::Heading(_)) { font.size } else { m.mono_size }, FontFamily::Monospace);
-            format.background = app.colour(C::SurfaceControl, ui.visuals().code_bg_color);
+            format.background = inks.code;
         }
         format.italics = run.marks.has(Marks::ITALIC);
         if run.marks.has(Marks::STRIKE) || broken {
@@ -394,7 +509,7 @@ fn styled(app: &NotecraftApp, ui: &Ui, block: &Block, wrap: f32, bold_only: bool
 fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
     let width = (wrap - lead(app, block)).max(1.0);
     match block {
-        Some(b) if b.kind != BlockType::Raw && !b.text.is_empty() => ui.painter().layout_job(styled(app, ui, b, width, false)),
+        Some(b) if b.kind != BlockType::Raw && !b.text.is_empty() => ui.painter().layout_job(styled(app, b, width, false)),
         _ => {
             let token = if block.is_some_and(|b| b.kind == BlockType::Raw) {
                 craft_theme::ColorToken::TextMuted
@@ -653,7 +768,11 @@ impl NotecraftApp {
                 }
             }
             Input::Link => {
-                if !virtual_line || self.start_paragraph() {
+                if virtual_line {
+                    // The paragraph is made only when there is a link to put in it.
+                    self.editor.close_panels();
+                    self.editor.link = Some(LinkField { block: None, from: 0, to: 0, was: String::new(), pages: PageList::default(), new: true });
+                } else {
                     self.open_link_field();
                 }
             }
@@ -678,7 +797,10 @@ impl NotecraftApp {
             Input::Paste(text) => {
                 // A URL pasted over a selection links it (SPEC §5.1.5).
                 let url = ["https://", "http://", "mailto:"].iter().any(|s| text.starts_with(s)) && !text.contains(char::is_whitespace);
-                if url && self.selected_text().is_some() {
+                // Inside code a link would split the span: the text is replaced instead.
+                let code =
+                    self.caret().is_some_and(|(n, from, to)| self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| in_code(&b.text, from, to)));
+                if url && !code && self.selected_text().is_some() {
                     let _ = self.run_command("text.setLink", &json!({ "url": text }));
                 } else if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
                     let _ = self.run_command("text.insert", &json!({ "text": text }));
@@ -730,18 +852,38 @@ impl NotecraftApp {
     fn open_link_field(&mut self) {
         let Some((n, from, to)) = self.caret() else { return };
         let Some(text) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.text.clone()) else { return };
-        let url = link_at_in(&text, self.links.defs(), from, to).map_or_else(String::new, |l| l.dest);
+        let url = link_at_in(&text, &self.editor.styles.borrow().defs, from, to).map_or_else(String::new, |l| l.dest);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.id.clone()) else { return };
         let pages = PageList::new(url.clone());
         self.editor.close_panels();
-        self.editor.link = Some(LinkField { block, from, to, was: url, pages, new: true });
+        self.editor.link = Some(LinkField { block: Some(block), from, to, was: url, pages, new: true });
+    }
+
+    /// Runs `text.setLink` with `params` for the selection the link field was opened for, on the
+    /// empty line making the paragraph first. Whether it ran, and the block to go back to.
+    fn link_to(&mut self, n: usize, field: &LinkField, params: &Value) -> (bool, usize) {
+        if field.block.is_some() {
+            // The selection the field was opened for, whatever ran since.
+            return (self.select(n, field.from, field.to) && self.run_command("text.setLink", params).is_ok(), n);
+        }
+        if !self.start_paragraph() {
+            return (false, n);
+        }
+        if self.run_command("text.setLink", params).is_ok() {
+            return (true, self.editor.focused.unwrap_or(n));
+        }
+        // Refused: the paragraph made for it goes, and the reason stays in sight.
+        let why = self.status.clone();
+        let _ = self.run_command("edit.undo", &json!({}));
+        self.status = why;
+        (false, n)
     }
 
     /// The link field under its block: Enter links the selection (an empty field removes the
     /// link), Escape closes it, and the focus goes back to the text.
     fn link_field(&mut self, ui: &mut Ui, n: usize) {
         let here = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.id.clone());
-        let Some(mut field) = self.editor.link.take_if(|f| Some(&f.block) == here.as_ref()) else { return };
+        let Some(mut field) = self.editor.link.take_if(|f| f.block == here) else { return };
         let id = link_field_id();
         let had = ui.memory(|m| m.has_focus(id));
         let enter = had && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
@@ -766,16 +908,20 @@ impl NotecraftApp {
         // Enter takes the page marked, when the text finds one.
         let marked = if search && enter { field.pages.marked() } else { None };
         let mut done = escape;
+        let mut back = n;
         if let Some(page) = page.or(marked) {
-            done = self.select(n, field.from, field.to) && self.run_command("text.setLink", &json!({ "page": page })).is_ok();
+            (done, back) = self.link_to(n, &field, &json!({ "page": page }));
         } else if enter {
             let url = field.pages.query.trim();
-            let url = if url.is_empty() { Value::Null } else { json!(url) };
-            // The selection the field was opened for, whatever ran since.
-            done = self.select(n, field.from, field.to) && self.run_command("text.setLink", &json!({ "url": url })).is_ok();
+            if url.is_empty() && field.block.is_none() {
+                done = true;
+            } else {
+                let url = if url.is_empty() { Value::Null } else { json!(url) };
+                (done, back) = self.link_to(n, &field, &json!({ "url": url }));
+            }
         }
         if done {
-            self.editor.refocus = Some(n);
+            self.editor.refocus = Some(back);
             ui.ctx().request_repaint();
         } else {
             self.editor.link = Some(field);
@@ -929,7 +1075,10 @@ impl NotecraftApp {
         self.editor.wrap = wrap;
         let mut pointed: Option<(usize, Pointer)> = None;
         // A link field whose block is gone is given up.
-        if self.editor.link.as_ref().is_some_and(|f| blocks.iter().all(|b| b.id != f.block)) {
+        if self.editor.link.as_ref().is_some_and(|f| match &f.block {
+            Some(id) => blocks.iter().all(|b| b.id != *id),
+            None => extra == 0,
+        }) {
             self.editor.link = None;
         }
         let mut ticked: Option<usize> = None;
@@ -974,7 +1123,7 @@ impl NotecraftApp {
                 pointed = press.zip(pointer).map(|(a, b)| (n, Pointer::Drag(cursor_at(a), cursor_at(b))));
             }
             // The selection stays in sight while the link field is open.
-            let linking = self.editor.link.as_ref().is_some_and(|f| block.is_some_and(|b| b.id == f.block));
+            let linking = self.editor.link.as_ref().is_some_and(|f| block.map(|b| &b.id) == f.block.as_ref());
             let selection = caret.filter(|c| c.0 == n && (focused || linking)).map(|c| {
                 let (stays, head) = self.ends(c);
                 (next_row(stays), self.cursor(n, head))
@@ -999,7 +1148,7 @@ impl NotecraftApp {
             }
             let bold = block
                 .filter(|b| !raw && b.text.contains(['*', '_']))
-                .map(|b| ui.painter().layout_job(styled(self, ui, b, (wrap - lead(self, block)).max(1.0), true)));
+                .map(|b| ui.painter().layout_job(styled(self, b, (wrap - lead(self, block)).max(1.0), true)));
             let moved = caret != self.editor.seen;
             let text = block.filter(|_| !raw);
             let drawn = text.map(|_| galley.clone());
@@ -1197,7 +1346,18 @@ impl NotecraftApp {
             return Body::Missing(tr("The page text cannot be shown yet: reading a page arrives with a later version.").to_owned());
         }
         match self.session.run("page.get", &json!({ "page": id, "format": "blocks" }), &Actor::app()) {
-            Ok(v) => Body::Blocks(Block::list(&v)),
+            Ok(v) => {
+                let blocks = Block::list(&v);
+                // The definitions stand in blocks kept as written.
+                let raw: Vec<&str> =
+                    blocks.iter().filter(|b| b.kind == BlockType::Raw && b.text.trim_start().starts_with('[')).map(|b| b.text.as_str()).collect();
+                let defs = reference_definitions(&raw.join("\n\n"));
+                let styles = self.editor.styles.get_mut();
+                if styles.defs != defs {
+                    *styles = Styles { defs, ..Styles::default() };
+                }
+                Body::Blocks(blocks)
+            }
             Err(e) => Body::Missing(e.message),
         }
     }
