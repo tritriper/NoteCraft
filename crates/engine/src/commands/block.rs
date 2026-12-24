@@ -815,15 +815,15 @@ fn shared(a: &str, b: &str) -> usize {
 }
 
 /// The refusal of a page with markers, with both sides for the caller to read: `conflictAt` is the
-/// character of each, as given, where the first conflict starts, `lengths` their sizes when one was
-/// cut.
+/// character of each, as given, where it first differs from the other, `lengths` their sizes when
+/// one was cut.
 fn with_sides(ctx: &Ctx<'_>, page: &Page, e: CmdError) -> CmdError {
     if e.details.get("reason") != Some(&json!("conflicted")) {
         return e;
     }
     let Ok((text, _)) = read_source(ctx, page) else { return e };
-    let at = text.split_inclusive('\n').take_while(|l| !l.trim_start_matches('\u{FEFF}').starts_with("<<<<<<<")).map(|l| l.chars().count()).sum();
     let (ours, theirs) = frontmatter::conflict_sides(&text);
+    let at = ours.chars().zip(theirs.chars()).take_while(|(a, b)| a == b).count();
     let ((a, cut_a), (b, cut_b)) = (clip(&ours, at), clip(&theirs, at));
     // A cut side starts at its conflict.
     let start = |cut: bool| if cut { 0 } else { at };
