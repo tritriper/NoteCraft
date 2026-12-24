@@ -1,6 +1,12 @@
 //! Path arithmetic for relative Markdown links (file-format §4.6): reading a destination, finding
 //! the workspace path it names, and writing the relative path from another place.
 
+use std::collections::HashMap;
+
+use notecraft_model::Id;
+
+use crate::pages::strip_md;
+
 /// A link destination split into its parts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Dest<'a> {
@@ -127,6 +133,66 @@ pub(crate) fn write(path: &str, all: bool) -> String {
         }
     }
     out
+}
+
+/// What a link's path names (file-format §4.6): the file whose short id ends the file name, else
+/// the one at that exact path.
+pub(crate) enum Named<T> {
+    Item(T),
+    /// No item has that name.
+    Unknown,
+    /// More than one item claims the short id and none is at the path.
+    Ambiguous,
+}
+
+/// The items a link can name, by path and by the short id at the end of their file names.
+pub(crate) struct Resolver<'a, T> {
+    by_path: HashMap<&'a str, (T, bool)>,
+    by_token: HashMap<String, Vec<(&'a str, T)>>,
+}
+
+impl<'a, T: Copy> Resolver<'a, T> {
+    pub fn new() -> Resolver<'a, T> {
+        Resolver { by_path: HashMap::new(), by_token: HashMap::new() }
+    }
+
+    /// `adopted`: the file has no id of its own, so its name has no short id (file-format §2.1):
+    /// it resolves by path.
+    pub fn add(&mut self, path: &'a str, id: Id, adopted: bool, item: T) {
+        self.by_path.insert(path, (item, adopted));
+        if adopted {
+            return;
+        }
+        let token = token_of(path);
+        if token.len() >= 8 && id.to_string().to_ascii_lowercase().ends_with(&token) {
+            self.by_token.entry(token).or_default().push((path, item));
+        }
+    }
+
+    /// The item at exactly `path` and whether it is adopted.
+    pub fn at(&self, path: &str) -> Option<(T, bool)> {
+        self.by_path.get(path).copied()
+    }
+
+    pub fn find(&self, path: &str) -> Named<T> {
+        if strip_md(path).is_none() {
+            return Named::Unknown;
+        }
+        if let Some(candidates) = self.by_token.get(&token_of(path)) {
+            return match candidates.as_slice() {
+                [(_, one)] => Named::Item(*one),
+                many => many.iter().find(|(p, _)| *p == path).map_or(Named::Ambiguous, |(_, item)| Named::Item(*item)),
+            };
+        }
+        self.by_path.get(path).map_or(Named::Unknown, |(item, _)| Named::Item(*item))
+    }
+}
+
+/// The last dash-separated part of a file name without `.md`, lower case.
+pub(crate) fn token_of(path: &str) -> String {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let stem = strip_md(name).unwrap_or(name);
+    stem.rsplit('-').next().unwrap_or(stem).to_ascii_lowercase()
 }
 
 #[cfg(test)]

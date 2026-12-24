@@ -11,12 +11,17 @@
 
 pub mod frontmatter;
 mod headings;
+mod inline;
 pub mod links;
 mod list;
 mod patch;
 mod text;
 
 pub use headings::{Heading, headings, marks};
+pub use inline::{
+    Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, links_in as inline_links, pieces,
+    reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
+};
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};
 pub use text::{TextBlock, TextError, TextKind, render_text};

@@ -3,6 +3,8 @@ mod a11y;
 mod conflicts;
 mod control;
 mod editor;
+mod inline;
+mod links;
 mod lists;
 mod parity;
 mod rename_file;

@@ -212,6 +212,8 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
         "text.delete" => vec![json!({ "direction": "backward" })],
         "text.insert" => vec![json!({ "text": "x" })],
         "text.splitBlock" => vec![json!({})],
+        "text.toggleMark" => vec![json!({ "mark": "bold" })],
+        "text.setLink" => vec![json!({ "url": "https://example.org" }), json!({ "page": A })],
         "edit.undo" | "edit.redo" => vec![json!({})],
         // A new file, and at most new keys for siblings (`after`): both refusals are tested on their own.
         "page.create" => vec![],
@@ -242,7 +244,9 @@ fn at_l1_13_b_no_mutating_command_changes_a_conflicted_page() {
             w.ok("edit.undo", json!({}));
             let got = w.ok("page.get", json!({ "page": C, "format": "blocks" }));
             let blocks: Vec<String> = got["blocks"].as_array().unwrap().iter().map(|b| b["block"].as_str().unwrap().to_string()).collect();
-            w.ok("select.set", json!({ "page": C, "block": blocks[1], "from": 2, "to": 2 }));
+            // A mark and a link need a selection; typing goes at a caret.
+            let to = if matches!(command, "text.toggleMark" | "text.setLink") { 5 } else { 2 };
+            w.ok("select.set", json!({ "page": C, "block": blocks[1], "from": 2, "to": to }));
             w.put(C_PATH, &conflict_in(&w.text(C_PATH)));
             // The move of the child into Alpha is about the child: conflict it too.
             if command == "page.move" {

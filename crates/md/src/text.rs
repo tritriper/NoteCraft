@@ -78,7 +78,15 @@ fn is_special(text: &str) -> bool {
     let t = text.trim();
     t.starts_with("![")
         || t.contains("\"notecraft:view")
-        || (t.starts_with('[') && !t.contains('\n') && t.contains("](") && t.contains("attachments/"))
+        || (t.starts_with('[') && !t.contains('\n') && t.rsplit_once("](").is_some_and(|(_, dest)| is_attachment(dest)))
+}
+
+/// Whether what follows `](` leads to a file under `attachments/` of the workspace: a relative
+/// path, not an address with a scheme (`https://host/user-attachments/...`).
+fn is_attachment(dest: &str) -> bool {
+    let dest = dest.trim_start_matches([' ', '<']);
+    let first = dest.split(['/', '?', '#', ' ', ')']).next().unwrap_or("");
+    !first.contains(':') && dest.contains("attachments/")
 }
 
 fn read_heading(src: &str) -> Option<TextBlock> {

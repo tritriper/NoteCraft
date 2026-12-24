@@ -241,3 +241,32 @@ fn a_read_by_another_actor_does_not_keep_the_change_from_the_window() {
         assert!(find(&w.h, Role::TreeItem, "Renamed").is_some(), "{tag}: {:?}", w.labels());
     }
 }
+
+// Opening a page that changed outside leaves the caret of the page before where it was.
+#[test]
+fn opening_a_page_changed_outside_does_not_put_the_caret_of_another_page_in_it() {
+    let mut w = W::new("caret-page", str::to_string);
+    let block = find(&w.h, Role::Paragraph, "first line").expect("the paragraph").rect().center();
+    w.h.hover_at(block);
+    w.h.drag_at(block);
+    w.h.drop_at(block);
+    w.h.run();
+    let before = w.h.state().session().selection();
+    assert!(before.is_some());
+    let beta = w
+        .file
+        .parent()
+        .unwrap()
+        .read_dir()
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("beta"));
+    let beta = beta.unwrap();
+    std::fs::write(&beta, std::fs::read_to_string(&beta).unwrap() + "\nadded outside\n").unwrap();
+    let id = w.ids[1].clone();
+    w.h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": id })).unwrap();
+    w.h.run();
+    assert!(find(&w.h, Role::Paragraph, "added outside").is_some(), "{:?}", w.labels());
+    assert_eq!(w.h.state().session().selection(), before);
+}

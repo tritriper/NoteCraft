@@ -238,3 +238,165 @@ pub fn destinations(text: &str, max_links: usize) -> Result<Vec<Destination>, To
     walk(body, max_links, &mut |found, raw| out.push(Destination { dest: raw.to_string(), offered: found.is_some() }))?;
     Ok(out)
 }
+
+/// A link to something, as a reader meets it: `[text](destination)` or a reference to a
+/// definition. Images and autolinks are not among them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextLink {
+    /// The destination as the parser reads it.
+    pub dest: String,
+    /// What the link says, when it is words only, possibly inside marks that cover all of them;
+    /// `None` when it holds anything else (code, an image, a mark on part of the words).
+    pub text: Option<String>,
+    /// Where the link begins, a byte of the text.
+    pub at: usize,
+    /// The bytes the words are written in, when they can be replaced: not for `[label]` and
+    /// `[label][]`, whose words name their definition.
+    words: Option<Range<usize>>,
+}
+
+/// A link while its events are read.
+struct Reading {
+    dest: String,
+    at: usize,
+    /// The bytes the words are in, as far as they are known.
+    inner: Range<usize>,
+    /// Marks open inside the link.
+    depth: usize,
+    said: String,
+    plain: bool,
+    /// The words began: no mark may follow.
+    began: bool,
+    replaceable: bool,
+}
+
+/// The links of a Markdown file or of one block's text, in order. More than `max_links` of them is
+/// an error.
+pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooManyLinks> {
+    let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+    let body = text.get(bom..).unwrap_or("");
+    let mut out = Vec::new();
+    if !body.contains("](") && !body.contains("]:") {
+        return Ok(out);
+    }
+    let mut open: Option<Reading> = None;
+    for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Link { link_type, dest_url, .. }) if !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
+                let source = body.get(span.clone()).unwrap_or("");
+                // The words of `[words][label]` end before `][`.
+                let end = if link_type == LinkType::Reference { source.rfind("][").map(|e| span.start + e) } else { None };
+                open = Some(Reading {
+                    dest: dest_url.to_string(),
+                    at: span.start,
+                    inner: span.start + 1..end.unwrap_or(span.start + 1),
+                    depth: 0,
+                    said: String::new(),
+                    plain: true,
+                    began: false,
+                    replaceable: matches!(link_type, LinkType::Inline | LinkType::Reference),
+                });
+            }
+            Event::End(TagEnd::Link) => {
+                let Some(r) = open.take() else { continue };
+                if out.len() >= max_links {
+                    return Err(TooManyLinks);
+                }
+                let words = (r.replaceable && r.plain && r.began).then(|| r.inner.start + bom..r.inner.end + bom);
+                out.push(TextLink { dest: r.dest, text: r.plain.then_some(r.said), at: r.at + bom, words });
+            }
+            event => {
+                let Some(r) = open.as_mut() else { continue };
+                match event {
+                    Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) => {
+                        let source = body.get(span.clone()).unwrap_or("");
+                        let width = match tag {
+                            Tag::Strong => 2,
+                            Tag::Emphasis => 1,
+                            _ => source.bytes().take_while(|b| *b == b'~').count(),
+                        };
+                        // A mark that begins where the words do and ends where they end.
+                        let after = body.get(span.end..).unwrap_or("");
+                        let covers = !r.began && span.start == r.inner.start && (after.starts_with(']') || span.end == r.inner.end);
+                        r.plain &= covers;
+                        r.inner = span.start + width..span.end.saturating_sub(width).max(span.start + width);
+                        r.depth += 1;
+                    }
+                    Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => r.depth = r.depth.saturating_sub(1),
+                    Event::Text(t) => {
+                        r.said.push_str(&t);
+                        r.began = true;
+                        if r.depth == 0 {
+                            r.inner.end = r.inner.end.max(span.end);
+                        }
+                    }
+                    Event::SoftBreak => r.said.push(' '),
+                    _ => r.plain = false,
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The text with new words in some links: see [`retitle_links`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Retitled {
+    /// `None`: nothing changed.
+    pub text: Option<String>,
+    /// Links that were to change and could not be written so that they read as the new words.
+    pub skipped: usize,
+}
+
+/// `words` as Markdown inside the brackets of a link, with the punctuation of `special` escaped,
+/// and always what would end a table cell or begin a footnote.
+fn link_words(words: &str, special: &str) -> String {
+    let mut out = String::with_capacity(words.len());
+    for (i, c) in words.chars().enumerate() {
+        if c == '|' || (i == 0 && c == '^') || special.contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Writes `new` as the words of every link for which `wanted` says so. Only the bytes of those
+/// words change; marks around all of them stay. The result is read back: the links must lead where
+/// they led and say `new`. The words are written as they are when that reads back, else escaped;
+/// when neither does, nothing is changed and the links are counted as skipped.
+pub fn retitle_links(text: &str, max_links: usize, new: &str, wanted: &mut dyn FnMut(&TextLink) -> bool) -> Result<Retitled, TooManyLinks> {
+    let links = text_links(text, max_links)?;
+    let chosen: Vec<bool> = links.iter().map(wanted).collect();
+    let total = chosen.iter().filter(|c| **c).count();
+    for special in ["", "\\`*_~[]<>&"] {
+        if total == 0 {
+            break;
+        }
+        let written = link_words(new, special);
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0usize;
+        let mut skipped = 0usize;
+        for (link, _) in links.iter().zip(&chosen).filter(|(_, c)| **c) {
+            match &link.words {
+                Some(words) if words.start >= from => {
+                    out.push_str(text.get(from..words.start).unwrap_or(""));
+                    out.push_str(&written);
+                    from = words.end;
+                }
+                _ => skipped += 1,
+            }
+        }
+        out.push_str(text.get(from..).unwrap_or(""));
+        let after = text_links(&out, max_links)?;
+        let reads = after.len() == links.len()
+            && links.iter().zip(&after).zip(&chosen).all(|((was, is), c)| {
+                let words = if *c && was.words.is_some() { Some(new) } else { was.text.as_deref() };
+                was.dest == is.dest && is.text.as_deref() == words
+            });
+        if reads {
+            return Ok(Retitled { text: (out != text).then_some(out), skipped });
+        }
+    }
+    Ok(Retitled { text: None, skipped: total })
+}

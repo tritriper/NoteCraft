@@ -137,7 +137,9 @@ impl NotecraftApp {
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
         // While the source text has focus, keys such as Enter or `Mod+Z` are the editor's.
-        let typing = ui.ctx().memory(|m| m.focused()) == Some(source::editor_id());
+        let focused = ui.ctx().memory(|m| m.focused());
+        let typing =
+            focused == Some(source::editor_id()) || focused == Some(crate::editor::link_field_id()) || focused == Some(crate::links::picker_id());
         for (id, mods, key, params) in bound {
             // The text commands' keys (Enter) belong to the focused block, not to the window.
             if id.starts_with("text.") || (typing && !id.starts_with("ui.")) {
@@ -431,6 +433,7 @@ impl NotecraftApp {
         let undrawn = icon.is_some_and(|i| !drawable(ui.ctx(), i));
         let editable = self.can_edit() && matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Blocks(_)));
         let conflicted = matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Conflicted(_)));
+        self.sync_links();
         // Keys are taken before anything is drawn, so the frame shows their result.
         let focus = self.editor_input(ui, page_id());
         let region = ui.available_rect_before_wrap();
@@ -474,7 +477,17 @@ impl NotecraftApp {
             Some(Body::Missing(why)) => {
                 ui.label(tr(why));
             }
-            _ => self.blocks_ui(ui, focus),
+            _ => {
+                self.blocks_ui(ui, focus);
+                let mut acts = Vec::new();
+                self.backlinks_ui(ui, &mut acts);
+                for act in acts {
+                    if let crate::links::LinkAct::OpenPage(page) = act {
+                        let _ = self.run_command(UI_OPEN_PAGE, &json!({ "page": page }));
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
         });
         if source {
             let _ = self.run_command(UI_SOURCE_MODE, &json!({ "on": true }));
@@ -615,6 +628,13 @@ impl NotecraftApp {
         {
             return found.clone();
         }
+        let found = self.find_pages(&pal.query);
+        pal.found = Some((pal.query.clone(), found.clone()));
+        found
+    }
+
+    /// The live pages for `query`, as (id, title shown): what the palette and the page picker list.
+    pub(crate) fn find_pages(&mut self, query: &str) -> Vec<(String, String)> {
         fn walk(list: &[crate::tree::Node], out: &mut Vec<(String, String)>) {
             for n in list.iter().filter(|n| !n.trashed) {
                 out.push((n.id.clone(), shown(&n.title)));
@@ -623,19 +643,19 @@ impl NotecraftApp {
         }
         let mut all = Vec::new();
         walk(&self.tree.roots, &mut all);
-        let found = if pal.query.trim().is_empty() {
+        if query.trim().is_empty() {
             all
         } else if self.session.index_status() == IndexStatus::Building {
             // A search would wait for the build and hold the frame.
-            let typed = fold(pal.query.trim());
-            all.retain(|(_, title)| palette::subsequence(&pal.query, title));
+            let typed = fold(query.trim());
+            all.retain(|(_, title)| palette::subsequence(query, title));
             all.sort_by_cached_key(|(_, title)| {
                 let title = fold(title);
                 (title != typed, !title.starts_with(&typed), !title.contains(&typed))
             });
             all
         } else {
-            let params = json!({ "text": pal.query, "scope": "titles", "limit": 200 });
+            let params = json!({ "text": query, "scope": "titles", "limit": 200 });
             // A text the search refuses (too long) leaves the letter matching below.
             let results = self.session.run("search.query", &params, &Actor::app()).unwrap_or_default();
             let titles: HashMap<&str, &str> = all.iter().map(|(id, title)| (id.as_str(), title.as_str())).collect();
@@ -648,11 +668,9 @@ impl NotecraftApp {
                 .filter_map(|id| Some((id.to_owned(), (*titles.get(id)?).to_owned())))
                 .collect();
             let listed: HashSet<String> = found.iter().map(|(id, _)| id.clone()).collect();
-            found.extend(all.iter().filter(|(id, title)| !listed.contains(id) && palette::subsequence(&pal.query, title)).cloned());
+            found.extend(all.iter().filter(|(id, title)| !listed.contains(id) && palette::subsequence(query, title)).cloned());
             found
-        };
-        pal.found = Some((pal.query.clone(), found.clone()));
-        found
+        }
     }
 
     fn palette_ui(&mut self, ui: &mut Ui, full: Rect) {

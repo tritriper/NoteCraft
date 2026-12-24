@@ -8,7 +8,8 @@
 
 use notecraft_md::frontmatter;
 use notecraft_md::{
-    BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, TextBlock, TextError, TextKind, render_text, rewrite_list, same_reading,
+    BlockKind, Changed, Document, ListItem, ListKind, MAX_LIST_DEPTH, Marks, Origin, Slot, TextBlock, TextError, TextKind, block_holds,
+    reference_definitions, render_text, rewrite_list, same_reading, set_link_in, toggle_mark_in,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -22,6 +23,7 @@ use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluste
 use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
+use crate::linkpath;
 use crate::pages::{Adopted, IdRef, Page, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
@@ -133,6 +135,16 @@ static INSERT_TEXT_FIELDS: [Field; 1] =
 static DELETE_TEXT_FIELDS: [Field; 2] = [
     Field { name: "direction", kind: Kind::Enum(&["backward", "forward"]), required: true, description: "backspace or delete" },
     Field { name: "unit", kind: Kind::Enum(&["char", "word"]), required: false, description: "a character (default) or a word" },
+];
+
+/// A link destination, in bytes.
+const URL_MAX: usize = 8192;
+
+static TOGGLE_MARK_FIELDS: [Field; 1] =
+    [Field { name: "mark", kind: Kind::Enum(&["bold", "italic", "strike", "code"]), required: true, description: "the mark" }];
+static SET_LINK_FIELDS: [Field; 2] = [
+    Field { name: "url", kind: Kind::StringOrNull { max_len: URL_MAX }, required: false, description: "where the link goes; null removes the link" },
+    Field { name: "page", kind: Kind::Id, required: false, description: "a page to link to, instead of a url" },
 ];
 
 fn enabled(s: &Session) -> Option<&'static str> {
@@ -1404,7 +1416,121 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }
 
-pub(crate) fn specs() -> [CommandSpec; 12] {
+// ---- inline marks and links (US-L1-14) ----
+
+fn not_held() -> CmdError {
+    invalid("block", "Markdown cannot hold this here; nothing was changed").with_detail("reason", "unrepresentable")
+}
+
+/// Writes an inline change of the caret's block; `None`: there was nothing to change.
+fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Changed>) -> CmdResult {
+    let Some(change) = change else { return unchanged(ctx, &mut c) };
+    let page = c.open.page.id;
+    if change.text == collect(&c.chars) {
+        return unchanged(ctx, &mut c);
+    }
+    // The block writer must not turn a link or an image of the text into literal text.
+    let kind = match &c.content {
+        Content::Text(t) => t.kind,
+        _ => TextKind::Paragraph,
+    };
+    if !block_holds(kind, &change.text, defs) {
+        return Err(not_held());
+    }
+    c.node()?.set_text(change.text);
+    set_selection(ctx, page, c.block, change.from, change.to);
+    Ok(json!({ "rev": stage(ctx, &mut c.open, "block")? }))
+}
+
+/// The reference definitions of the caret's page: what makes `[text][label]` a link.
+fn definitions(c: &Caret) -> String {
+    reference_definitions(frontmatter::split_front_matter(&c.open.text).1)
+}
+
+fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let mark = match p.get("mark").and_then(Value::as_str) {
+        Some("bold") => Marks::BOLD,
+        Some("italic") => Marks::ITALIC,
+        Some("strike") => Marks::STRIKE,
+        Some("code") => Marks::CODE,
+        _ => return Err(invalid("mark", "bold, italic, strike or code")),
+    };
+    let c = caret(ctx, "text.toggleMark")?;
+    if c.from == c.to {
+        return Err(CmdError::disabled("text.toggleMark", "no_selection"));
+    }
+    let defs = definitions(&c);
+    let change = toggle_mark_in(&collect(&c.chars), &defs, c.from, c.to, mark).map_err(|_| not_held())?;
+    apply_inline(ctx, c, &defs, change)
+}
+
+/// `url` as it is written as a link destination: white space, angle brackets, backslashes and
+/// unbalanced parentheses percent-encoded. Schemes that run something are refused.
+fn destination(url: &str) -> Result<String, CmdError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(invalid("url", "give a url, or null to remove the link"));
+    }
+    if url.chars().any(char::is_control) {
+        return Err(invalid("url", "a url has no control characters or line breaks"));
+    }
+    if let Some((scheme, _)) = url.split_once(':') {
+        let scheme: String = scheme.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+        if matches!(scheme.as_str(), "javascript" | "vbscript" | "data") {
+            return Err(invalid("url", "links of this scheme are not allowed").with_detail("reason", "scheme"));
+        }
+    }
+    let mut depth = Some(0usize);
+    for c in url.chars() {
+        depth = match c {
+            '(' => depth.map(|d| d + 1),
+            ')' => depth.and_then(|d| d.checked_sub(1)),
+            _ => depth,
+        };
+    }
+    let balanced = depth == Some(0);
+    let mut out = String::with_capacity(url.len());
+    for c in url.chars() {
+        if c.is_whitespace() || matches!(c, '<' | '>' | '\\') || (!balanced && matches!(c, '(' | ')')) {
+            let mut buf = [0u8; 4];
+            for b in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let url = p.get("url");
+    let target = match p.get("page").filter(|v| !v.is_null()) {
+        Some(_) if url.is_some_and(|u| !u.is_null()) => return Err(invalid("page", "give a url or a page, not both")),
+        Some(_) => Some(required_id(p, "page")?),
+        None if url.is_none() => return Err(invalid("url", "give a url or a page, or a null url to remove the link")),
+        None => None,
+    };
+    let url = url.and_then(Value::as_str).map(destination).transpose()?;
+    let c = caret(ctx, "text.setLink")?;
+    // The destination, and the text to insert where nothing is selected.
+    let (dest, label) = match target {
+        Some(r) => {
+            let tree = scan(ctx)?;
+            let id = tree.resolve(&r, "page")?;
+            let page = tree.live(id, Some("page"))?;
+            let dest = linkpath::write(&linkpath::relative(c.open.page.folder(), &page.path), true);
+            let title = page.meta.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| dest.clone());
+            (Some(dest), title)
+        }
+        None => (url.clone(), url.unwrap_or_default()),
+    };
+    let defs = definitions(&c);
+    let change = set_link_in(&collect(&c.chars), &defs, c.from, c.to, dest.as_deref(), &label).map_err(|_| not_held())?;
+    apply_inline(ctx, c, &defs, change)
+}
+
+pub(crate) fn specs() -> [CommandSpec; 14] {
     let spec = |id, label, location, shortcut, params, mutates, enabled, run| CommandSpec {
         id,
         label,
@@ -1428,5 +1554,7 @@ pub(crate) fn specs() -> [CommandSpec; 12] {
         spec("text.insert", "Insert text", "Edit › Insert text", None, &INSERT_TEXT_FIELDS, true, caret_enabled, text_insert),
         spec("text.delete", "Delete text", "Edit › Delete text", None, &DELETE_TEXT_FIELDS, true, caret_enabled, text_delete),
         spec("text.splitBlock", "Split block", "Edit › Split block", Some("Enter"), &[], true, caret_enabled, split_block),
+        spec("text.toggleMark", "Toggle mark", "Format › Mark", None, &TOGGLE_MARK_FIELDS, true, caret_enabled, text_toggle_mark),
+        spec("text.setLink", "Set link", "Format › Link", Some("Mod+K"), &SET_LINK_FIELDS, true, caret_enabled, text_set_link),
     ]
 }

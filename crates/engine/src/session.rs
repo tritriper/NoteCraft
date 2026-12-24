@@ -309,7 +309,12 @@ impl Session {
     /// Keeps `path` due for the next rescan; `before` is how it was last reported.
     fn keep_due(&mut self, path: &str, before: Option<&Seen>, notices: &[Value]) {
         let due = self.due.entry(path.to_string()).or_insert_with(|| Due { existed: before.is_some(), notices: Vec::new() });
-        due.notices.extend(notices.iter().filter(|n| n.get("path").and_then(Value::as_str) == Some(path)).cloned());
+        // Changed twice before a rescan, it is said once.
+        for n in notices.iter().filter(|n| n.get("path").and_then(Value::as_str) == Some(path)) {
+            if !due.notices.contains(n) {
+                due.notices.push(n.clone());
+            }
+        }
     }
 
     /// The change feed, oldest first (SPEC 5.0.7).
