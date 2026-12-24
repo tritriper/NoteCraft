@@ -1,6 +1,6 @@
 //! Undo and redo stacks of file snapshots (ADR 0003 #5, #7).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use notecraft_store::Actor;
 
@@ -77,13 +77,16 @@ impl History {
 
     /// Drops the steps that touch one of `paths`, and those that share a file with a dropped
     /// step further along the stack: they could no longer run.
-    pub fn drop_touching(&mut self, paths: &HashSet<String>) {
+    /// Returns the paths of `paths` that a dropped step touched.
+    pub fn drop_touching(&mut self, paths: &HashSet<String>) -> BTreeSet<String> {
+        let mut hit = BTreeSet::new();
         for stack in [&mut self.undo, &mut self.redo] {
             let mut gone = paths.clone();
             let mut kept = VecDeque::with_capacity(stack.len());
             // The back of a stack runs first.
             while let Some(step) = stack.pop_back() {
                 if step.changes.iter().any(|c| gone.contains(&c.path)) {
+                    hit.extend(step.changes.iter().filter(|c| paths.contains(&c.path)).map(|c| c.path.clone()));
                     gone.extend(step.changes.into_iter().map(|c| c.path));
                 } else {
                     kept.push_front(step);
@@ -91,6 +94,7 @@ impl History {
             }
             *stack = kept;
         }
+        hit
     }
 
     /// Moves the newest undo step to redo.

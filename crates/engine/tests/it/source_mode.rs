@@ -143,22 +143,6 @@ fn a_text_over_10_mib_is_refused_and_one_of_exactly_10_mib_is_written() {
 }
 
 #[test]
-fn conflict_markers_in_the_new_text_or_in_the_file_are_not_accepted_yet() {
-    let mut w = W::new();
-    let file = w.file();
-    let marked = format!("{file}<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n");
-    let e = w.refused(&marked);
-    assert_eq!(code(&e), "unsupported", "{e}");
-    w.put(&marked);
-    // A conflicted file is written by the story that handles conflicts (US-L1-13).
-    let rev = w.s.run("page.get", &json!({ "page": w.page }), &Actor::app()).unwrap_err();
-    assert_eq!(code(&rev), "conflict");
-    let e = w.set(&file, "0000000000").unwrap_err();
-    assert_eq!(code(&e), "conflict");
-    assert_eq!(w.file(), marked);
-}
-
-#[test]
 fn a_page_with_an_unreadable_front_matter_is_fixed_and_keeps_its_body() {
     let mut w = W::new();
     let fixed = w.file();
@@ -227,8 +211,8 @@ fn at_l1_22_c_page_get_source_reads_a_conflicted_page() {
     w.put(&marked);
     let got = w.ok("page.get", json!({ "page": w.page, "format": "source" }));
     assert_eq!(got["markdown"], json!(marked));
-    // The rev is current: what refuses the write is the conflict (until US-L1-13), not a stale rev.
+    // The rev is current: a text without markers and without the front matter is refused.
     let e = w.set("x", got["rev"].as_str().unwrap()).unwrap_err();
-    assert_eq!(e.details.get("reason"), Some(&json!("conflicted")), "{e}");
+    assert_eq!(code(&e), "invalid_params", "{e}");
     assert_eq!(w.file(), marked);
 }

@@ -10,18 +10,23 @@ use notecraft_store::{Actor, LockError, ReadOnlyReason, WriteLock, digest, is_re
 use serde_json::{Map, Value, json};
 
 use crate::blocks::{BlockTable, Coalesce, EditState, Selection, Typing};
+use crate::conflicts;
 use crate::ctx::{Ctx, Staged, no_workspace};
 use crate::error::{CmdError, CmdResult, ErrorCode};
+use crate::feed::{ChangeRecord, Feed, FileChange};
 use crate::files::{DiskFiles, Files};
 use crate::history::{Change, History, HistoryEntry, Step};
 use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
-use crate::pages::case_folded;
+use crate::pages::{case_folded, scan_source};
 use crate::registry::{Handler, Registry};
-use crate::rescan::{self, Snapshot};
+use crate::rescan::{self, Seen, Snapshot};
 use crate::roots::{Roots, outside};
 use crate::search::{IndexStatus, SearchCache};
 use crate::workspace::{self, Opened};
+
+/// The most undo notices one rescan reports.
+const NOTICES_MAX: usize = 200;
 
 /// A registry, the workspace files (optional), the open workspace, the automation roots, the id
 /// generator and the undo history.
@@ -47,6 +52,8 @@ pub struct Session {
     /// The page files as the session last knew them (at open, after its own writes, at a rescan):
     /// what `workspace.rescan` compares the disk with.
     snapshot: Snapshot,
+    /// The changes to items, from commands and from outside (SPEC 5.0.7).
+    feed: Feed,
     /// How long a mutating command waits for another writer (ADR 0007 #8).
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
@@ -78,6 +85,7 @@ impl Session {
             recovery_blocked: false,
             seen: RefCell::new(HashMap::new()),
             snapshot: Snapshot::default(),
+            feed: Feed::default(),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
             pending: None,
@@ -243,9 +251,37 @@ impl Session {
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
         // A tree too large to read leaves an empty snapshot; the rescan then reports the limit.
-        self.snapshot = self.files.as_deref().and_then(|f| rescan::snapshot(f).ok()).unwrap_or_default();
+        let id = self.workspace_id();
+        self.snapshot = self.files.as_deref().and_then(|f| rescan::snapshot(f, id.as_deref()).ok()).unwrap_or_default();
+        self.feed.clear();
         *self.search.borrow_mut() = SearchCache::default();
         self.start_index();
+    }
+
+    fn workspace_id(&self) -> Option<String> {
+        self.workspace.as_ref().map(|w| w.manifest().id_text.clone())
+    }
+
+    /// The change feed, oldest first (SPEC 5.0.7).
+    pub fn changes(&self) -> Vec<ChangeRecord> {
+        self.feed.records()
+    }
+
+    /// The files of the open workspace that are conflicted as the session last saw it.
+    pub(crate) fn conflicted_paths(&self) -> Vec<String> {
+        let id = self.workspace_id();
+        let tree = self.files.as_deref().and_then(|f| scan_source(&rescan::Through(f), id.as_deref()).ok());
+        rescan::conflicted(&self.snapshot, tree.as_ref()).into_iter().collect()
+    }
+
+    /// Whether the file holds conflict markers now; it is read only when it changed since the
+    /// session last saw it.
+    pub(crate) fn holds_markers(&self, path: &str) -> bool {
+        let Some(files) = self.files.as_deref() else { return false };
+        match self.snapshot.get(path) {
+            Some(seen) if seen.stamp().is_some() && files.stamp(path).ok().flatten().as_deref() == seen.stamp() => seen.marked,
+            _ => files.read(path).ok().flatten().is_some_and(|b| conflicts::marked(&b)),
+        }
     }
 
     /// `workspace.rescan` (commands.md §2): compares the page files with what the session knew,
@@ -254,14 +290,22 @@ impl Session {
         let scope = rescan::Scope::parse(params)?;
         let workspace_id = self.workspace.as_ref().map(|w| w.manifest().id_text.clone()).ok_or_else(no_workspace)?;
         let files = self.files.as_deref().ok_or_else(no_workspace)?;
-        let found =
+        let mut found =
             catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope))).map_err(|_| CmdError::internal())??;
         let reloaded: HashSet<String> = found.reloaded().cloned().collect();
+        let external: Vec<FileChange> = found.reloaded().map(|p| (p.clone(), self.snapshot.get(p).cloned(), found.now.get(p).cloned())).collect();
         if !reloaded.is_empty() {
-            self.history.drop_touching(&reloaded);
+            let dropped = self.history.drop_touching(&reloaded);
+            for path in dropped.iter().take(NOTICES_MAX) {
+                let file = found.now.get(path).or_else(|| self.snapshot.get(path));
+                let name = file.and_then(|f| f.title.as_deref()).filter(|t| !t.is_empty()).unwrap_or(path);
+                let message = format!("Undo history for {name} was cleared because the file changed outside NoteCraft");
+                found.notices.push(json!({ "code": "undo_history_cleared", "message": message, "path": path }));
+            }
             self.edit.borrow_mut().coalesce = None;
             self.seen.borrow_mut().retain(|path, _| !reloaded.contains(path));
         }
+        self.feed.record(external, None, self.clock_ms());
         for path in &reloaded {
             self.search.get_mut().touch(path);
             match found.now.get(path) {
@@ -377,6 +421,7 @@ impl Session {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = Ctx::new(self, actor.clone());
             let value = handler(&mut ctx, map)?;
+            conflicts::guard(&ctx, id, removes_copy(id, map))?;
             let extra = ctx.take_extra();
             Ok::<_, CmdError>((value, extra, ctx.into_staged()))
         }));
@@ -522,6 +567,7 @@ impl Session {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = Ctx::new(self, actor.clone());
             let value = handler(&mut ctx, map)?;
+            conflicts::guard(&ctx, id, removes_copy(id, map))?;
             Ok::<_, CmdError>((value, ctx.into_staged()))
         }));
         match outcome {
@@ -612,6 +658,15 @@ impl Session {
                 .with_detail("path", c.path.as_str()));
             }
         }
+        if !matches!(step.command.as_str(), "page.setMarkdown" | "page.delete") && self.workspace.is_some() {
+            let tree = scan_source(&rescan::Through(files), self.workspace_id().as_deref())?;
+            let duplicated = conflicts::duplicated(&tree);
+            if let Some(c) = step.changes.iter().find(|c| duplicated.contains(&c.path)) {
+                return Err(CmdError::new(ErrorCode::Conflict, format!("another file carries the id of {}; nothing was changed", c.path))
+                    .with_detail("reason", "duplicate_id")
+                    .with_detail("path", c.path.as_str()));
+            }
+        }
         let ops: Vec<Staged> = if undo {
             step.changes.iter().rev().map(|c| (c.path.clone(), target(c))).collect()
         } else {
@@ -656,10 +711,39 @@ impl Session {
         self.write_gate()?;
         self.recover_pending(false)?;
         let twins = case_twins(&ops);
-        if !twins.is_empty() {
-            return self.commit_case_only(command, actor, ops, &twins);
+        let changes = if twins.is_empty() { self.commit_step(command, actor, ops)? } else { self.commit_case_only(command, actor, ops, &twins)? };
+        self.publish(actor, &changes);
+        Ok(changes)
+    }
+
+    /// Puts the changes of a committed command in the change feed and the snapshot. A file that
+    /// was not what the session had last seen was first changed outside: that is its own record,
+    /// and the older undo steps on it are dropped.
+    fn publish(&mut self, actor: &Actor, changes: &[Change]) {
+        let id = self.workspace_id();
+        let at_ms = self.clock_ms();
+        let mut external = Vec::new();
+        let mut own = Vec::new();
+        let mut unnoticed = HashSet::new();
+        for c in changes.iter().filter(|c| rescan::is_page_path(&c.path)) {
+            let known = self.snapshot.get(&c.path).cloned();
+            let before = c.before.as_deref().map(|b| Seen::of(None, &c.path, Some(b), id.as_deref()));
+            if let (Some(known), Some(before)) = (&known, &before)
+                && known.rev != before.rev
+            {
+                external.push((c.path.clone(), Some(known.clone()), Some(before.clone())));
+                unnoticed.insert(c.path.clone());
+            }
+            let stamp = self.files.as_deref().and_then(|f| f.stamp(&c.path).ok().flatten());
+            let after = c.after.as_deref().map(|b| Seen::of(stamp, &c.path, Some(b), id.as_deref()));
+            own.push((c.path.clone(), before, after.clone()));
+            rescan::note_written(&mut self.snapshot, &c.path, after);
         }
-        self.commit_step(command, actor, ops)
+        if !unnoticed.is_empty() {
+            self.history.drop_touching(&unnoticed);
+        }
+        self.feed.record(external, None, at_ms);
+        self.feed.record(own, Some(actor), at_ms);
     }
 
     /// The two steps of a case-only rename: first the new files go to temporary names while the
@@ -761,10 +845,8 @@ impl Session {
     /// bytes.
     fn committed(&mut self, plan: Vec<Planned>) -> Vec<Change> {
         let mut seen = self.seen.borrow_mut();
-        let (snapshot, files) = (&mut self.snapshot, self.files.as_deref());
         plan.into_iter()
             .map(|p| {
-                rescan::note_written(snapshot, files, &p.path, p.after.as_deref());
                 seen.insert(p.path.clone(), p.after.as_deref().map(digest));
                 Change { path: p.path, before: p.before, after: p.after }
             })
@@ -810,6 +892,11 @@ fn temporary_name(files: &dyn Files, t: &Twin) -> Result<String, CmdError> {
         }
     }
     Err(CmdError::new(ErrorCode::Io, "no free temporary name for the rename").with_detail("path", clipped(&t.new)))
+}
+
+/// `page.delete` with a `path` names the copy of a duplicated id to remove.
+fn removes_copy(id: &str, params: &Map<String, Value>) -> bool {
+    id == "page.delete" && params.contains_key("path")
 }
 
 fn id_error(e: GenError) -> CmdError {

@@ -14,7 +14,7 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::DiskFiles;
 use crate::journal::recover;
 use crate::lock::me;
-use crate::pages::{Tree, scan_source};
+use crate::pages::{CONFLICTED, Tree, scan_source};
 use crate::registry::Lifecycle;
 use crate::roots::{Roots, confine};
 use crate::session::Session;
@@ -170,7 +170,6 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
         "readOnly": reason.is_some(),
         "notice": notice,
         "format": manifest.format,
-        "conflicts": [],
         "staleLock": stale_lock,
     });
     if let Some(map) = result.as_object_mut() {
@@ -186,6 +185,10 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
         }
     }
     session.install(Some(Opened { workspace, writable }));
+    let conflicts = session.conflicted_paths();
+    if let Some(map) = result.as_object_mut() {
+        map.insert("conflicts".to_string(), json!(conflicts));
+    }
     Ok(result)
 }
 
@@ -210,7 +213,8 @@ pub(crate) fn notices_of(scan: Result<Tree, CmdError>) -> Vec<Value> {
         .pages
         .iter()
         .filter_map(|p| {
-            let reason = p.unreadable()?;
+            // A conflicted page is reported as a conflict, not as unreadable metadata.
+            let reason = p.unreadable().filter(|r| *r != CONFLICTED)?;
             let message = format!("The metadata of this page could not be read ({reason}): {}", p.path);
             Some(json!({ "code": "front_matter_unreadable", "message": message, "path": p.path }))
         })

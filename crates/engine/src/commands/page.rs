@@ -9,11 +9,12 @@ use notecraft_model::{Id, order, short_id, slug};
 use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
+use crate::conflicts;
 use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
-use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, case_folded, scan};
+use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, case_folded, conflict_ids, identify, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -131,7 +132,7 @@ fn usable_title(t: &str) -> bool {
     t.chars().count() <= TITLE_MAX && !t.chars().any(char::is_control)
 }
 
-pub(super) fn rev_of(bytes: &[u8]) -> String {
+pub(crate) fn rev_of(bytes: &[u8]) -> String {
     digest(bytes).chars().take(10).collect()
 }
 
@@ -185,9 +186,7 @@ pub(super) fn barred(ctx: &Ctx<'_>, page: &Page, names: &HashSet<String>) -> Opt
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
     let (text, bytes) = read_source(ctx, page)?;
     if frontmatter::has_conflict_markers(&text) {
-        return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
-            .with_detail("reason", "conflicted")
-            .with_detail("path", page.path.as_str()));
+        return Err(conflicts::has_markers(&page.path));
     }
     Ok((text, bytes))
 }
@@ -404,11 +403,6 @@ fn invalid_text(line: usize, what: &str) -> CmdError {
     CmdError::invalid(Some("text"), format!("text, line {line}: {what}; nothing was written")).with_detail("line", line as u64)
 }
 
-/// The line of the first conflict marker.
-fn marker_line(text: &str) -> usize {
-    text.lines().position(|l| l.starts_with("<<<<<<<")).map_or(1, |i| i + 1)
-}
-
 /// Checks the front matter of `text`, a new content of `page`, and returns how the page stands
 /// with it: `None` when the text carries its id, else what the first write has to add
 /// (file-format §4.1). A page that has an id of its own keeps it.
@@ -443,14 +437,18 @@ fn check_front_matter(tree: &Tree, page: &Page, text: &str) -> Result<(Id, Optio
     Err(invalid_text(line, "the id is not the id of this page"))
 }
 
-/// `page.setMarkdown`: the whole file is replaced (commands.md §3). Writing a file that holds
-/// conflict markers arrives with US-L1-13.
+/// `page.setMarkdown`: the whole file is replaced (commands.md §3). It is the only command that
+/// writes a file with conflict markers: while some remain the page stays conflicted; once none is
+/// left the text must parse and keep the id.
 fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&given, "page")?;
-    let page = tree.live(id, Some("page"))?;
-    let (old, bytes) = read_text(ctx, page)?;
+    let found = tree.one(id, Some("page"))?;
+    let (old, bytes) = read_source(ctx, found)?;
+    let was_marked = frontmatter::has_conflict_markers(&old);
+    // A conflicted page is repaired wherever it is, the trash included.
+    let page = if was_marked { found } else { tree.live(id, Some("page"))? };
     let current = rev_of(&bytes);
     let want = p.get("expectedRev").and_then(Value::as_str).unwrap_or("");
     if want != current {
@@ -460,19 +458,25 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
     let new = p.get("text").and_then(Value::as_str).unwrap_or("");
     if new == old {
-        return Ok(json!({ "page": id.to_string(), "rev": current, "conflicted": false }));
-    }
-    if frontmatter::has_conflict_markers(new) {
-        return Err(CmdError::new(ErrorCode::Unsupported, "a text with conflict markers cannot be saved yet; nothing was written")
-            .with_detail("reason", "conflicted")
-            .with_detail("line", marker_line(new) as u64));
+        return Ok(json!({ "page": id.to_string(), "rev": current, "conflicted": was_marked }));
     }
     if page.adopted == Some(Adopted::Folder)
         && let Some(error) = barred(ctx, page, &folded_names(ctx, page.folder())?)
     {
         return Err(error);
     }
+    if frontmatter::has_conflict_markers(new) {
+        ctx.write(&page.path, new.as_bytes());
+        let workspace_id = ctx.session().workspace().map(|w| w.manifest().id_text.clone());
+        let now = identify(new.as_bytes(), &page.path, workspace_id.as_deref()).map_or(id, |f| f.0);
+        return Ok(json!({ "page": now.to_string(), "rev": rev_of(new.as_bytes()), "conflicted": true }));
+    }
     let (new_id, adopted) = check_front_matter(&tree, page, new)?;
+    // A conflict on the `id` line is settled with one of the two ids, not a third.
+    let sides = if was_marked { conflict_ids(&old) } else { Vec::new() };
+    if sides.len() > 1 && (adopted.is_some() || !sides.contains(&new_id)) {
+        return Err(invalid_text(frontmatter::key_line(new, "id").unwrap_or(1), "the id must be one of the two the conflict holds"));
+    }
     let text = match adopted {
         None => new.to_string(),
         Some(kind) => {
@@ -593,7 +597,14 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
                 return Err(CmdError::new(ErrorCode::NotFound, format!("no page {id}")).with_detail("field", "page"));
             }
             // A folder without its page has no file: there is no copy to name.
-            *found.iter().find(|c| c.path == path && c.adopted != Some(Adopted::Folder)).ok_or_else(|| invalid("path", "not a copy of page"))?
+            let copy =
+                *found.iter().find(|c| c.path == path && c.adopted != Some(Adopted::Folder)).ok_or_else(|| invalid("path", "not a copy of page"))?;
+            // Of a duplicated id only that file goes: what lies below it may exist nowhere else.
+            if found.len() > 1 {
+                ctx.remove(&copy.path);
+                return Ok(json!({ "deleted": [id.to_string()], "removedAttachments": [] }));
+            }
+            copy
         }
         None => {
             let page = tree.one(id, Some("page"))?;

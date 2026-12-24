@@ -499,18 +499,69 @@ pub fn read_meta(text: &str) -> Result<Meta, FrontMatterError> {
     Ok(Meta { id: get("id"), title: get("title"), order: get("order"), icon: get("icon"), created: get("created"), trashed })
 }
 
-/// Whether the file holds Git conflict markers: a line starting `<<<<<<<` and, later, one
-/// starting `>>>>>>>` (file-format §11).
+/// Whether the file holds Git conflict markers: lines starting `<<<<<<<`, `=======` and
+/// `>>>>>>>`, in that order, wherever they are (file-format §11).
 pub fn has_conflict_markers(text: &str) -> bool {
-    let mut open = false;
-    for line in text.lines() {
+    let (mut open, mut split) = (false, false);
+    for line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
         if line.starts_with("<<<<<<<") {
             open = true;
-        } else if open && line.starts_with(">>>>>>>") {
+        } else if open && line.starts_with("=======") {
+            split = true;
+        } else if split && line.starts_with(">>>>>>>") {
             return true;
         }
     }
     false
+}
+
+/// The two versions a text with conflict markers holds: this copy's and the incoming one, each
+/// with the lines around the conflicts. The base part of a three-way conflict is in neither.
+pub fn conflict_sides(text: &str) -> (String, String) {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Part {
+        Ours,
+        Base,
+        Theirs,
+    }
+    let (mut ours, mut theirs) = (String::new(), String::new());
+    let mut open: Vec<Part> = Vec::new();
+    // How many of the open conflicts are in a part that is not this side's.
+    let (mut not_ours, mut not_theirs) = (0usize, 0usize);
+    let (bom, rest) = text.strip_prefix('\u{FEFF}').map_or(("", text), |r| ("\u{FEFF}", r));
+    ours.push_str(bom);
+    theirs.push_str(bom);
+    for line in rest.split_inclusive('\n') {
+        let top = open.last().copied();
+        if line.starts_with("<<<<<<<") {
+            open.push(Part::Ours);
+            not_theirs += 1;
+        } else if top == Some(Part::Ours) && line.starts_with("|||||||") {
+            if let Some(p) = open.last_mut() {
+                *p = Part::Base;
+            }
+            not_ours += 1;
+        } else if matches!(top, Some(Part::Ours | Part::Base)) && line.starts_with("=======") {
+            if let Some(p) = open.last_mut() {
+                *p = Part::Theirs;
+            }
+            if top == Some(Part::Ours) {
+                not_ours += 1;
+                not_theirs -= 1;
+            }
+        } else if top == Some(Part::Theirs) && line.starts_with(">>>>>>>") {
+            open.pop();
+            not_ours -= 1;
+        } else {
+            if not_ours == 0 {
+                ours.push_str(line);
+            }
+            if not_theirs == 0 {
+                theirs.push_str(line);
+            }
+        }
+    }
+    (ours, theirs)
 }
 
 /// The text of `value` as a YAML scalar: plain when that is safe, else double-quoted.

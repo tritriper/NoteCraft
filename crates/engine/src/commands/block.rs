@@ -479,10 +479,10 @@ fn locate(tree: &Tree, id: Id, write: bool) -> Result<Page, CmdError> {
 }
 
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
+    let (text, bytes) = read_text(ctx, &page)?;
     if write && matches!(page.adopted, Some(Adopted::Unreadable(_))) {
         return Err(unreadable(&page));
     }
-    let (text, bytes) = read_text(ctx, &page)?;
     let doc = Document::parse(&text);
     let blocks = contents(&doc);
     let dg = digest(&bytes);
@@ -566,6 +566,41 @@ fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
 
 // ---- page.get ----
 
+/// The most of one side or copy of a conflict that an error carries, in bytes.
+const SIDE_MAX: usize = 1 << 20;
+
+fn clip(text: &str) -> &str {
+    let mut end = text.len().min(SIDE_MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.get(..end).unwrap_or("")
+}
+
+/// The refusal of a page with markers, with both sides for the caller to read.
+fn with_sides(ctx: &Ctx<'_>, page: &Page, e: CmdError) -> CmdError {
+    if e.details.get("reason") != Some(&json!("conflicted")) {
+        return e;
+    }
+    let Ok((text, _)) = read_source(ctx, page) else { return e };
+    let (ours, theirs) = frontmatter::conflict_sides(&text);
+    e.with_detail("ours", clip(&ours)).with_detail("theirs", clip(&theirs))
+}
+
+/// The refusal of a duplicated id, with the text of the first two copies.
+fn with_copies(ctx: &Ctx<'_>, tree: &Tree, id: Id, e: CmdError) -> CmdError {
+    if e.details.get("reason") != Some(&json!("duplicate_id")) {
+        return e;
+    }
+    let copies: Vec<Value> = tree
+        .find(id)
+        .iter()
+        .take(2)
+        .filter_map(|p| read_source(ctx, p).ok().map(|(text, _)| json!({ "path": p.path, "markdown": clip(&text) })))
+        .collect();
+    e.with_detail("copies", Value::Array(copies))
+}
+
 fn type_name(kind: ListKind) -> &'static str {
     match kind {
         ListKind::Bulleted => "bulleted",
@@ -612,7 +647,7 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let r = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&r, "page")?;
-    let page = locate(&tree, id, false)?;
+    let page = locate(&tree, id, false).map_err(|e| with_copies(ctx, &tree, id, e))?;
     let parent = page.parent.and_then(|i| tree.pages.get(i)).map(|q| q.id.to_string());
     let mut out = json!({
         "page": page.id.to_string(),
@@ -637,7 +672,8 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         o.insert("markdown".to_string(), json!(text));
         return Ok(out);
     }
-    let open = open_page(ctx, page, false)?;
+    let conflicted = page.clone();
+    let open = open_page(ctx, page, false).map_err(|e| with_sides(ctx, &conflicted, e))?;
     o.insert("rev".to_string(), json!(rev_of(open.text.as_bytes())));
     let mut part = None;
     if wanted {
