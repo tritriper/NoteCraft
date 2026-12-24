@@ -670,6 +670,17 @@ fn a_command_that_drops_undo_steps_says_so() {
 }
 
 #[test]
+fn a_read_of_a_page_changed_outside_says_that_its_undo_steps_are_gone() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    w.ok("page.rename", json!({ "page": A, "title": "Two" }));
+    w.put(A_PATH, &page(A, "Outside", "a1", "a\n"));
+    assert!(cleared(&w.ok("page.get", json!({ "page": A }))));
+    assert_eq!(w.s.changes().iter().map(|r| r.actor.is_none()).collect::<Vec<_>>(), [false, true]);
+    assert_eq!(w.err("edit.undo", json!({})).code, ErrorCode::Disabled);
+    assert!(w.ok("page.setIcon", json!({ "page": A, "icon": "🎬" })).get("notices").is_none(), "said once");
+}
+
+#[test]
 fn a_file_created_or_deleted_outside_and_then_written_has_its_own_record() {
     let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
     w.put(B_PATH, &page(B, "Beta", "a2", "b\n"));

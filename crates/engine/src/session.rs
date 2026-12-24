@@ -10,6 +10,7 @@ use notecraft_store::{Actor, LockError, ReadOnlyReason, WriteLock, digest, is_re
 use serde_json::{Map, Value, json};
 
 use crate::blocks::{BlockTable, Coalesce, EditState, Selection, Typing};
+use crate::commands::page::rev_of;
 use crate::conflicts;
 use crate::ctx::{Ctx, Staged, no_workspace};
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -20,7 +21,7 @@ use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::pages::case_folded;
 use crate::registry::{Handler, Registry};
-use crate::rescan::{self, Seen, Snapshot};
+use crate::rescan::{self, Noticed, Seen, Snapshot};
 use crate::roots::{Roots, outside};
 use crate::search::{IndexStatus, SearchCache};
 use crate::workspace::{self, Opened};
@@ -291,6 +292,49 @@ impl Session {
         self.feed.records()
     }
 
+    /// What a command's read of `path` says that the session did not know: the file was changed,
+    /// added or removed outside.
+    pub(crate) fn changed_outside(&self, path: &str, bytes: Option<&[u8]>) -> Option<Noticed> {
+        if self.workspace.is_none() || !rescan::is_page_path(path) {
+            return None;
+        }
+        let rev = bytes.map(rev_of);
+        let changed = match self.snapshot.get(path) {
+            Some(known) => known.rev != rev,
+            None => rev.is_some() && self.scanned,
+        };
+        changed.then(|| {
+            let id = self.workspace_id();
+            let now = bytes.map(|b| Seen::of(None, path, Some(b), id.as_deref(), 0));
+            (path.to_string(), now)
+        })
+    }
+
+    /// An item read again from disk after an external change: it is recorded, and the undo steps
+    /// that touch it are dropped, with a notice (SPEC 5.0.2).
+    fn reloaded(&mut self, noticed: Vec<Noticed>) {
+        let mut external = Vec::new();
+        let mut paths = HashSet::new();
+        for (path, now) in noticed {
+            if !paths.insert(path.clone()) {
+                continue;
+            }
+            external.push((path.clone(), self.snapshot.get(&path).cloned(), now.clone()));
+            self.search.get_mut().touch(&path);
+            rescan::note_written(&mut self.snapshot, &path, now);
+        }
+        if external.is_empty() {
+            return;
+        }
+        let dropped = self.history.drop_touching(&paths);
+        let notices = self.undo_notices(&dropped, &self.snapshot);
+        self.dropped.extend(notices);
+        let created = external.iter().any(|(_, before, after)| before.is_none() && after.is_some());
+        let doubled = if created { rescan::duplicated(&self.snapshot) } else { HashSet::new() };
+        let at_ms = self.clock_ms();
+        self.feed.record(external, None, at_ms, &doubled);
+    }
+
     /// The page files as they are now; only those that changed since the session last saw them
     /// are read.
     pub(crate) fn current_view(&self) -> Result<Snapshot, CmdError> {
@@ -474,12 +518,18 @@ impl Session {
             let value = handler(&mut ctx, map)?;
             let copies = conflicts::guard(&ctx, id, copy_path(id, map))?;
             let extra = ctx.take_extra();
-            Ok::<_, CmdError>((value, extra, ctx.into_staged(), copies))
+            let noticed = ctx.take_noticed();
+            Ok::<_, CmdError>((value, extra, ctx.into_staged(), copies, noticed))
         }));
-        let (value, (typing, mid), staged, copies) = match outcome {
+        let (value, (typing, mid), staged, copies, noticed) = match outcome {
             Ok(r) => r?,
             Err(_) => return Err(CmdError::internal()),
         };
+        // A command that only reads has reloaded what changed outside. One that writes records it
+        // for the files it writes (`publish`); the next rescan finds the others.
+        if !spec.mutates {
+            self.reloaded(noticed);
+        }
         let changes = self.commit(id, actor, staged)?;
         let selection = (selected_before, self.edit.borrow().selection);
         let step = Step { command: id.to_string(), actor: actor.clone(), changes, selection, copies };

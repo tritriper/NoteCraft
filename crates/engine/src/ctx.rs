@@ -11,6 +11,7 @@ use crate::conflicts;
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{DirEntry, EntryKind};
 use crate::pages::Tree;
+use crate::rescan::Noticed;
 use crate::session::Session;
 
 /// A staged change: `Some(bytes)` writes, `None` removes.
@@ -26,11 +27,13 @@ pub struct Ctx<'a> {
     mid: Option<Staged>,
     /// The files whose id another file carries too, as the last scan of the command saw them.
     duplicated: RefCell<Option<HashSet<String>>>,
+    /// The files read that were not what the session last saw of them: changed outside.
+    noticed: RefCell<Vec<Noticed>>,
 }
 
 impl<'a> Ctx<'a> {
     pub(crate) fn new(session: &'a Session, actor: Actor) -> Ctx<'a> {
-        Ctx { session, actor, staged: Vec::new(), typing: None, mid: None, duplicated: RefCell::new(None) }
+        Ctx { session, actor, staged: Vec::new(), typing: None, mid: None, duplicated: RefCell::new(None), noticed: RefCell::new(Vec::new()) }
     }
 
     /// Marks the command's undo step as typing (it may join the previous typing step).
@@ -68,6 +71,9 @@ impl<'a> Ctx<'a> {
                 let bytes = f.read(path)?;
                 // What the commit's hash check compares against (ADR 0008 #4).
                 self.session.note_seen(path, bytes.as_deref());
+                if let Some(found) = self.session.changed_outside(path, bytes.as_deref()) {
+                    self.noticed.borrow_mut().push(found);
+                }
                 Ok(bytes)
             }
             None => Err(no_workspace()),
@@ -134,6 +140,10 @@ impl<'a> Ctx<'a> {
     /// Milliseconds since the Unix epoch now.
     pub fn now_ms(&self) -> Result<u64, CmdError> {
         SystemClock.now_ms().ok_or_else(|| CmdError::new(ErrorCode::Io, "no usable clock").with_detail("reason", "clock"))
+    }
+
+    pub(crate) fn take_noticed(&self) -> Vec<Noticed> {
+        std::mem::take(&mut *self.noticed.borrow_mut())
     }
 
     pub(crate) fn note_scanned(&self, tree: &Tree) {

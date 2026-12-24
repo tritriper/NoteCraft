@@ -385,12 +385,6 @@ impl NotecraftApp {
             Ok(value) => {
                 let notices = value.get("notices").and_then(Value::as_array);
                 self.notices += notices.map_or(0, Vec::len);
-                let cleared: Vec<&str> = notices
-                    .into_iter()
-                    .flatten()
-                    .filter(|n| n.get("code") == Some(&json!("undo_history_cleared")))
-                    .filter_map(|n| n.get("message").and_then(Value::as_str))
-                    .collect();
                 if mutates {
                     if block_edit {
                         self.reload_page();
@@ -410,14 +404,27 @@ impl NotecraftApp {
                     } else if !self.conflicts.is_empty() {
                         self.status = self.conflict_count();
                     }
-                    if !cleared.is_empty() {
-                        self.status = cleared.join(". ");
-                    }
+                    self.say_cleared(value);
                 }
             }
             Err(e) => self.status = say(e),
         }
         result
+    }
+
+    /// Says in the status line the undo history that a result reports as cleared.
+    pub(crate) fn say_cleared(&mut self, result: &Value) {
+        let cleared: Vec<&str> = result
+            .get("notices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|n| n.get("code") == Some(&json!("undo_history_cleared")))
+            .filter_map(|n| n.get("message").and_then(Value::as_str))
+            .collect();
+        if !cleared.is_empty() {
+            self.status = cleared.join(". ");
+        }
     }
 
     /// Reloads the workspace's name, the page tree, the open page and the trash.

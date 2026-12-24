@@ -73,6 +73,9 @@ impl Seen {
     }
 }
 
+/// A file that a command found changed outside: its path and what is there now.
+pub(crate) type Noticed = (String, Option<Seen>);
+
 /// Page files by workspace-relative path.
 pub(crate) type Snapshot = BTreeMap<String, Seen>;
 

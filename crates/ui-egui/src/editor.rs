@@ -803,7 +803,11 @@ impl NotecraftApp {
             return Body::Missing(tr("The page text cannot be shown yet: reading a page arrives with a later version.").to_owned());
         }
         match self.session.run("page.get", &json!({ "page": id, "format": "blocks" }), &Actor::app()) {
-            Ok(v) => Body::Blocks(Block::list(&v)),
+            Ok(v) => {
+                // Read again after a change outside: what that cost is said.
+                self.say_cleared(&v);
+                Body::Blocks(Block::list(&v))
+            }
             Err(e) => match e.details.get("reason").and_then(Value::as_str) {
                 Some("duplicate_id") => Body::Conflicted(Conflicted::duplicate(&e.details)),
                 Some("conflicted") => {
