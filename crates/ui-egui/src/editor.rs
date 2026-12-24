@@ -143,6 +143,7 @@ pub(crate) struct EditorState {
     pub(crate) picker: Option<Picker>,
     /// How the texts drawn are styled.
     styles: RefCell<Styles>,
+    pub(crate) colours: RefCell<crate::highlight::Cache>,
     /// The toggles that are closed: a view state, not saved.
     pub(crate) collapsed: HashSet<String>,
     /// Which blocks of the page are inside a closed toggle.
@@ -1222,6 +1223,7 @@ impl NotecraftApp {
         }
         let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b.to_vec())) else { return };
         self.editor.styles.get_mut().next_frame();
+        self.editor.colours.get_mut().next_frame();
         let m = self.metrics;
         let editable = self.can_edit();
         let caret = self.caret();
@@ -1317,6 +1319,7 @@ impl NotecraftApp {
             let moved = caret != self.editor.seen;
             let text = block.filter(|_| !raw && !code && !divider);
             let drawn = text.map(|_| galley.clone());
+            let galley = crate::highlight::coloured(self, ui, block, rect, galley);
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
             if let Some(bold) = bold {
                 ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);

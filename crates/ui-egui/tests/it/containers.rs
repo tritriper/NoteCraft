@@ -4,7 +4,7 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
-use crate::editor::Page;
+use crate::editor::{Page, blocks};
 use crate::shell::press;
 
 /// Ctrl: the test window says it runs on Linux on every machine.
@@ -103,6 +103,41 @@ fn at_l1_05_b_the_language_is_picked_by_keyboard() {
     assert!(p.h.query_by_label("Python").is_none());
     assert_eq!(focused(&p), "x");
     assert_eq!(p.body(), "intro\n\n```rust\nx\n```\n");
+}
+
+/// The colour each character of the drawn text `code` is painted in.
+fn painted(p: &Page, code: &str) -> Vec<egui::Color32> {
+    fn find<'a>(shape: &'a egui::Shape, code: &str) -> Option<&'a egui::epaint::TextShape> {
+        match shape {
+            egui::Shape::Text(t) if t.galley.job.text == code => Some(t),
+            egui::Shape::Vec(all) => all.iter().find_map(|s| find(s, code)),
+            _ => None,
+        }
+    }
+    let drawn = p.h.output().shapes.iter().find_map(|s| find(&s.shape, code)).expect("the code is drawn");
+    let sections = &drawn.galley.job.sections;
+    code.char_indices()
+        .map(|(i, _)| sections.iter().find(|s| s.byte_range.start.0 <= i && i < s.byte_range.end.0).expect("a section").format.color)
+        .collect()
+}
+
+#[test]
+fn at_l1_05_b_once_rust_is_picked_its_keywords_are_drawn_in_another_colour_than_its_names() {
+    let code = "let a = \"b\"; // c";
+    let mut p = Page::new("colours", &format!("intro\n\n```\n{code}\n```\n"));
+    let plain = painted(&p, code);
+    assert!(plain.iter().all(|c| *c == plain[0]), "plain text has one colour");
+    let size = blocks(&p.h)[1].rect.size();
+    walk(&mut p, 1);
+    press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
+    p.key(Key::Tab);
+    p.key(Key::Enter);
+    assert_eq!(p.body(), format!("intro\n\n```rust\n{code}\n```\n"));
+    let drawn = painted(&p, code);
+    let (keyword, name, string, comment) = (drawn[0], drawn[4], drawn[8], drawn[13]);
+    assert_eq!(name, plain[0], "a name keeps the colour of text");
+    assert!(keyword != name && string != name && comment != name && keyword != string, "{drawn:?}");
+    assert_eq!(blocks(&p.h)[1].rect.size(), size, "only the colour changes");
 }
 
 #[test]
