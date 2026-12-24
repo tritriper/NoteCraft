@@ -9,5 +9,6 @@ pub(crate) mod page;
 mod page_blocks;
 pub(crate) mod search;
 pub(crate) mod section;
+pub(crate) mod table;
 pub(crate) mod tree;
 pub(crate) mod workspace;

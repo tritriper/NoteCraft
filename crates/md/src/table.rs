@@ -345,14 +345,6 @@ impl Table {
         }
     }
 
-    /// Gives every line `\n` as its ending: two tables that differ in line endings only are then
-    /// equal.
-    pub fn unix_endings(&mut self) {
-        for row in [&mut self.head, &mut self.rule].into_iter().chain(self.body.iter_mut()) {
-            row.end = "\n".to_string();
-        }
-    }
-
     fn lines(&self) -> impl Iterator<Item = &Row> {
         [&self.head, &self.rule].into_iter().chain(&self.body)
     }

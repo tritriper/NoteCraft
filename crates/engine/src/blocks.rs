@@ -91,6 +91,9 @@ pub struct Selection {
     pub block: Id,
     pub from: usize,
     pub to: usize,
+    /// In a table block, the row (the header is 0) and column of the cell that `from` and `to`
+    /// are in.
+    pub cell: Option<(usize, usize)>,
 }
 
 /// The typing step that may still take more typing (SPEC 5.0.2).
