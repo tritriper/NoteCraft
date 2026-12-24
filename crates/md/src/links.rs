@@ -348,54 +348,55 @@ pub struct Retitled {
     pub skipped: usize,
 }
 
-/// `words` as Markdown inside the brackets of a link.
-fn link_words(words: &str) -> Option<String> {
-    let written = crate::write(&[crate::Piece { text: words.to_string(), marks: crate::Marks::NONE, link: None }]).ok()?;
-    let mut out = String::with_capacity(written.len());
-    let mut escaped = false;
-    for (i, c) in written.chars().enumerate() {
-        // `|` would end a table cell, `[^` begins a footnote, brackets end the words.
-        if !escaped && (matches!(c, '|' | '[' | ']') || (i == 0 && c == '^')) {
+/// `words` as Markdown inside the brackets of a link, with the punctuation of `special` escaped,
+/// and always what would end a table cell or begin a footnote.
+fn link_words(words: &str, special: &str) -> String {
+    let mut out = String::with_capacity(words.len());
+    for (i, c) in words.chars().enumerate() {
+        if c == '|' || (i == 0 && c == '^') || special.contains(c) {
             out.push('\\');
         }
-        escaped = !escaped && c == '\\';
         out.push(c);
     }
-    Some(out)
+    out
 }
 
 /// Writes `new` as the words of every link for which `wanted` says so. Only the bytes of those
 /// words change; marks around all of them stay. The result is read back: the links must lead where
-/// they led and say `new`, else nothing is changed and they are counted as skipped.
+/// they led and say `new`. The words are written as they are when that reads back, else escaped;
+/// when neither does, nothing is changed and the links are counted as skipped.
 pub fn retitle_links(text: &str, max_links: usize, new: &str, wanted: &mut dyn FnMut(&TextLink) -> bool) -> Result<Retitled, TooManyLinks> {
     let links = text_links(text, max_links)?;
     let chosen: Vec<bool> = links.iter().map(wanted).collect();
     let total = chosen.iter().filter(|c| **c).count();
-    let unchanged = Retitled { text: None, skipped: total };
-    let written = if total == 0 { None } else { link_words(new) };
-    let Some(written) = written else { return Ok(unchanged) };
-    let mut out = String::with_capacity(text.len());
-    let mut from = 0usize;
-    let mut skipped = 0usize;
-    for (link, _) in links.iter().zip(&chosen).filter(|(_, c)| **c) {
-        match &link.words {
-            Some(words) if words.start >= from => {
-                out.push_str(text.get(from..words.start).unwrap_or(""));
-                out.push_str(&written);
-                from = words.end;
+    for special in ["", "\\`*_~[]<>&"] {
+        if total == 0 {
+            break;
+        }
+        let written = link_words(new, special);
+        let mut out = String::with_capacity(text.len());
+        let mut from = 0usize;
+        let mut skipped = 0usize;
+        for (link, _) in links.iter().zip(&chosen).filter(|(_, c)| **c) {
+            match &link.words {
+                Some(words) if words.start >= from => {
+                    out.push_str(text.get(from..words.start).unwrap_or(""));
+                    out.push_str(&written);
+                    from = words.end;
+                }
+                _ => skipped += 1,
             }
-            _ => skipped += 1,
+        }
+        out.push_str(text.get(from..).unwrap_or(""));
+        let after = text_links(&out, max_links)?;
+        let reads = after.len() == links.len()
+            && links.iter().zip(&after).zip(&chosen).all(|((was, is), c)| {
+                let words = if *c && was.words.is_some() { Some(new) } else { was.text.as_deref() };
+                was.dest == is.dest && is.text.as_deref() == words
+            });
+        if reads {
+            return Ok(Retitled { text: (out != text).then_some(out), skipped });
         }
     }
-    out.push_str(text.get(from..).unwrap_or(""));
-    let after = text_links(&out, max_links)?;
-    let reads = after.len() == links.len()
-        && links.iter().zip(&after).zip(&chosen).all(|((was, is), c)| {
-            let words = if *c && was.words.is_some() { Some(new) } else { was.text.as_deref() };
-            was.dest == is.dest && is.text.as_deref() == words
-        });
-    if !reads {
-        return Ok(unchanged);
-    }
-    Ok(Retitled { text: (out != text).then_some(out), skipped })
+    Ok(Retitled { text: None, skipped: total })
 }
