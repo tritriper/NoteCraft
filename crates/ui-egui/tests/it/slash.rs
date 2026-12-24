@@ -488,3 +488,16 @@ fn hostile_text_around_and_after_the_slash_never_fails() {
         assert!(!p.body().is_empty());
     }
 }
+
+/// An item is nested when it is under an item, not when it is in a quote.
+#[test]
+fn an_empty_item_in_a_quote_is_turned_into_the_chosen_block() {
+    let mut p = Page::new("slash-quote-item", "> q\n>\n> - a\n");
+    at_end_of(&mut p, 0);
+    p.key(Key::Enter);
+    typed(&mut p, "/code");
+    p.key(Key::Enter);
+    typed(&mut p, "Z");
+    let made: Vec<String> = kinds(&mut p).into_iter().map(|k| k.0).collect();
+    assert_eq!(made, ["quote", "bulleted", "code"], "{:?}", p.body());
+}
