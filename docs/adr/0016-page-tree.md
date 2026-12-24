@@ -58,3 +58,7 @@ and drop and the keyboard (AT-L1-02-d) need the application shell and land with 
 - **Row 5 (no room).** When the neighbours are too long and close for a key, the smallest run of siblings around the place (up to 64) gets new keys, instead of refusing after trying one.
 - **Merges.** Two clones that insert between the same neighbours compute the same key in two different files: no conflict, and the tie is ordered by id on both. Nothing is rewritten until one of them, or a page between them, is moved.
 
+## Amendment (spec gate-2.13, AT-L1-19-c)
+
+- **`page.create` with `after`** places the page exactly after the one named with the same `model::order::place` as `page.move` and `page.duplicate`, rewrites the neighbours that need keys and returns `updatedOrder` (absent when empty). This replaces "between `after` and the next greater key" of ADR 0014 row 4, and the refusal when `after` has no usable key.
+- **The search for room** tries every run up to 64 neighbours, then runs reaching back, forward or both ways from the place, doubling and then halving, up to all siblings.

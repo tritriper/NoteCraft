@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use super::page::{
     barred, depth_check, file_bytes, folded_names, folders_of_file, id_param, invalid, keyed_text, read_text, required_id, resolved, rev_of,
-    stage_key, unreadable, unsupported_order,
+    stage_rewrites, unreadable, unsupported_order,
 };
 use crate::ctx::Ctx;
 use crate::emoji;
@@ -583,13 +583,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Neighbours that had to get a key of their own.
-    let mut updated_order: Vec<String> = Vec::new();
-    for (i, key) in &placed.rewrites {
-        let Some(sibling) = siblings.get(*i) else { continue };
-        let (text, _) = read_text(ctx, sibling)?;
-        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
-        updated_order.push(sibling.id.to_string());
-    }
+    let updated_order = stage_rewrites(ctx, &siblings, &placed.rewrites)?;
     updated_links.dedup();
     let mut result =
         json!({ "page": id.to_string(), "rev": root_rev, "path": new_path, "updatedLinks": updated_links, "updatedOrder": updated_order });

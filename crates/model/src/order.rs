@@ -138,9 +138,10 @@ pub fn after_all<'a>(keys: impl IntoIterator<Item = &'a str>) -> Option<String> 
     between(last, None)
 }
 
-/// The most neighbours rewritten to make room between long keys: more than the keys that can sit
-/// side by side at the length limit.
-const MAX_WINDOW: usize = 64;
+/// Up to this many neighbours, every run around the place is tried, so the fewest are rewritten.
+/// A run of keys with no room between them can be longer (at the length limit, or one key shared
+/// by many): [`place`] then widens its search up to every sibling.
+const EXACT_WINDOW: usize = 64;
 
 /// Where a moved page goes among its siblings: its own key, and the keys of the siblings that had
 /// to be rewritten so that it can sit there (indices into the list given to [`place`]).
@@ -231,20 +232,41 @@ pub fn place(siblings: &[Option<&str>], at: usize) -> Option<Placement> {
             }
         }
     }
-    // Long neighbours leave no room within the key limit: give keys of their own to the smallest
-    // run of siblings around the place that makes some, those before it first.
-    for count in 1..=MAX_WINDOW {
-        for before in (0..=count).rev() {
-            let Some(first) = at.checked_sub(before) else { continue };
-            let end = first + count;
-            if end > siblings.len() {
-                continue;
-            }
-            let mut keys = Vec::new();
-            if spread(first.checked_sub(1).and_then(key), key(end), count + 1, &mut keys).is_some() {
-                return finish(keys, first, before);
+    // Long or equal neighbours leave no room within the key limit: give keys of their own to the
+    // smallest run of siblings around the place that makes some, those before it first.
+    let window = |count: usize, before: usize| {
+        let first = at.checked_sub(before)?;
+        let end = first.checked_add(count).filter(|&end| end <= siblings.len())?;
+        let mut keys = Vec::new();
+        spread(first.checked_sub(1).and_then(key), key(end), count + 1, &mut keys)?;
+        finish(keys, first, before)
+    };
+    let all = siblings.len();
+    if let Some(found) = (1..=all.min(EXACT_WINDOW)).find_map(|count| (0..=count).rev().find_map(|before| window(count, before))) {
+        return Some(found);
+    }
+    // Further out, trying every run costs too much: only those that reach back, forward or both
+    // ways from the place, first doubling until one has room, then halving down to the smallest.
+    // The whole list, which has no bound on either side, is the last one.
+    let around = |count: usize| {
+        let lowest = count.saturating_sub(all - at);
+        [at.min(count), lowest, (count / 2).clamp(lowest, at.min(count))].into_iter().find_map(|before| window(count, before))
+    };
+    let (mut none, mut count) = (all.min(EXACT_WINDOW), EXACT_WINDOW);
+    while none < all {
+        count = count.saturating_mul(2).min(all);
+        let Some(mut found) = around(count) else {
+            none = count;
+            continue;
+        };
+        while count - none > 1 {
+            let mid = none + (count - none) / 2;
+            match around(mid) {
+                Some(smaller) => (found, count) = (smaller, mid),
+                None => none = mid,
             }
         }
+        return Some(found);
     }
     None
 }
@@ -294,5 +316,26 @@ mod tests {
     fn keys_compare_by_code_point_in_the_alphabet_order() {
         let sorted: Vec<char> = DIGITS.iter().map(|&b| char::from(b)).collect();
         assert!(sorted.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn room_is_found_further_than_the_window_tried_one_by_one() {
+        // Every key that fits after `head`, in order, the shorter ones included: no room inside.
+        let head = "a".repeat(MAX_KEY_CHARS - 2);
+        let digits: Vec<char> = DIGITS[1..].iter().map(|&d| char::from(d)).collect();
+        let keys: Vec<String> = digits[..5]
+            .iter()
+            .flat_map(|&a| std::iter::once(format!("{head}{a}")).chain(digits.iter().map(|b| format!("{head}{a}{b}"))).collect::<Vec<_>>())
+            .collect();
+        let siblings: Vec<Option<&str>> = keys.iter().map(|k| Some(k.as_str())).collect();
+        let at = 100;
+        let placed = place(&siblings, at).unwrap();
+        assert!(placed.rewrites.len() > EXACT_WINDOW && placed.rewrites.len() < keys.len(), "{}", placed.rewrites.len());
+        let mut after: Vec<String> = keys.clone();
+        for (i, k) in &placed.rewrites {
+            after[*i] = k.clone();
+        }
+        after.insert(at, placed.key);
+        assert!(after.windows(2).all(|w| w[0] < w[1] && is_usable(&w[1])));
     }
 }

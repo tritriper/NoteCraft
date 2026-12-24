@@ -9,6 +9,7 @@ use notecraft_model::{Id, order, short_id, slug};
 use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
+use super::tree::OPS_MAX;
 use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -276,6 +277,19 @@ pub(super) fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, v
     Ok(rev_of(new.as_bytes()))
 }
 
+/// Stages the keys of the neighbours that had to get one of their own (`rewrites`, by place in
+/// `siblings`) and returns their ids: the `updatedOrder` of a result.
+pub(super) fn stage_rewrites(ctx: &mut Ctx<'_>, siblings: &[&Page], rewrites: &[(usize, String)]) -> Result<Vec<String>, CmdError> {
+    let mut updated = Vec::with_capacity(rewrites.len());
+    for (i, key) in rewrites {
+        let Some(sibling) = siblings.get(*i) else { continue };
+        let (text, _) = read_text(ctx, sibling)?;
+        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
+        updated.push(sibling.id.to_string());
+    }
+    Ok(updated)
+}
+
 /// The `icon` parameter as it is written, when one is given.
 fn icon_param(p: &Map<String, Value>) -> Result<Option<String>, CmdError> {
     p.get("icon").and_then(Value::as_str).map(|i| emoji::as_icon(i).ok_or_else(|| invalid("icon", NOT_AN_EMOJI))).transpose()
@@ -305,14 +319,27 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     // The new file sits in `dir`: one folder per `/` below `pages`.
     depth_check(dir.matches('/').count(), "parent")?;
-    let siblings = tree.in_folder(&dir);
+    // The siblings that may get a key of their own to make room, and which ones do.
+    let mut siblings: Vec<&Page> = Vec::new();
+    let mut rewrites: Vec<(usize, String)> = Vec::new();
     let key = match after {
         Some(af) => {
-            let a = af.meta.order.as_deref().filter(|k| order::is_usable(k)).ok_or_else(unsupported_order)?;
-            let next = siblings.iter().filter_map(|s| s.meta.order.as_deref()).filter(|k| order::is_usable(k) && *k > a).min();
-            order::between(Some(a), next).ok_or_else(unsupported_order)?
+            // Exactly after the one named, as `page.move` places (file-format §4.3).
+            let names = folded_names(ctx, &dir)?;
+            if let Some(error) = barred(af, &names) {
+                return Err(error);
+            }
+            siblings = tree.shown_in(&dir).into_iter().filter(|s| barred(s, &names).is_none()).collect();
+            let at = siblings.iter().position(|s| s.path == af.path).map(|i| i + 1).ok_or_else(CmdError::internal)?;
+            let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
+            let placed = order::place(&keys, at).ok_or_else(unsupported_order)?;
+            rewrites = placed.rewrites;
+            if rewrites.len() >= OPS_MAX {
+                return Err(CmdError::new(ErrorCode::Io, "too many files for one transaction").with_detail("reason", "too_many_files"));
+            }
+            placed.key
         }
-        None => order::after_all(siblings.iter().filter_map(|s| s.meta.order.as_deref())).ok_or_else(unsupported_order)?,
+        None => order::after_all(tree.in_folder(&dir).iter().filter_map(|s| s.meta.order.as_deref())).ok_or_else(unsupported_order)?,
     };
     let id = ctx.new_id()?;
     let short = short_id(id, &|s| tree.tokens.contains(s));
@@ -324,7 +351,13 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         Meta { id: Some(id.to_string()), title: Some(title), order: Some(key), icon, created: Some(timestamp(id.timestamp_ms())?), trashed: None };
     let text = frontmatter::new_page(&meta, body);
     ctx.write(&path, text.as_bytes());
+    let updated_order = stage_rewrites(ctx, &siblings, &rewrites)?;
     let mut result = json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path });
+    if !updated_order.is_empty()
+        && let Some(o) = result.as_object_mut()
+    {
+        o.insert("updatedOrder".to_string(), json!(updated_order));
+    }
     if dropped && let Some(o) = result.as_object_mut() {
         let message = if icon_dropped {
             "The front matter in the Markdown was not kept, except its title; its icon is not one emoji and was not kept, and the parameters you gave win"

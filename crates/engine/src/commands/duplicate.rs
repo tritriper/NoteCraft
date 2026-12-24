@@ -13,7 +13,7 @@ use notecraft_model::{Id, order, short_id, slug};
 use serde_json::{Map, Value, json};
 
 use super::page::{
-    barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_key, timestamp, unreadable,
+    barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_rewrites, timestamp, unreadable,
     unsupported_order,
 };
 use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, Resolver, files_below, rewritable, rewrite_copy};
@@ -237,13 +237,7 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Neighbours that had to get a key of their own.
-    let mut updated_order: Vec<String> = Vec::new();
-    for (i, key) in &placed.rewrites {
-        let Some(sibling) = siblings.get(*i) else { continue };
-        let (text, _) = read_text(ctx, sibling)?;
-        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
-        updated_order.push(sibling.id.to_string());
-    }
+    let updated_order = stage_rewrites(ctx, &siblings, &placed.rewrites)?;
 
     let mut result = json!({ "page": created.first(), "rev": root_rev, "path": paths.first(), "created": created });
     if let Some(o) = result.as_object_mut() {

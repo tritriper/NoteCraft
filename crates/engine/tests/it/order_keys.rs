@@ -267,6 +267,50 @@ fn at_l1_19_b_a_move_into_a_place_with_long_keys_rewrites_only_the_moved_page() 
     }
 }
 
+// ---- AT-L1-19-c ----
+
+#[test]
+fn at_l1_19_c_create_after_a_page_that_shares_its_key_lands_exactly_there() {
+    let (mut a, _, [first, x, y, last]) = tied();
+    let before = a.files();
+    let r = a.ok("page.create", json!({ "title": "Between", "after": x }));
+    let new = r["page"].as_str().unwrap().to_string();
+    assert_eq!(a.list(), [first, x.clone(), new.clone(), y.clone(), last]);
+    let updated: Vec<String> = r["updatedOrder"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert!(!updated.is_empty() && updated.iter().all(|i| *i == x || *i == y), "{r}");
+    // The new file and the neighbours named, nothing else.
+    let after = a.files();
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(before.iter().filter(|(p, t)| after.get(*p) != Some(t)).count(), updated.len());
+    a.ok("edit.undo", json!({}));
+    assert_eq!(a.files(), before, "one step");
+}
+
+#[test]
+fn at_l1_19_c_create_after_a_page_without_a_key_gives_keys_and_says_so() {
+    let mut w = W::new();
+    for (i, title) in ["A", "B", "C"].into_iter().enumerate() {
+        w.put(&format!("pages/k{i}-kkkkkkk{i}.md"), &format!("---\nid: 01JDX3Q5A0Z9V8K3F9KKKKKKK{i}\ntitle: {title}\n---\n"));
+    }
+    let ids = w.list();
+    let r = w.ok("page.create", json!({ "title": "New", "after": ids[1] }));
+    let new = r["page"].as_str().unwrap().to_string();
+    assert_eq!(w.list(), [ids[0].clone(), ids[1].clone(), new, ids[2].clone()]);
+    assert_eq!(r["updatedOrder"], json!([ids[0], ids[1]]));
+}
+
+/// file-format §4.3: equal keys are ordered by id, not by file name.
+#[test]
+fn equal_keys_are_ordered_by_id_when_the_file_names_sort_the_other_way() {
+    let mut w = W::new();
+    let (low, high) = ("01JDX3Q5A0Z9V8K3F9NNNNNNN1", "01JDX3Q5A0Z9V8K3F9NNNNNNN2");
+    w.put("pages/a-nnnnnnn2.md", &format!("---\nid: {high}\ntitle: A\norder: m\n---\n"));
+    w.put("pages/z-nnnnnnn1.md", &format!("---\nid: {low}\ntitle: Z\norder: m\n---\n"));
+    assert_eq!(w.list(), [low, high]);
+    let r = w.ok("page.create", json!({ "title": "Mid", "after": low }));
+    assert_eq!(w.list(), [low, r["page"].as_str().unwrap(), high]);
+}
+
 // ---- hostile ----
 
 #[test]
