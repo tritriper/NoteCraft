@@ -38,6 +38,13 @@ pub(crate) fn lines(body: &str) -> Vec<Line> {
     out
 }
 
+/// One line of Markdown as a reader sees it, without block markers, markup or link targets.
+pub fn plain_line(line: &str) -> String {
+    let mut out = String::new();
+    append(&mut out, &inline(unmarked(line)));
+    out
+}
+
 /// Adds `part` to `text` with single spaces.
 fn append(text: &mut String, part: &str) {
     for word in part.split_whitespace() {

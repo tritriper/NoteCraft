@@ -406,9 +406,19 @@ fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let page = tree.live(id, Some("page"))?;
     let (text, current) = read_expected(ctx, page, p)?;
     let same = frontmatter::read_meta(&text).ok().and_then(|m| m.title).is_some_and(|t| t == title);
-    let rev = if same { current } else { stage_key(ctx, page, &text, "title", Some(&frontmatter::scalar(&title)))? };
-    // No page mentions another until the link index exists (US-L1-09).
-    Ok(json!({ "page": id.to_string(), "rev": rev, "updatedMentions": [] }))
+    if same {
+        return Ok(json!({ "page": id.to_string(), "rev": current, "updatedMentions": [] }));
+    }
+    let mentions = super::link::retitle_mentions(ctx, &tree, page, &text, &title)?;
+    let text = mentions.own.as_deref().unwrap_or(&text);
+    let rev = stage_key(ctx, page, text, "title", Some(&frontmatter::scalar(&title)))?;
+    let mut result = json!({ "page": id.to_string(), "rev": rev, "updatedMentions": mentions.updated });
+    if !mentions.notices.is_empty()
+        && let Some(o) = result.as_object_mut()
+    {
+        o.insert("notices".to_string(), Value::Array(mentions.notices));
+    }
+    Ok(result)
 }
 
 fn invalid_text(line: usize, what: &str) -> CmdError {

@@ -7,19 +7,21 @@
 //! after one's own change. Files changed outside are marked by `Session::mark_search_stale`, the
 //! hook of the reload (`workspace.rescan`, US-L1-17).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use notecraft_md::frontmatter;
+use notecraft_md::links::text_links;
 use notecraft_model::Id;
-use notecraft_search::{Doc, Index, Options, Query};
+use notecraft_search::{Doc, Index, Options, Query, plain_line};
 use serde_json::{Value, json};
 
 use crate::ctx::{Ctx, no_workspace};
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{DirEntry, DiskFiles, Files};
+use crate::linkpath::{self, Named, Resolver};
 use crate::pages::{ROOT, Source, scan_source, strip_md};
 use crate::session::Session;
 
@@ -32,6 +34,52 @@ struct Info {
     id: Id,
     title: String,
     trashed: bool,
+    adopted: bool,
+    links: Vec<Out>,
+}
+
+/// One link of a page to a Markdown file of the workspace: the path as the link names it (a stale
+/// one included) and the line it is in, as a reader sees it.
+struct Out {
+    target: String,
+    snippet: String,
+}
+
+/// The most links of one page the graph holds, and how much of a line a snippet looks at.
+const LINKS_MAX: usize = 100_000;
+const SNIPPET_BEFORE: usize = 80;
+const SNIPPET_AFTER: usize = 200;
+
+/// The line around byte `at` of `body`, as far as a snippet looks.
+fn snippet(body: &str, at: usize) -> String {
+    let mut from = at.saturating_sub(SNIPPET_BEFORE);
+    while !body.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut to = at.saturating_add(SNIPPET_AFTER).min(body.len());
+    while !body.is_char_boundary(to) {
+        to += 1;
+    }
+    let before = body.get(from..at).unwrap_or("");
+    let start = before.rfind('\n').map_or(from, |i| from + i + 1);
+    let end = body.get(at..to).and_then(|after| after.find('\n')).map_or(to, |i| at + i);
+    plain_line(body.get(start..end).unwrap_or(""))
+}
+
+/// The links of the page at `path`, one for each file they name. A page with more links than the
+/// graph holds counts none.
+fn outgoing(path: &str, body: &str) -> Vec<Out> {
+    let folder = linkpath::folder_of(path);
+    let mut seen = HashSet::new();
+    text_links(body, LINKS_MAX)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|link| {
+            let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
+            strip_md(&named)?;
+            seen.insert(named.clone()).then(|| Out { snippet: snippet(body, link.at), target: named })
+        })
+        .collect()
 }
 
 /// The index and what the engine knows of each indexed file, by workspace-relative path.
@@ -84,12 +132,18 @@ impl SearchState {
         let Ok(Some(bytes)) = src.head(path, FILE_MAX) else { return };
         let head = Bytes(&bytes);
         let Some(page) = crate::pages::read_page(&head, path, workspace_id) else { return };
-        let (id, meta, _) = page;
+        let (id, meta, adopted) = page;
         let text = String::from_utf8_lossy(&bytes);
         let (_, body) = frontmatter::split_front_matter(&text);
         let title = meta.title.clone().unwrap_or_default();
         self.index.upsert(path, Doc { title: &title, body, modified });
-        let info = Info { id, title, trashed: meta.trashed.as_deref().is_some_and(frontmatter::is_trashed_value) };
+        let info = Info {
+            id,
+            title,
+            trashed: meta.trashed.as_deref().is_some_and(frontmatter::is_trashed_value),
+            adopted: adopted.is_some(),
+            links: outgoing(path, body),
+        };
         self.pages.insert(path.to_owned(), info);
         if let Some(dir) = strip_md(path) {
             self.by_dir.insert(dir.to_owned(), path.to_owned());
@@ -118,6 +172,49 @@ impl SearchState {
         for path in std::mem::take(&mut self.dirty) {
             self.load(src, &path, workspace_id, files.modified(&path).unwrap_or(0));
         }
+    }
+
+    /// The indexed pages as links name them.
+    pub(crate) fn resolver(&self) -> Resolver<'_, &str> {
+        let mut resolver = Resolver::new();
+        for (path, info) in &self.pages {
+            resolver.add(path, info.id, info.adopted, path.as_str());
+        }
+        resolver
+    }
+
+    /// The ids of the indexed pages.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = Id> + '_ {
+        self.pages.values().map(|i| i.id)
+    }
+
+    /// The pages with a link that leads to one of `targets`, as (path, snippet of the first such
+    /// link), in no order. A link of a page to itself is left out.
+    pub(crate) fn linking_to(&self, targets: &HashSet<&str>) -> Vec<(&str, &str)> {
+        let resolver = self.resolver();
+        self.pages
+            .iter()
+            .filter(|(path, _)| !targets.contains(path.as_str()))
+            .filter_map(|(path, info)| {
+                let link = info.links.iter().find(|l| match resolver.find(&l.target) {
+                    Named::Item(found) => targets.contains(found),
+                    // A folder without its page has no file, and is linked to by the path it would have.
+                    Named::Unknown => targets.contains(l.target.as_str()),
+                    Named::Ambiguous => false,
+                })?;
+                Some((path.as_str(), link.snippet.as_str()))
+            })
+            .collect()
+    }
+
+    /// The paths of the files that carry `id`.
+    pub(crate) fn paths_of(&self, id: Id) -> HashSet<&str> {
+        self.pages.iter().filter(|(_, i)| i.id == id).map(|(p, _)| p.as_str()).collect()
+    }
+
+    /// The id and title of the page at `path`, and whether it is in the trash.
+    pub(crate) fn page(&self, path: &str) -> Option<(Id, &str, bool)> {
+        self.pages.get(path).map(|i| (i.id, i.title.as_str(), self.hidden(path)))
     }
 
     /// The pages above `path`, nearest first.
@@ -254,14 +351,14 @@ fn workspace_id(session: &Session) -> Option<String> {
     session.workspace().map(|w| w.manifest().id_text.clone())
 }
 
-/// The results of `search.query`, building or refreshing the session's index first. A build in the
+/// Gives the session's index, built or brought up to date first, to `read`. A build in the
 /// background is waited for.
-pub(crate) fn query(ctx: &Ctx<'_>, query: &Query, options: Options, include_trashed: bool) -> Result<Vec<Value>, CmdError> {
+pub(crate) fn with_state<R>(ctx: &Ctx<'_>, read: impl FnOnce(&SearchState) -> R) -> Result<R, CmdError> {
     let session = ctx.session();
     let files = session.files().ok_or_else(no_workspace)?;
     let id = workspace_id(session);
     // Inside a batch the earlier commands have only staged their changes: they are read for this
-    // search, and stay marked, so that they are read again whether the batch commits or not.
+    // call, and stay marked, so that they are read again whether the batch commits or not.
     let staged: Vec<String> = session.pending_changes().into_iter().map(|(path, _)| path).filter(|p| is_page_path(p)).collect();
     let mut cache = session.search_cache().borrow_mut();
     cache.finish(true);
@@ -273,10 +370,15 @@ pub(crate) fn query(ctx: &Ctx<'_>, query: &Query, options: Options, include_tras
         }
         None => SearchState::build(ctx, id.as_deref(), files, None)?,
     };
-    let results = state.results(query, options, include_trashed);
+    let result = read(&state);
     state.dirty.extend(staged);
     cache.state = Some(state);
-    Ok(results)
+    Ok(result)
+}
+
+/// The results of `search.query`.
+pub(crate) fn query(ctx: &Ctx<'_>, query: &Query, options: Options, include_trashed: bool) -> Result<Vec<Value>, CmdError> {
+    with_state(ctx, |state| state.results(query, options, include_trashed))
 }
 
 #[cfg(test)]

@@ -1,0 +1,272 @@
+//! Acceptance tests of US-L1-09, engine half: the link graph, `link.backlinks`, the mentions a
+//! rename updates, and what a link of a page points at. Every check reads the files back.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use notecraft_engine::{Actor, CmdError, DirEntry, ErrorCode, FileError, Files, LinkTarget, Registry, Session};
+use serde_json::{Value, json};
+
+use crate::support::{DirFiles, TempDir, snapshot};
+
+fn run(s: &mut Session, id: &str, params: Value) -> Value {
+    s.run(id, &params, &Actor::app()).unwrap_or_else(|e| panic!("{id}: {e:?}"))
+}
+
+fn fail(s: &mut Session, id: &str, params: Value) -> CmdError {
+    s.run(id, &params, &Actor::app()).expect_err(id)
+}
+
+struct W {
+    dir: TempDir,
+    ws: PathBuf,
+    s: Session,
+}
+
+struct P {
+    id: String,
+    path: String,
+}
+
+impl W {
+    fn new() -> W {
+        let dir = TempDir::new();
+        let mut s = Session::new(Registry::builtin());
+        let made = run(&mut s, "workspace.create", json!({ "path": dir.path().to_str().unwrap() }));
+        let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
+        W { dir, ws, s }
+    }
+
+    fn page(&mut self, title: &str, markdown: &str) -> P {
+        let r = run(&mut self.s, "page.create", json!({ "title": title, "markdown": markdown }));
+        P { id: r["page"].as_str().unwrap().into(), path: r["path"].as_str().unwrap().into() }
+    }
+
+    fn text(&self, p: &P) -> String {
+        std::fs::read_to_string(self.ws.join(&p.path)).unwrap()
+    }
+
+    fn body(&self, p: &P) -> String {
+        let text = self.text(p);
+        text.split_once("\n---\n").map(|(_, b)| b.trim_start_matches('\n').to_string()).unwrap_or(text)
+    }
+
+    /// Replaces the body of a page's file, as a change made outside, and reloads.
+    fn set_body(&mut self, p: &P, body: &str) {
+        let text = self.text(p);
+        let (head, _) = text.split_once("\n---\n").unwrap();
+        std::fs::write(self.ws.join(&p.path), format!("{head}\n---\n{body}")).unwrap();
+        run(&mut self.s, "workspace.rescan", json!({}));
+    }
+
+    fn backlinks(&mut self, p: &P) -> Vec<Value> {
+        run(&mut self.s, "link.backlinks", json!({ "page": p.id }))["backlinks"].as_array().unwrap().clone()
+    }
+
+    fn sources(&mut self, p: &P) -> Vec<String> {
+        self.backlinks(p).iter().map(|b| b["page"].as_str().unwrap().to_string()).collect()
+    }
+
+    fn target(&mut self, from: &P, dest: &str) -> LinkTarget {
+        self.s.link_targets(&from.id, &[dest]).unwrap().remove(0)
+    }
+}
+
+/// The destination of a link from the root to `p`.
+fn to(p: &P) -> &str {
+    p.path.strip_prefix("pages/").unwrap()
+}
+
+#[test]
+fn at_l1_09_a_a_page_that_mentions_another_is_in_its_backlinks_with_a_snippet() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "about the harbour\n");
+    let a = w.page("Script", "");
+    let other = w.page("Other", "nothing to see\n");
+    w.set_body(&a, &format!("# Scene one\n\n- shoot at [Harbour]({}) at **dawn**\n", to(&b)));
+    let found = w.backlinks(&b);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0]["page"], a.id.as_str());
+    assert_eq!(found[0]["title"], "Script");
+    assert_eq!(found[0]["snippet"], "shoot at Harbour at dawn");
+    assert!(w.backlinks(&other).is_empty() && w.backlinks(&a).is_empty());
+    // The link through `text.setLink` counts at once, and leaves with the link.
+    let block = run(&mut w.s, "page.get", json!({ "page": other.id, "format": "blocks" }))["blocks"][0]["block"].clone();
+    run(&mut w.s, "select.set", json!({ "page": other.id, "block": block, "from": 0, "to": 7 }));
+    run(&mut w.s, "text.setLink", json!({ "page": b.id }));
+    assert_eq!(w.sources(&b), [other.id.clone(), a.id.clone()]);
+    run(&mut w.s, "text.setLink", json!({ "url": null }));
+    assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
+    // A trashed source is not listed; restored, it is.
+    run(&mut w.s, "page.trash", json!({ "page": a.id }));
+    assert!(w.backlinks(&b).is_empty());
+    run(&mut w.s, "page.restore", json!({ "page": a.id }));
+    assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
+    assert_eq!(fail(&mut w.s, "link.backlinks", json!({ "page": "01ARZ3NDEKTSV4RRFFQ69G5FAV" })).code, ErrorCode::NotFound);
+}
+
+#[test]
+fn at_l1_09_b_a_rename_updates_the_mentions_in_one_step_and_no_path() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "see [Harbour](harbour.md)\n");
+    let a = w.page("Script", "");
+    let c = w.page("Notes", "");
+    w.set_body(&a, &format!("[Harbour]({p}) and [the quay]({p}) and `[Harbour]({p})`\n\n[Harbour][h]\n\n[h]: {p} \"Harbour\"\n", p = to(&b)));
+    w.set_body(&c, &format!("| where |\n| --- |\n| [**Harbour**]({}#top) |\n", to(&b)));
+    let before = snapshot(&w.dir);
+    let title = "Old [Port] | *new* \\ <x> `y` &amp;";
+    let r = run(&mut w.s, "page.rename", json!({ "page": b.id, "title": title }));
+    let mut updated: Vec<&str> = r["updatedMentions"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    updated.sort_unstable();
+    let mut want = [a.id.as_str(), c.id.as_str()];
+    want.sort_unstable();
+    assert_eq!(updated, want);
+    // Each mention now reads as the new title; other link texts and every path stay.
+    let text = w.body(&a);
+    assert!(text.contains(&format!("[the quay]({})", to(&b))), "{text}");
+    assert!(text.contains(&format!("`[Harbour]({})`", to(&b))), "{text}");
+    assert!(!text.starts_with("[Harbour]") && !text.contains("[Harbour][h]"), "{text}");
+    assert_eq!(text.matches(to(&b)).count(), 4, "{text}");
+    for (page, links) in [(&a, 2), (&c, 1)] {
+        let got = notecraft_md::links::text_links(&w.text(page), 100).unwrap();
+        assert_eq!(got.iter().filter(|l| l.text.as_deref() == Some(title)).count(), links, "{}", w.text(page));
+    }
+    assert!(w.body(&c).contains("[**") && w.body(&c).contains(&format!("]({}#top)", to(&b))), "{}", w.body(&c));
+    assert!(w.ws.join(&b.path).is_file(), "the file keeps its name");
+    assert!(matches!(w.target(&a, to(&b)), LinkTarget::Page { title: t, .. } if t == title));
+    run(&mut w.s, "edit.undo", json!({}));
+    assert_eq!(snapshot(&w.dir), before, "one undo takes back the title and every mention");
+}
+
+#[test]
+fn a_rename_with_no_mention_writes_one_file_and_a_conflicted_linking_page_stops_it() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let a = w.page("Script", "");
+    w.set_body(&a, &format!("[the quay]({})\n", to(&b)));
+    let before = snapshot(&w.dir);
+    let r = run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Port" }));
+    assert_eq!(r["updatedMentions"], json!([]));
+    let after = snapshot(&w.dir);
+    assert_eq!(after.iter().filter(|(k, v)| before.get(*k) != Some(v) && !k.contains(".local/")).count(), 1);
+
+    w.set_body(&a, &format!("<<<<<<< ours\n[Port]({p})\n=======\nx\n>>>>>>> theirs\n", p = to(&b)));
+    let before = snapshot(&w.dir);
+    let e = fail(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Quay" }));
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert_eq!(e.details["path"], a.path.as_str());
+    assert_eq!(snapshot(&w.dir), before, "nothing is written");
+}
+
+#[test]
+fn at_l1_09_c_a_link_to_a_deleted_page_is_broken_and_can_be_pointed_elsewhere() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let c = w.page("Quay", "y\n");
+    let a = w.page("Script", "");
+    w.set_body(&a, &format!("[Harbour]({})\n", to(&b)));
+    let dest = to(&b).to_string();
+    run(&mut w.s, "page.trash", json!({ "page": b.id }));
+    assert!(matches!(w.target(&a, &dest), LinkTarget::Page { trashed: true, .. }));
+    run(&mut w.s, "page.delete", json!({ "page": b.id }));
+    assert_eq!(w.target(&a, &dest), LinkTarget::Broken);
+    assert_eq!(w.target(&a, "https://example.org/x.md"), LinkTarget::Other);
+    let block = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks" }))["blocks"][0]["block"].clone();
+    run(&mut w.s, "select.set", json!({ "page": a.id, "block": block, "from": 1, "to": 1 }));
+    run(&mut w.s, "text.setLink", json!({ "page": c.id }));
+    assert_eq!(w.body(&a), format!("[Harbour]({})\n", to(&c)));
+    assert_eq!(w.sources(&c), std::slice::from_ref(&a.id));
+}
+
+#[test]
+fn at_l1_09_d_a_stale_path_with_a_valid_short_id_still_names_the_page() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let a = w.page("Script", "");
+    let short = to(&b).rsplit('-').next().unwrap();
+    let stale = format!("old/place/quay-{}", short.to_uppercase().replace(".MD", ".md"));
+    w.set_body(&a, &format!("[there]({stale})\n"));
+    assert!(matches!(w.target(&a, &stale), LinkTarget::Page { id, .. } if id == b.id));
+    assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
+    // A path in another letter case names no file here, whatever the file system does.
+    std::fs::write(w.ws.join("pages/plain.md"), "by hand\n").unwrap();
+    run(&mut w.s, "workspace.rescan", json!({}));
+    assert!(matches!(w.target(&a, "plain.md"), LinkTarget::Page { .. }));
+    assert_eq!(w.target(&a, "Plain.md"), LinkTarget::Broken);
+}
+
+/// Counts the whole-file reads of pages.
+struct Counting(DirFiles, Arc<AtomicUsize>);
+
+impl Files for Counting {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+        self.0.read(path)
+    }
+    fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
+        if path.ends_with(".md") {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+        self.0.read_head(path, max)
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+        self.0.write(path, bytes)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.0.remove(path)
+    }
+    fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        self.0.list(folder)
+    }
+}
+
+#[test]
+fn one_edit_among_ten_thousand_linked_pages_does_not_read_them_all_again() {
+    const PAGES: usize = 10_000;
+    let dir = TempDir::new();
+    let id = |i: usize| format!("01ARZ3NDEKTSV4RRFF{i:08}");
+    let name = |i: usize| format!("p{i}-{i:08}.md");
+    for i in 0..PAGES {
+        let next = (i + 1) % PAGES;
+        dir.put(&format!("pages/{}", name(i)), &format!("---\nid: {}\ntitle: P{i}\n---\n[P{next}]({})\n", id(i), name(next)));
+    }
+    let reads = Arc::new(AtomicUsize::new(0));
+    let files = Counting(DirFiles(dir.path().to_path_buf()), reads.clone());
+    let mut s = Session::with_files(Registry::builtin(), Box::new(files));
+    let backlinks = |s: &mut Session, i: usize| {
+        let r = run(s, "link.backlinks", json!({ "page": id(i) }));
+        r["backlinks"].as_array().unwrap().iter().map(|b| b["page"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(backlinks(&mut s, 7), [id(6)]);
+    assert!(reads.load(Ordering::Relaxed) >= PAGES, "the graph is built once from every page");
+    let target = run(&mut s, "page.get", json!({ "page": id(3), "format": "blocks" }))["blocks"][0]["block"].clone();
+    run(&mut s, "block.setText", json!({ "page": id(3), "block": target, "markdown": format!("[x]({})", name(7)) }));
+    let before = reads.load(Ordering::Relaxed);
+    let mut found = backlinks(&mut s, 7);
+    found.sort();
+    assert_eq!(found, [id(3), id(6)]);
+    assert_eq!(s.link_targets(&id(3), &[&name(7)]).unwrap().len(), 1);
+    let again = reads.load(Ordering::Relaxed) - before;
+    assert!(again < 10, "only the page that changed is read again, not {again}");
+}
+
+#[test]
+fn hostile_links_are_counted_or_ignored_and_nothing_fails() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let a = w.page("Script", "");
+    let many = format!("[a]({}) ", to(&b)).repeat(20_000);
+    let body = format!(
+        "[x](../../../../etc/passwd) [y](%ZZ.md) [z](%00.md) [u](/abs.md) [v](a\\b.md) [w](file:///x.md) []() [e](<>) [n]({n}.md)\n\n{}\n\n{}\n\n{many}\n",
+        "[".repeat(5_000),
+        "](".repeat(5_000),
+        n = "a/".repeat(5_000),
+    );
+    w.set_body(&a, &body);
+    assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
+    for dest in ["../../../../etc/passwd", "%ZZ.md", "%00.md", "/abs.md", "", "#x", &"a/".repeat(5_000), "..", "../x.md?q=1"] {
+        w.s.link_targets(&a.id, &[dest]).unwrap();
+    }
+    run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "]( [ )" }));
+    run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "" }));
+}

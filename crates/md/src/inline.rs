@@ -811,6 +811,11 @@ fn changed(model: &Model, atoms: Range<usize>) -> Result<Changed, Unrepresentabl
     Ok(Changed { text, from, to })
 }
 
+/// The links of a block's text: the bytes each takes and where it goes.
+pub fn links(text: &str) -> Vec<(Range<usize>, Link)> {
+    scan(text).map_or_else(Vec::new, |s| s.model.links.into_iter().map(|l| (l.whole, l.link)).collect())
+}
+
 /// The first link under the selection, or the one around the caret.
 pub fn link_at(text: &str, from: usize, to: usize) -> Option<Link> {
     let model = scan(text)?.model;

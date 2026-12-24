@@ -16,7 +16,7 @@ use super::page::{
     barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_rewrites, timestamp, unreadable,
     unsupported_order,
 };
-use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, Resolver, files_below, rewritable, rewrite_copy};
+use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, files_below, resolver, rewritable, rewrite_copy};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
@@ -190,7 +190,7 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
     }
 
-    let resolver = Resolver::new(&tree);
+    let resolver = resolver(&tree);
     let mut bytes_read = 0usize;
     let mut created: Vec<String> = Vec::new();
     let mut notices: Vec<Value> = Vec::new();
