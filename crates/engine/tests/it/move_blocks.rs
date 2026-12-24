@@ -162,7 +162,8 @@ fn a_move_that_cannot_be_written_or_is_badly_asked_for_writes_nothing() {
 
 /// What each block says, whatever its place.
 fn said(w: &mut W) -> Vec<String> {
-    let mut all: Vec<String> = w.blocks().iter().map(|b| format!("{}:{}", b["type"].as_str().unwrap_or(""), b["markdown"].as_str().unwrap_or(""))).collect();
+    let mut all: Vec<String> =
+        w.blocks().iter().map(|b| format!("{}:{}", b["type"].as_str().unwrap_or(""), b["markdown"].as_str().unwrap_or(""))).collect();
     all.sort();
     all
 }

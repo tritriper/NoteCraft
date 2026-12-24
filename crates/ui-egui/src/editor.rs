@@ -20,8 +20,8 @@ use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
-use crate::reorder::{Drag, Row, move_chord};
 use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
+use crate::reorder::{Drag, Row, move_chord};
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
 /// What a block of the open page is.
@@ -796,19 +796,15 @@ impl NotecraftApp {
         if !matches!(input, Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, _)) {
             self.editor.row_end = None;
         }
-        if let Input::Key(key, mods) = input
-            && let Some(delta) = move_chord(key, mods)
-        {
-            self.move_by_key(n, delta);
-            // The focus follows the block to its new place.
-            if let Some((at, ..)) = self.caret() {
-                self.editor.focused = Some(at);
-            }
-            return true;
-        }
+        let moving = match input {
+            Input::Key(key, mods) => move_chord(key, mods),
+            _ => None,
+        };
         let not_yet = match input {
             Input::NotYet(why) => Some(why),
-            Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, mods) if mods.command || mods.ctrl || mods.alt => {
+            Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, mods)
+                if moving.is_none() && (mods.command || mods.ctrl || mods.alt) =>
+            {
                 Some("Moving by word or paragraph with the arrows is not available yet.")
             }
             Input::Key(Key::Enter, mods) if mods.shift && self.kind_at(n) != Some(BlockType::Code) => {
@@ -825,6 +821,14 @@ impl NotecraftApp {
         // The caret of this block; a session without one (a reload, an undo) gets it back first.
         if !virtual_line && self.caret().is_none_or(|c| c.0 != n) && !self.select_end(n) {
             return !matches!(input, Input::Key(Key::Escape, _));
+        }
+        if let Some(delta) = moving {
+            self.move_by_key(n, delta);
+            // The focus follows the block to its new place.
+            if let Some((at, ..)) = self.caret() {
+                self.editor.focused = Some(at);
+            }
+            return true;
         }
         match input {
             Input::Text(text) => {

@@ -918,7 +918,10 @@ fn outdent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 enum Place {
     Delta(bool),
     /// `after`: none for first; `parent`: what it goes under.
-    Named { after: bool, first: bool },
+    Named {
+        after: bool,
+        first: bool,
+    },
 }
 
 fn move_place(p: &Map<String, Value>) -> Result<Place, CmdError> {
@@ -983,8 +986,7 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     if new_depth == depth && (at == i || at == end) {
         return Ok(json!({ "rev": rev_of(open.text.as_bytes()) }));
     }
-    let too_low =
-        open.nodes.iter().take(end).skip(i).any(|n| n.depth.saturating_sub(depth).saturating_add(new_depth) > depth_limit(&n.content));
+    let too_low = open.nodes.iter().take(end).skip(i).any(|n| n.depth.saturating_sub(depth).saturating_add(new_depth) > depth_limit(&n.content));
     if too_low {
         return Err(too_deep("parent"));
     }

@@ -125,8 +125,7 @@ impl NotecraftApp {
         }
         let pressed = ui.input_mut(|i| {
             let before = i.events.len();
-            i.events
-                .retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if move_chord(*key, *modifiers).is_some()));
+            i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if move_chord(*key, *modifiers).is_some()));
             before != i.events.len()
         });
         if pressed {
@@ -217,6 +216,10 @@ impl NotecraftApp {
 
     /// After the blocks are drawn: the drop line of a drag, and the move when the pointer lets go.
     pub(crate) fn drag_blocks(&mut self, ui: &mut Ui, rows: &[Row]) {
+        // A capture of the window has a pointer of its own, which holds nothing.
+        if self.preview {
+            return;
+        }
         let Some(id) = self.editor.drag.as_ref().map(|d| d.block.clone()) else { return };
         let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b)) else {
             self.editor.drag = None;
@@ -229,7 +232,7 @@ impl NotecraftApp {
         let depth = blocks.get(n).map_or(0, |b| b.depth);
         let end = n + 1 + blocks.iter().skip(n + 1).take_while(|b| b.depth > depth).count();
         let rows: Vec<Row> = rows.iter().copied().filter(|r| !(n..end).contains(&r.n) && r.n < blocks.len()).collect();
-        let (pointer, held) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
+        let (pointer, held, released) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.pointer.primary_released()));
         let clip = ui.clip_rect();
         let closed = |id: &str| self.is_closed(id);
         let target = pointer.filter(|p| clip.contains(*p)).and_then(|p| drop_target(blocks, &rows, n, &closed, p, self.metrics.indent));
@@ -237,7 +240,13 @@ impl NotecraftApp {
             // Near an edge the page scrolls, to reach what is out of sight.
             if let Some(p) = pointer {
                 let edge = self.metrics.row_height;
-                let by = if p.y < clip.min.y + edge { edge / 2.0 } else if p.y > clip.max.y - edge { -edge / 2.0 } else { 0.0 };
+                let by = if p.y < clip.min.y + edge {
+                    edge / 2.0
+                } else if p.y > clip.max.y - edge {
+                    -edge / 2.0
+                } else {
+                    0.0
+                };
                 if by != 0.0 && ui.clip_rect().height() < ui.min_rect().height() {
                     ui.scroll_with_delta(vec2(0.0, by));
                     ui.ctx().request_repaint();
@@ -251,7 +260,8 @@ impl NotecraftApp {
             return;
         }
         self.editor.drag = None;
-        let Some(Value::Object(mut params)) = target.map(|t| t.params) else { return };
+        // A drag whose release was not seen here (the page was not drawn) moves nothing.
+        let Some(Value::Object(mut params)) = target.filter(|_| released).map(|t| t.params) else { return };
         params.insert("page".to_owned(), json!(page));
         params.insert("block".to_owned(), json!(id));
         self.editor.close_panels();
