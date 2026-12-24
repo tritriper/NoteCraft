@@ -429,8 +429,28 @@ fn deleting_keeps_every_byte_the_normal_form_does_not_have_to_change() {
         // A lone CR ends a line too.
         ("- a\r\rx\r\r  p1\r  p2\r", "x", "- a\r\rp1\rp2\r"),
         ("- a\r\rx\r\r  > q\r  > r\r", "x", "- a\r\r> q\r> r\r"),
+        // One stray CR does not turn the other line ends into CRs.
+        ("- a\n\nx\n\n  p1\n  p2\r  p3\n", "x", "- a\n\np1\np2\np3\n"),
+        // The first item of a list that goes away leaves the rest of the list in between.
+        ("10. a\n11. b\n\n   p\n", "a", "1. b\n\np\n"),
     ] {
         assert_eq!(delete_block(body, x).map_err(|e| e.message), Ok(after.to_string()), "{body:?}");
+    }
+}
+
+/// Without another form that reads the same, nothing is written: two blocks of code do not become
+/// one because they start with a bracket, and a comment does not become text.
+#[test]
+fn a_deletion_that_would_change_what_the_next_block_says_is_refused() {
+    for body in ["    [server]\n\nx\n\n    [client]\n", "- a\n\nx\n\n  p\n    <!-- private note -->\n", "- a\n\nx\n\n  p\n    <div>y</div>\n"] {
+        match delete_block(body, "x") {
+            Err(e) => assert_eq!(e.details["reason"], json!("unrepresentable"), "{body:?}: {e}"),
+            // Written after all: then as blocks that say the same, none of them escaped or joined.
+            Ok(after) => {
+                assert!(!after.contains('\\'), "{after:?}");
+                assert_eq!(after.matches("```").count(), 2, "{after:?}");
+            }
+        }
     }
 }
 

@@ -247,7 +247,7 @@ fn contents(doc: &Document) -> Vec<(usize, Content)> {
 fn normal_form(kind: BlockKind, source: &str) -> Option<String> {
     let eol = if source.contains("\r\n") {
         "\r\n"
-    } else if source.contains('\r') {
+    } else if source.contains('\r') && !source.contains('\n') {
         "\r"
     } else {
         "\n"
@@ -328,7 +328,8 @@ fn compared(blocks: impl Iterator<Item = Content>) -> Vec<(usize, Content)> {
             Content::Item(i) => unix(&mut i.text),
             Content::Raw(raw) => {
                 unix(raw);
-                if definitions(raw.trim_start()) {
+                // Four columns in, it is code that starts with a bracket.
+                if indentation(raw).1 < 4 && definitions(raw.trim_start()) {
                     *raw = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
                     if let Some((_, Content::Raw(before))) = out.last_mut()
                         && definitions(before)
@@ -572,8 +573,11 @@ impl Open {
                 }
             }
         }
-        let Some(p) = next.into_iter().find(|p| !self.plain.contains_key(p)) else { return false };
-        let Some(source) = self.doc.kind(p).zip(self.doc.block_text(p)).and_then(|(kind, s)| normal_form(kind, s)) else { return false };
+        // One that has no other form is passed over: the rest of a list whose first item went away.
+        let form = |p: usize| self.doc.kind(p).zip(self.doc.block_text(p)).and_then(|(kind, s)| normal_form(kind, s));
+        let Some((p, source)) = next.into_iter().filter(|p| !self.plain.contains_key(p)).find_map(|p| Some((p, form(p)?))) else {
+            return false;
+        };
         self.plain.insert(p, source);
         let doc = self.plain_doc();
         for node in self.nodes.iter_mut().filter(|n| n.from == Some(p)) {

@@ -220,19 +220,28 @@ fn said(source: &str) -> (Vec<String>, Vec<(String, Option<Event<'_>>)>) {
     definitions.sort();
     let mut out = Vec::new();
     let mut text = String::new();
+    // HTML is not the text that spells it. The parser gives no NUL, so these marks stand apart.
+    let mut html = false;
     for event in parser {
         let event = match event {
             Event::Text(t) => {
+                if std::mem::take(&mut html) {
+                    text.push('\0');
+                }
                 text.push_str(&t);
                 continue;
             }
             Event::Html(h) | Event::InlineHtml(h) if !preformatted => {
+                if !std::mem::replace(&mut html, true) {
+                    text.push('\0');
+                }
                 text.extend(h.split_inclusive('\n').map(|l| l.trim_start_matches([' ', '\t'])));
                 continue;
             }
             Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced("".into()))),
             other => other,
         };
+        html = false;
         out.push((std::mem::take(&mut text), Some(event)));
     }
     out.push((text, None));
