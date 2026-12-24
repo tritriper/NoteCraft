@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 37 of 143.
+Covered: 38 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,7 +31,7 @@ Covered: 37 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (31 of 48 covered)
+## L1 — Pages (32 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
@@ -63,7 +63,7 @@ Covered: 37 of 143.
 - [x] F-SR-01 — Full-text search with ranking and highlights (all)
 - [x] F-SR-02 — Quick-open palette by title (all)
 - [ ] F-GT-02 — Lossless Markdown round trip; hand edits read back (P)
-- [ ] F-GT-03 — External changes detected and reloaded (all) — not yet: rescan on focus and reload work; the desktop file watcher is not done (it needs a new dependency)
+- [x] F-GT-03 — External changes detected and reloaded (all)
 - [x] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
 - [x] F-AG-04 — Pages through MCP: read, write, replace a section (P)
 - [x] F-UI-02 — Sidebar page tree and page editor (P, UI)

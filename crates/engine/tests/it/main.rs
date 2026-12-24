@@ -34,5 +34,6 @@ mod text_blocks;
 mod transactions;
 mod tree;
 mod undo;
+mod watch;
 mod workspace;
 mod workspace_gate12;

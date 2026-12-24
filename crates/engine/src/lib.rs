@@ -29,6 +29,7 @@ mod roots;
 mod schema;
 mod search;
 mod session;
+mod watch;
 mod workspace;
 
 pub use adopted::adopted_id;
@@ -48,3 +49,4 @@ pub use roots::Roots;
 pub use schema::{Field, Kind, ParamsSchema};
 pub use search::IndexStatus;
 pub use session::Session;
+pub use watch::{FolderWatch, MAX_WAIT_MS, QUIET_MS, WatchBatch, WatchStep, Watching};

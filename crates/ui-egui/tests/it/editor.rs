@@ -579,3 +579,18 @@ fn a_read_only_workspace_leaves_the_editor_not_editable_and_says_so() {
     assert_eq!(p.body(), "text\n");
     assert_eq!(texts(&p.h), ["text"]);
 }
+
+/// `Mod+Shift+Z` is redo and nothing else: with nothing to redo it does not fall back to `Mod+Z`.
+#[test]
+fn redo_with_nothing_to_redo_does_not_undo() {
+    let mut p = Page::new("redo", "a\n");
+    p.click(0);
+    p.key(Key::End);
+    p.type_text("b");
+    press(&mut p.h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(texts(&p.h), ["ab"], "nothing to redo");
+    press(&mut p.h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(texts(&p.h), ["a"]);
+    press(&mut p.h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(texts(&p.h), ["ab"], "redone");
+}

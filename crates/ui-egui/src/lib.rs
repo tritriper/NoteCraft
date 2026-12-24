@@ -25,6 +25,7 @@ mod shortcut;
 mod source;
 mod structure;
 mod tree;
+mod watch;
 
 pub use app::{EMPTY_STATE_TITLE, NotecraftApp};
 pub use commands::{
@@ -38,3 +39,6 @@ pub use host::{ControlHost, UI_LOCK_WAIT};
 pub use metrics::Metrics;
 pub use parity::coverage;
 pub use shell::ShellLayout;
+#[cfg(not(target_arch = "wasm32"))]
+pub use watch::disk_watcher;
+pub use watch::{Waker, WatcherFactory};
