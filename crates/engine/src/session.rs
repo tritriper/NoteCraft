@@ -217,6 +217,32 @@ impl Session {
         self.workspace.is_some()
     }
 
+    /// The folder of the open workspace.
+    pub fn workspace_dir(&self) -> Option<&std::path::Path> {
+        self.workspace.as_ref().map(|w| w.dir())
+    }
+
+    /// Whether what is at `path` (a page file or a folder under `pages/`) is what the session
+    /// last knew: true after its own writes. Reads only; `false` when it cannot tell.
+    pub(crate) fn matches_disk(&self, path: &str) -> bool {
+        let Some(files) = self.files.as_deref() else { return true };
+        catch_unwind(AssertUnwindSafe(|| {
+            if rescan::is_page_path(path) {
+                return match (self.snapshot.get(path), files.read(path)) {
+                    (Some(known), Ok(Some(bytes))) => known.rev == Some(rev_of(&bytes)),
+                    (None, Ok(None)) => true,
+                    _ => false,
+                };
+            }
+            let id = self.workspace_id();
+            let Ok((now, _)) = rescan::walk_below(files, id.as_deref(), &self.snapshot, self.clock_ms(), path) else { return false };
+            let below = format!("{path}/");
+            let known = self.snapshot.range(below.clone()..).take_while(|(p, _)| p.starts_with(&below));
+            known.count() == now.len() && now.iter().all(|(p, f)| self.snapshot.get(p).is_some_and(|k| k.same(f)))
+        }))
+        .unwrap_or(false)
+    }
+
     /// Whether the open workspace refuses changes.
     pub fn read_only(&self) -> bool {
         self.recovery_blocked || self.workspace.as_ref().is_some_and(|w| w.read_only().is_some())

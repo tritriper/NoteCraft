@@ -47,6 +47,8 @@ pub fn run_desktop_with(options: DesktopOptions) -> Result<(), UiError> {
     let mut registry = Registry::builtin();
     register_commands(&mut registry).map_err(|e| UiError::new(e.to_string()))?;
     let mut app = NotecraftApp::new(registry.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    app.set_folder_watcher(Box::new(crate::watch::disk_watcher));
     if let Some(root) = options.write_root {
         app = app.with_write_root(root);
     }
