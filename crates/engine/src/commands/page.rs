@@ -469,6 +469,13 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         ctx.write(&page.path, new.as_bytes());
         let workspace_id = ctx.session().workspace().map(|w| w.manifest().id_text.clone());
         let now = identify(new.as_bytes(), &page.path, workspace_id.as_deref()).map_or(id, |f| f.0);
+        // The text must not take the id of another page: that would make both conflicted.
+        let held = if was_marked { conflict_ids(&old) } else { Vec::new() };
+        let taken =
+            conflict_ids(new).into_iter().chain([now]).any(|x| x != id && !held.contains(&x) && tree.find(x).iter().any(|p| p.path != page.path));
+        if taken {
+            return Err(invalid_text(frontmatter::key_line(new, "id").unwrap_or(1), "the id is the id of another page"));
+        }
         return Ok(json!({ "page": now.to_string(), "rev": rev_of(new.as_bytes()), "conflicted": true }));
     }
     let (new_id, adopted) = check_front_matter(&tree, page, new)?;
@@ -600,6 +607,10 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             let copy =
                 *found.iter().find(|c| c.path == path && c.adopted != Some(Adopted::Folder)).ok_or_else(|| invalid("path", "not a copy of page"))?;
             // Of a duplicated id only that file goes: what lies below it may exist nowhere else.
+            // On any other page the trash rule holds.
+            if found.len() == 1 && !copy.is_trashed() {
+                return Err(CmdError::disabled("page.delete", "not_trashed"));
+            }
             if found.len() > 1 {
                 ctx.remove(&copy.path);
                 return Ok(json!({ "deleted": [id.to_string()], "removedAttachments": [] }));

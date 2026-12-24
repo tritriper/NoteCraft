@@ -495,6 +495,9 @@ fn ok(value: &Value, text: String, page: Option<&str>) -> Value {
 /// A command error: `isError`, `"<code>: <message>"` and the error object.
 fn failure(error: &CmdError, page: Option<&str>) -> Value {
     let mut object = error.to_json();
+    if let Some(details) = object.get_mut("details") {
+        cut_conflict(details);
+    }
     clip_strings(&mut object);
     // The message may quote a file name or an argument: one line, with no marker in it.
     let message = untrusted::escape(&clip(&error.message)).replace(|c: char| c.is_control(), " ");
@@ -513,6 +516,42 @@ fn wrapped(structured: &mut Value, text: String, page: Option<&str>, error: bool
             format!("{text}\n{}", marked.rendering)
         }
         None => text,
+    }
+}
+
+/// The two sides of a conflict, and the copies of a duplicated id, are cut here rather than by
+/// [`clip_strings`]: from where the conflict starts, and saying so (`truncated`, with the full
+/// length).
+fn cut_conflict(details: &mut Value) {
+    fn cut(text: &mut Value, at: usize) -> Option<usize> {
+        let Value::String(s) = text else { return None };
+        let length = s.chars().count();
+        if length <= MAX_STRING {
+            return None;
+        }
+        *s = s.chars().skip(at.min(length)).take(MAX_STRING).collect();
+        Some(length)
+    }
+    fn at(of: &Value) -> usize {
+        of.get("conflictAt").and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok()).unwrap_or(0)
+    }
+    let start = at(details);
+    let Some(details) = details.as_object_mut() else { return };
+    for side in ["ours", "theirs"] {
+        if let Some(length) = details.get_mut(side).and_then(|v| cut(v, start)) {
+            details.insert("truncated".to_string(), json!(true));
+            if let Some(lengths) = details.entry("lengths").or_insert_with(|| json!({})).as_object_mut() {
+                lengths.entry(side).or_insert_with(|| json!(length));
+            }
+        }
+    }
+    for copy in details.get_mut("copies").and_then(Value::as_array_mut).into_iter().flatten() {
+        let start = at(copy);
+        let Some(copy) = copy.as_object_mut() else { continue };
+        if let Some(length) = copy.get_mut("markdown").and_then(|v| cut(v, start)) {
+            copy.insert("truncated".to_string(), json!(true));
+            copy.entry("length").or_insert_with(|| json!(length));
+        }
     }
 }
 

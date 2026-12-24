@@ -545,10 +545,11 @@ pub fn conflict_sides(text: &str) -> (String, String) {
             if let Some(p) = open.last_mut() {
                 *p = Part::Theirs;
             }
+            // A base part is already not this copy's.
             if top == Some(Part::Ours) {
                 not_ours += 1;
-                not_theirs -= 1;
             }
+            not_theirs -= 1;
         } else if top == Some(Part::Theirs) && line.starts_with(">>>>>>>") {
             open.pop();
             not_ours -= 1;
@@ -822,5 +823,11 @@ mod tests {
         assert!(has_conflict_markers("a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n"));
         assert!(!has_conflict_markers("Title\n=======\ntext\n"));
         assert!(!has_conflict_markers(">>>>>>> b\n<<<<<<< a\n"));
+    }
+
+    #[test]
+    fn both_sides_of_a_conflict_with_a_base_part_are_whole() {
+        let text = "a\n<<<<<<< a\nmine\n||||||| base\nold\n=======\nincoming\n>>>>>>> b\nafter\n";
+        assert_eq!(conflict_sides(text), ("a\nmine\nafter\n".to_string(), "a\nincoming\nafter\n".to_string()));
     }
 }

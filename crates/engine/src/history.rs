@@ -26,6 +26,8 @@ pub(crate) struct Step {
     /// The selection before the command and after it: undo and redo give it back when the command
     /// moved it, so typing goes on where it was.
     pub selection: (Option<Selection>, Option<Selection>),
+    /// The files it removed as copies of a duplicated id (`page.delete` with `path`).
+    pub copies: Vec<String>,
 }
 
 /// What `Session::history` shows of an undo step: its command and who made it.
@@ -67,6 +69,7 @@ impl History {
         let Some(last) = self.undo.back_mut() else { return self.push(step) };
         self.redo.clear();
         last.selection.1 = step.selection.1;
+        last.copies.extend(step.copies);
         for c in step.changes {
             match last.changes.iter_mut().find(|l| l.path == c.path) {
                 Some(l) => l.after = c.after,
@@ -122,6 +125,7 @@ mod tests {
             actor: Actor::app(),
             changes: vec![Change { path: format!("{n}"), before: None, after: Some(vec![1]) }],
             selection: (None, None),
+            copies: vec![],
         }
     }
 
@@ -131,7 +135,7 @@ mod tests {
         h.push(step(1));
         h.undone();
         assert_eq!(h.redo.len(), 1);
-        h.push(Step { command: "x.y".into(), actor: Actor::app(), changes: vec![], selection: (None, None) });
+        h.push(Step { command: "x.y".into(), actor: Actor::app(), changes: vec![], selection: (None, None), copies: vec![] });
         assert_eq!(h.redo.len(), 1);
         h.push(step(2));
         assert!(h.redo.is_empty());

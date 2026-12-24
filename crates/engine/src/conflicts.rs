@@ -15,6 +15,9 @@ use crate::rescan::is_page_path;
 
 /// The only command that may write a file holding markers.
 const SET_MARKDOWN: &str = "page.setMarkdown";
+/// The areas of the commands that edit the content of items: none of them may put markers in a
+/// file that had none (SPEC §9.4: NoteCraft never writes them itself).
+const CONTENT_AREAS: [&str; 8] = ["attachment", "block", "page", "row", "section", "table", "task", "text"];
 
 pub(crate) fn marked(bytes: &[u8]) -> bool {
     frontmatter::has_conflict_markers(&String::from_utf8_lossy(bytes))
@@ -48,37 +51,57 @@ fn has_copy(path: &str) -> CmdError {
         .with_detail("path", path)
 }
 
-/// Refuses what `command` staged when it would change or remove a conflicted file. `copy` is
-/// `page.delete` with a `path`: it may remove one copy of a duplicated id.
-pub(crate) fn guard(ctx: &Ctx<'_>, command: &str, copy: bool) -> Result<(), CmdError> {
+/// Refuses what `command` staged when it would change or remove a conflicted file, or make a
+/// page conflicted. `copy` is the `path` given to `page.delete`: that one file may go when another
+/// carries its id. Returns the copies it removes.
+pub(crate) fn guard(ctx: &Ctx<'_>, command: &str, copy: Option<&str>) -> Result<Vec<String>, CmdError> {
     // The commit refuses a reserved path without reading anything: nothing to look at here.
     if ctx.staged().iter().any(|(p, _)| is_reserved(p)) {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let edits_content = command != SET_MARKDOWN && command.split_once('.').is_some_and(|(area, _)| CONTENT_AREAS.contains(&area));
     let mut changed = Vec::new();
+    let mut introduced = None;
     for (path, after) in ctx.staged().iter().filter(|(p, _)| is_page_path(p)) {
-        if let Some(before) = ctx.before(path)?
-            && after.as_ref() != Some(&before)
-        {
+        let before = ctx.before(path)?;
+        if *after == before {
+            continue;
+        }
+        if edits_content && after.as_deref().is_some_and(marked) && !before.as_deref().is_some_and(marked) {
+            introduced = Some(path);
+        }
+        if let Some(before) = before {
             changed.push((path, before, after.is_none()));
         }
     }
-    if changed.is_empty() {
-        return Ok(());
-    }
-    let duplicated = match ctx.duplicated() {
-        Some(set) => set,
-        // A context of its own: what the command staged must not change what was there.
-        None => duplicated(&scan(&Ctx::new(ctx.session(), ctx.actor().clone()))?),
-    };
-    for (path, before, removed) in changed {
-        let removes_copy = copy && removed && duplicated.contains(path);
-        if command != SET_MARKDOWN && !removes_copy && marked(&before) {
-            return Err(has_markers(path));
+    let mut copies = Vec::new();
+    if !changed.is_empty() {
+        let duplicated = match ctx.duplicated() {
+            Some(set) => set,
+            // A context of its own: what the command staged must not change what was there.
+            None => duplicated(&scan(&Ctx::new(ctx.session(), ctx.actor().clone()))?),
+        };
+        for (path, before, removed) in changed {
+            let removes_copy = removed && copy == Some(path.as_str()) && duplicated.contains(path);
+            if command != SET_MARKDOWN && !removes_copy && marked(&before) {
+                return Err(has_markers(path));
+            }
+            if !removes_copy && duplicated.contains(path) {
+                return Err(has_copy(path));
+            }
+            if removes_copy {
+                copies.push(path.clone());
+            }
         }
-        if !removes_copy && duplicated.contains(path) {
-            return Err(has_copy(path));
-        }
     }
-    Ok(())
+    // After the files that are conflicted already, so that moving one says so.
+    if let Some(path) = introduced {
+        return Err(CmdError::invalid(
+            None,
+            format!("{path}: this text holds Git conflict markers, which would make the page conflicted; nothing was written"),
+        )
+        .with_detail("reason", "conflict_markers")
+        .with_detail("path", path.as_str()));
+    }
+    Ok(copies)
 }

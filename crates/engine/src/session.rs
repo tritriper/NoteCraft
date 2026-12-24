@@ -1,7 +1,7 @@
 //! The editing session: `run` is the one entry point for every command.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use crate::files::{DiskFiles, Files};
 use crate::history::{Change, History, HistoryEntry, Step};
 use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
-use crate::pages::{case_folded, scan_source};
+use crate::pages::case_folded;
 use crate::registry::{Handler, Registry};
 use crate::rescan::{self, Seen, Snapshot};
 use crate::roots::{Roots, outside};
@@ -54,6 +54,12 @@ pub struct Session {
     snapshot: Snapshot,
     /// The changes to items, from commands and from outside (SPEC 5.0.7).
     feed: Feed,
+    /// Whether the last open could look at the whole page tree.
+    scanned: bool,
+    /// Page files read by the last walk of the tree.
+    page_reads: Cell<usize>,
+    /// Notices of undo steps dropped by the running command, for its result.
+    dropped: Vec<Value>,
     /// How long a mutating command waits for another writer (ADR 0007 #8).
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
@@ -86,6 +92,9 @@ impl Session {
             seen: RefCell::new(HashMap::new()),
             snapshot: Snapshot::default(),
             feed: Feed::default(),
+            scanned: false,
+            page_reads: Cell::new(0),
+            dropped: Vec::new(),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
             pending: None,
@@ -233,6 +242,7 @@ impl Session {
 
     /// Swaps in the new workspace state with one assignment each, and clears the history.
     pub(crate) fn install(&mut self, opened: Option<Opened>) {
+        let previous = self.workspace.as_ref().map(|w| w.dir().to_path_buf());
         match opened {
             Some(o) => {
                 self.files = Some(Box::new(DiskFiles(o.workspace.clone())));
@@ -250,9 +260,17 @@ impl Session {
         self.recovery_pending = false;
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
-        // A tree too large to read leaves an empty snapshot; the rescan then reports the limit.
-        let id = self.workspace_id();
-        self.snapshot = self.files.as_deref().and_then(|f| rescan::snapshot(f, id.as_deref()).ok()).unwrap_or_default();
+        // Reopening the workspace keeps what is known of the files that did not change. A tree
+        // too large to read leaves an empty snapshot; the rescan then reports the limit.
+        let dir = self.workspace.as_ref().map(|w| w.dir().to_path_buf());
+        let known = std::mem::take(&mut self.snapshot);
+        if dir.is_some() && dir == previous {
+            self.snapshot = known;
+        }
+        let view = self.files.is_some().then(|| self.current_view().ok()).flatten();
+        self.scanned = view.is_some();
+        self.snapshot = view.unwrap_or_default();
+        self.dropped.clear();
         self.feed.clear();
         *self.search.borrow_mut() = SearchCache::default();
         self.start_index();
@@ -262,26 +280,37 @@ impl Session {
         self.workspace.as_ref().map(|w| w.manifest().id_text.clone())
     }
 
+    /// How many page files the last rescan, undo, open or conflict list read.
+    #[doc(hidden)]
+    pub fn page_reads(&self) -> usize {
+        self.page_reads.get()
+    }
+
     /// The change feed, oldest first (SPEC 5.0.7).
     pub fn changes(&self) -> Vec<ChangeRecord> {
         self.feed.records()
     }
 
-    /// The files of the open workspace that are conflicted as the session last saw it.
-    pub(crate) fn conflicted_paths(&self) -> Vec<String> {
+    /// The page files as they are now; only those that changed since the session last saw them
+    /// are read.
+    pub(crate) fn current_view(&self) -> Result<Snapshot, CmdError> {
+        let files = self.files.as_deref().ok_or_else(no_workspace)?;
         let id = self.workspace_id();
-        let tree = self.files.as_deref().and_then(|f| scan_source(&rescan::Through(f), id.as_deref()).ok());
-        rescan::conflicted(&self.snapshot, tree.as_ref()).into_iter().collect()
+        let now = self.clock_ms();
+        let (view, reads) =
+            catch_unwind(AssertUnwindSafe(|| rescan::walk(files, id.as_deref(), &self.snapshot, now))).map_err(|_| CmdError::internal())??;
+        self.page_reads.set(reads);
+        Ok(view)
     }
 
-    /// Whether the file holds conflict markers now; it is read only when it changed since the
-    /// session last saw it.
-    pub(crate) fn holds_markers(&self, path: &str) -> bool {
-        let Some(files) = self.files.as_deref() else { return false };
-        match self.snapshot.get(path) {
-            Some(seen) if seen.stamp().is_some() && files.stamp(path).ok().flatten().as_deref() == seen.stamp() => seen.marked,
-            _ => files.read(path).ok().flatten().is_some_and(|b| conflicts::marked(&b)),
-        }
+    /// The conflicted files and the notices of a workspace just opened.
+    pub(crate) fn found_at_open(&self) -> (Vec<String>, Vec<Value>) {
+        let notices = if self.scanned {
+            workspace::notices_of(Ok(rescan::unreadable(&self.snapshot)))
+        } else {
+            workspace::notices_of(Err::<std::iter::Empty<_>, _>(CmdError::internal()))
+        };
+        (rescan::conflicted(&self.snapshot).into_iter().collect(), notices)
     }
 
     /// `workspace.rescan` (commands.md §2): compares the page files with what the session knew,
@@ -290,30 +319,52 @@ impl Session {
         let scope = rescan::Scope::parse(params)?;
         let workspace_id = self.workspace.as_ref().map(|w| w.manifest().id_text.clone()).ok_or_else(no_workspace)?;
         let files = self.files.as_deref().ok_or_else(no_workspace)?;
-        let mut found =
-            catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope))).map_err(|_| CmdError::internal())??;
+        let now = self.clock_ms();
+        let (mut found, reads) =
+            catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope, now))).map_err(|_| CmdError::internal())??;
+        self.page_reads.set(reads);
         let reloaded: HashSet<String> = found.reloaded().cloned().collect();
         let external: Vec<FileChange> = found.reloaded().map(|p| (p.clone(), self.snapshot.get(p).cloned(), found.now.get(p).cloned())).collect();
+        let was = rescan::duplicated(&self.snapshot);
+        let doubled: HashSet<String> = rescan::duplicated(&found.now).difference(&was).cloned().collect();
         if !reloaded.is_empty() {
             let dropped = self.history.drop_touching(&reloaded);
-            for path in dropped.iter().take(NOTICES_MAX) {
-                let file = found.now.get(path).or_else(|| self.snapshot.get(path));
-                let name = file.and_then(|f| f.title.as_deref()).filter(|t| !t.is_empty()).unwrap_or(path);
-                let message = format!("Undo history for {name} was cleared because the file changed outside NoteCraft");
-                found.notices.push(json!({ "code": "undo_history_cleared", "message": message, "path": path }));
-            }
+            let notices = self.undo_notices(&dropped, &found.now);
+            found.notices.extend(notices);
             self.edit.borrow_mut().coalesce = None;
             self.seen.borrow_mut().retain(|path, _| !reloaded.contains(path));
         }
-        self.feed.record(external, None, self.clock_ms());
+        self.feed.record(external, None, now, &doubled);
         for path in &reloaded {
             self.search.get_mut().touch(path);
-            match found.now.get(path) {
-                Some(file) => self.snapshot.insert(path.clone(), file.clone()),
-                None => self.snapshot.remove(path),
-            };
+            if !found.now.contains_key(path) {
+                self.snapshot.remove(path);
+            }
+        }
+        // What was read again and found unchanged need not be read the next time.
+        for (path, file) in found.now.iter().filter(|(p, _)| scope.holds(p)) {
+            self.snapshot.insert(path.clone(), file.clone());
         }
         Ok(found.to_json())
+    }
+
+    /// What the person is told of the undo steps dropped for `paths`.
+    fn undo_notices(&self, paths: &BTreeSet<String>, now: &Snapshot) -> Vec<Value> {
+        let mut out: Vec<Value> = paths
+            .iter()
+            .take(NOTICES_MAX)
+            .map(|path| {
+                let file = now.get(path).or_else(|| self.snapshot.get(path));
+                let name = file.and_then(|f| f.title.as_deref()).filter(|t| !t.is_empty()).unwrap_or(path);
+                let message = format!("Undo history for {name} was cleared because the file changed outside NoteCraft");
+                json!({ "code": "undo_history_cleared", "message": message, "path": path })
+            })
+            .collect();
+        if paths.len() > NOTICES_MAX {
+            let count = paths.len() - NOTICES_MAX;
+            out.push(json!({ "code": "notices_truncated", "message": "Undo history was cleared for more files than are listed", "count": count }));
+        }
+        out
     }
 
     /// The gate for commands that change files: read-only first, then the write root.
@@ -421,22 +472,22 @@ impl Session {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = Ctx::new(self, actor.clone());
             let value = handler(&mut ctx, map)?;
-            conflicts::guard(&ctx, id, removes_copy(id, map))?;
+            let copies = conflicts::guard(&ctx, id, copy_path(id, map))?;
             let extra = ctx.take_extra();
-            Ok::<_, CmdError>((value, extra, ctx.into_staged()))
+            Ok::<_, CmdError>((value, extra, ctx.into_staged(), copies))
         }));
-        let (value, (typing, mid), staged) = match outcome {
+        let (value, (typing, mid), staged, copies) = match outcome {
             Ok(r) => r?,
             Err(_) => return Err(CmdError::internal()),
         };
         let changes = self.commit(id, actor, staged)?;
         let selection = (selected_before, self.edit.borrow().selection);
-        let step = Step { command: id.to_string(), actor: actor.clone(), changes, selection };
+        let step = Step { command: id.to_string(), actor: actor.clone(), changes, selection, copies };
         match typing {
             Some(t) => self.record_typing(step, t, mid),
             None => self.history.push(step),
         }
-        Ok(value)
+        Ok(with_notices(value, std::mem::take(&mut self.dropped)))
     }
 
     /// Records a typing step: it joins the previous one when `t.merge`; a command that converted
@@ -453,9 +504,21 @@ impl Session {
                 let second = Change { path: c.path, before: Some(bytes), after: c.after };
                 let (before, after) = step.selection;
                 let typed = after.map(|s| Selection { from: t.typed_to, to: t.typed_to, ..s });
-                let typing = Step { command: step.command.clone(), actor: step.actor.clone(), changes: vec![first], selection: (before, typed) };
+                let typing = Step {
+                    command: step.command.clone(),
+                    actor: step.actor.clone(),
+                    changes: vec![first],
+                    selection: (before, typed),
+                    copies: Vec::new(),
+                };
                 merge(&mut self.history, typing, t.merge);
-                self.history.push(Step { command: step.command, actor: step.actor, changes: vec![second], selection: (typed, after) });
+                self.history.push(Step {
+                    command: step.command,
+                    actor: step.actor,
+                    changes: vec![second],
+                    selection: (typed, after),
+                    copies: Vec::new(),
+                });
             } else {
                 self.history.push(step);
             }
@@ -521,9 +584,14 @@ impl Session {
         };
         if !changes.is_empty() {
             let selection = (snapshot.selection, self.edit.borrow().selection);
-            self.history.push(Step { command: "batch".to_string(), actor: actor.clone(), changes, selection });
+            self.history.push(Step { command: "batch".to_string(), actor: actor.clone(), changes, selection, copies: staging.copies });
         }
-        Ok(staging.results)
+        let mut results = staging.results;
+        let notices = std::mem::take(&mut self.dropped);
+        if let Some(last) = results.pop() {
+            results.push(with_notices(last, notices));
+        }
+        Ok(results)
     }
 
     /// Runs the handlers of a batch without writing: each command's staged changes go to
@@ -532,8 +600,10 @@ impl Session {
     fn stage_all(&mut self, commands: &[(String, Value)], actor: &Actor) -> Result<Staging, (usize, CmdError)> {
         let mut results = Vec::with_capacity(commands.len());
         let mut owners: HashMap<String, usize> = HashMap::new();
+        let mut copies = Vec::new();
         for (i, (id, params)) in commands.iter().enumerate() {
-            let (value, staged) = self.stage_one(id, params, actor).map_err(|e| (i, e))?;
+            let (value, staged, removed) = self.stage_one(id, params, actor).map_err(|e| (i, e))?;
+            copies.extend(removed);
             if let Some((path, _)) = staged.iter().find(|(p, _)| is_reserved(p)) {
                 return Err((i, reserved(path)));
             }
@@ -546,11 +616,11 @@ impl Session {
             results.push(value);
         }
         let ops = self.pending.take().map(Pending::into_ops).unwrap_or_default();
-        Ok(Staging { results, ops, owners })
+        Ok(Staging { results, ops, owners, copies })
     }
 
     /// One command of a batch: the gates of `run`, then the handler, under the batch's lock.
-    fn stage_one(&mut self, id: &str, params: &Value, actor: &Actor) -> Result<(Value, Vec<Staged>), CmdError> {
+    fn stage_one(&mut self, id: &str, params: &Value, actor: &Actor) -> Result<(Value, Vec<Staged>, Vec<String>), CmdError> {
         let spec = self.registry.get(id).copied().ok_or_else(|| CmdError::new(ErrorCode::UnknownCommand, "unknown command"))?;
         let Handler::Apply(handler) = spec.run else {
             return Err(CmdError::invalid(None, format!("{} cannot run inside a batch", clipped(id))));
@@ -567,8 +637,8 @@ impl Session {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             let mut ctx = Ctx::new(self, actor.clone());
             let value = handler(&mut ctx, map)?;
-            conflicts::guard(&ctx, id, removes_copy(id, map))?;
-            Ok::<_, CmdError>((value, ctx.into_staged()))
+            let copies = conflicts::guard(&ctx, id, copy_path(id, map))?;
+            Ok::<_, CmdError>((value, ctx.into_staged(), copies))
         }));
         match outcome {
             Ok(r) => r,
@@ -658,15 +728,7 @@ impl Session {
                 .with_detail("path", c.path.as_str()));
             }
         }
-        if !matches!(step.command.as_str(), "page.setMarkdown" | "page.delete") && self.workspace.is_some() {
-            let tree = scan_source(&rescan::Through(files), self.workspace_id().as_deref())?;
-            let duplicated = conflicts::duplicated(&tree);
-            if let Some(c) = step.changes.iter().find(|c| duplicated.contains(&c.path)) {
-                return Err(CmdError::new(ErrorCode::Conflict, format!("another file carries the id of {}; nothing was changed", c.path))
-                    .with_detail("reason", "duplicate_id")
-                    .with_detail("path", c.path.as_str()));
-            }
-        }
+        self.check_copies(step, undo)?;
         let ops: Vec<Staged> = if undo {
             step.changes.iter().rev().map(|c| (c.path.clone(), target(c))).collect()
         } else {
@@ -684,11 +746,39 @@ impl Session {
         }
         if undo {
             self.history.undone();
-            Ok(json!({ "undone": command }))
+            Ok(with_notices(json!({ "undone": command }), std::mem::take(&mut self.dropped)))
         } else {
             self.history.redone();
-            Ok(json!({ "redone": command }))
+            Ok(with_notices(json!({ "redone": command }), std::mem::take(&mut self.dropped)))
         }
+    }
+
+    /// Undo and redo never rewrite or delete a file that another file has since taken the id of.
+    /// (A file that got markers since no longer holds what the step left, so it is refused
+    /// already.) The redo of a copy's removal needs another copy still.
+    fn check_copies(&self, step: &Step, undo: bool) -> Result<(), CmdError> {
+        let view = self.current_view()?;
+        let copies = rescan::copies(&view);
+        let refused = |path: &str, reason: &str, what: &str| {
+            Err(CmdError::new(ErrorCode::Conflict, format!("{what} {path}; nothing was changed"))
+                .with_detail("reason", reason)
+                .with_detail("path", path))
+        };
+        for c in &step.changes {
+            let (now, target) = if undo { (&c.after, &c.before) } else { (&c.before, &c.after) };
+            if now.is_none() || now == target {
+                continue;
+            }
+            let others = view.get(&c.path).and_then(|f| f.item).and_then(|id| copies.get(&id));
+            if target.is_none() && step.copies.contains(&c.path) {
+                if others.is_none() {
+                    return refused(&c.path, "last_copy", "no other file carries the id any more: the only copy is");
+                }
+            } else if others.is_some_and(|all| all.iter().any(|p| *p != c.path && !step.copies.iter().any(|gone| gone == p))) {
+                return refused(&c.path, "duplicate_id", "another file carries the id of");
+            }
+        }
+        Ok(())
     }
 
     /// Commits the staged changes (ADR 0003, 0008). The reserved-path check, the write gate and a
@@ -718,7 +808,7 @@ impl Session {
 
     /// Puts the changes of a committed command in the change feed and the snapshot. A file that
     /// was not what the session had last seen was first changed outside: that is its own record,
-    /// and the older undo steps on it are dropped.
+    /// and the older undo steps on it are dropped, with a notice.
     fn publish(&mut self, actor: &Actor, changes: &[Change]) {
         let id = self.workspace_id();
         let at_ms = self.clock_ms();
@@ -727,23 +817,33 @@ impl Session {
         let mut unnoticed = HashSet::new();
         for c in changes.iter().filter(|c| rescan::is_page_path(&c.path)) {
             let known = self.snapshot.get(&c.path).cloned();
-            let before = c.before.as_deref().map(|b| Seen::of(None, &c.path, Some(b), id.as_deref()));
-            if let (Some(known), Some(before)) = (&known, &before)
-                && known.rev != before.rev
-            {
-                external.push((c.path.clone(), Some(known.clone()), Some(before.clone())));
+            let before = c.before.as_deref().map(|b| Seen::of(None, &c.path, Some(b), id.as_deref(), 0));
+            let outside = match (&known, &before) {
+                (Some(known), Some(before)) => known.rev != before.rev,
+                (Some(_), None) => true,
+                // Without a whole view of the tree, an unknown file is not a new one.
+                (None, Some(_)) => self.scanned,
+                (None, None) => false,
+            };
+            if outside {
+                external.push((c.path.clone(), known, before.clone()));
                 unnoticed.insert(c.path.clone());
             }
             let stamp = self.files.as_deref().and_then(|f| f.stamp(&c.path).ok().flatten());
-            let after = c.after.as_deref().map(|b| Seen::of(stamp, &c.path, Some(b), id.as_deref()));
+            let after = c.after.as_deref().map(|b| Seen::of(stamp, &c.path, Some(b), id.as_deref(), at_ms));
             own.push((c.path.clone(), before, after.clone()));
             rescan::note_written(&mut self.snapshot, &c.path, after);
         }
         if !unnoticed.is_empty() {
-            self.history.drop_touching(&unnoticed);
+            let dropped = self.history.drop_touching(&unnoticed);
+            let notices = self.undo_notices(&dropped, &self.snapshot);
+            self.dropped.extend(notices);
         }
-        self.feed.record(external, None, at_ms);
-        self.feed.record(own, Some(actor), at_ms);
+        // Only a file that is new can make a duplicate here: the guard refuses the rest.
+        let created = external.iter().chain(&own).any(|(_, before, after)| before.is_none() && after.is_some());
+        let doubled = if created { rescan::duplicated(&self.snapshot) } else { HashSet::new() };
+        self.feed.record(external, None, at_ms, &doubled);
+        self.feed.record(own, Some(actor), at_ms, &doubled);
     }
 
     /// The two steps of a case-only rename: first the new files go to temporary names while the
@@ -895,8 +995,19 @@ fn temporary_name(files: &dyn Files, t: &Twin) -> Result<String, CmdError> {
 }
 
 /// `page.delete` with a `path` names the copy of a duplicated id to remove.
-fn removes_copy(id: &str, params: &Map<String, Value>) -> bool {
-    id == "page.delete" && params.contains_key("path")
+fn copy_path<'a>(id: &str, params: &'a Map<String, Value>) -> Option<&'a str> {
+    params.get("path").and_then(Value::as_str).filter(|_| id == "page.delete")
+}
+
+/// `result` with `more` added to its `notices`.
+fn with_notices(mut result: Value, more: Vec<Value>) -> Value {
+    if !more.is_empty()
+        && let Some(o) = result.as_object_mut()
+        && let Some(list) = o.entry("notices").or_insert_with(|| Value::Array(Vec::new())).as_array_mut()
+    {
+        list.extend(more);
+    }
+    result
 }
 
 fn id_error(e: GenError) -> CmdError {
@@ -960,6 +1071,8 @@ struct Staging {
     results: Vec<Value>,
     ops: Vec<Staged>,
     owners: HashMap<String, usize>,
+    /// The copies of a duplicated id that the batch removes.
+    copies: Vec<String>,
 }
 
 /// What the commands of a running batch staged: the last change per path, in order of first

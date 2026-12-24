@@ -2,7 +2,7 @@
 //! it or it was noticed on disk. Internal in v1 (no command, no file) and bounded: the oldest
 //! records go first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use notecraft_model::Id;
 use notecraft_store::Actor;
@@ -54,7 +54,8 @@ impl Feed {
 
     /// Adds the records of one batch of file changes: a file that leaves one path and appears at
     /// another with the same id is one `moved`.
-    pub fn record(&mut self, files: Vec<FileChange>, actor: Option<&Actor>, at_ms: u64) {
+    /// `doubled`: the files that now carry an id another file has.
+    pub fn record(&mut self, files: Vec<FileChange>, actor: Option<&Actor>, at_ms: u64, doubled: &HashSet<String>) {
         let mut gone: HashMap<Id, Vec<usize>> = HashMap::new();
         for (i, (_, before, after)) in files.iter().enumerate() {
             if after.is_none()
@@ -70,7 +71,7 @@ impl Feed {
             .filter(|(_, (_, before, _))| before.is_none())
             .filter_map(|(i, (_, _, after))| Some((i, gone.get_mut(&after.as_ref()?.item?)?.pop()?)))
             .collect();
-        let consumed: std::collections::HashSet<usize> = moved.values().copied().collect();
+        let consumed: HashSet<usize> = moved.values().copied().collect();
         for (i, (path, before, after)) in files.iter().enumerate() {
             if consumed.contains(&i) {
                 continue;
@@ -108,6 +109,7 @@ impl Feed {
             let change = match (before, after) {
                 (_, Some(new)) if new.marked && !before.is_some_and(|b| b.marked) => ChangeKind::Conflicted,
                 _ if moved.contains_key(&i) => ChangeKind::Moved,
+                (None, Some(_)) if doubled.contains(path) => ChangeKind::Conflicted,
                 (None, _) => ChangeKind::Created,
                 (_, None) => ChangeKind::Deleted,
                 (Some(old), Some(new)) if new.trashed && !old.trashed => ChangeKind::Trashed,

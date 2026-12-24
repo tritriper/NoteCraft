@@ -128,6 +128,8 @@ pub struct NotecraftApp {
     pub(crate) conflicts: Vec<Conflict>,
     /// The conflicts panel was just shown: its heading takes focus.
     pub(crate) focus_conflicts: bool,
+    /// Where focus was before the conflicts panel.
+    pub(crate) conflicts_return: Option<Focus>,
     /// Whether the window had focus at the last frame: getting it back reads the files again.
     window_focused: bool,
 }
@@ -168,6 +170,7 @@ impl NotecraftApp {
             editor: EditorState::default(),
             conflicts: Vec::new(),
             focus_conflicts: false,
+            conflicts_return: None,
             window_focused: true,
         };
         app.resolve_theme();
@@ -380,9 +383,14 @@ impl NotecraftApp {
         let result = self.session.run(id, params, actor);
         match &result {
             Ok(value) => {
-                if let Some(n) = value.get("notices").and_then(Value::as_array) {
-                    self.notices += n.len();
-                }
+                let notices = value.get("notices").and_then(Value::as_array);
+                self.notices += notices.map_or(0, Vec::len);
+                let cleared: Vec<&str> = notices
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| n.get("code") == Some(&json!("undo_history_cleared")))
+                    .filter_map(|n| n.get("message").and_then(Value::as_str))
+                    .collect();
                 if mutates {
                     if block_edit {
                         self.reload_page();
@@ -401,6 +409,9 @@ impl NotecraftApp {
                         }
                     } else if !self.conflicts.is_empty() {
                         self.status = self.conflict_count();
+                    }
+                    if !cleared.is_empty() {
+                        self.status = cleared.join(". ");
                     }
                 }
             }
@@ -567,7 +578,7 @@ impl NotecraftApp {
         if self.sidebar_visible() {
             ring.push(Focus::Tree);
         }
-        if (self.page.is_some() || self.source.is_some()) && self.view == View::Page {
+        if self.view == View::Conflicts || (self.page.is_some() || self.source.is_some()) && self.view == View::Page {
             ring.push(Focus::Page);
         }
         ring.push(Focus::Status);

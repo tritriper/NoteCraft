@@ -7,8 +7,8 @@ use egui::{Id, Sense, Ui, WidgetInfo};
 use notecraft_engine::{Actor, CmdResult};
 use serde_json::{Value, json};
 
-use crate::app::{NotecraftApp, View, tr};
-use crate::commands::{UI_OPEN_PAGE, UI_SOURCE_MODE, UI_TRASH};
+use crate::app::{Focus, NotecraftApp, View, tr};
+use crate::commands::{UI_CONFLICTS, UI_OPEN_PAGE, UI_SOURCE_MODE, UI_TRASH};
 
 pub(crate) const RESCAN: &str = "workspace.rescan";
 
@@ -32,7 +32,7 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("")
 }
 
-fn heading_id() -> Id {
+pub(crate) fn heading_id() -> Id {
     Id::unique("nc-conflicts-heading")
 }
 
@@ -41,7 +41,16 @@ impl Conflicted {
         let list = |key: &str| details.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
         Conflicted::Duplicate {
             paths: list("paths").iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            copies: list("copies").iter().map(|c| (text(c, "path").to_owned(), text(c, "markdown").to_owned())).collect(),
+            copies: list("copies")
+                .iter()
+                .map(|c| {
+                    let mut path = text(c, "path").to_owned();
+                    if c.get("truncated") == Some(&json!(true)) {
+                        path = format!("{path} ({})", tr("only part of this file is shown"));
+                    }
+                    (path, text(c, "markdown").to_owned())
+                })
+                .collect(),
         }
     }
 }
@@ -180,12 +189,13 @@ impl NotecraftApp {
             }
         });
         if close {
-            self.view = View::Page;
+            let _ = self.run_command(UI_CONFLICTS, &json!({ "show": false }));
         }
         if let Some((page, source)) = open {
             let _ = if source {
                 self.run_command(UI_SOURCE_MODE, &json!({ "page": page, "on": true }))
             } else {
+                self.focus_request = Some(Focus::Page);
                 self.run_command(UI_OPEN_PAGE, &json!({ "page": page }))
             };
         }
@@ -201,11 +211,16 @@ impl NotecraftApp {
             // A text not saved stays in source mode, and the panel does not cover it.
             self.leave_source()?;
             self.reload_conflicts();
+            if self.view != View::Conflicts {
+                self.conflicts_return = self.last_focus;
+            }
             self.view = View::Conflicts;
             self.sidebar_narrow = false;
             self.focus_conflicts = true;
-        } else {
+        } else if self.view == View::Conflicts {
+            // Closing removes the focused button: the focus goes back where it came from.
             self.view = View::Page;
+            self.focus_request = Some(self.conflicts_return.unwrap_or(Focus::Tree));
         }
         Ok(json!({ "show": show, "conflicts": self.conflicts.len() }))
     }

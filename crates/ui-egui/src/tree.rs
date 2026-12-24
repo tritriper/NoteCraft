@@ -2,7 +2,7 @@
 //! and the keyboard rules over those rows (AT-L1-02-d). Nothing here changes a page: a rule only
 //! says which command to run (rule 14).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -97,31 +97,36 @@ fn nodes(items: &Value, depth: usize) -> Vec<Node> {
 /// One row per id: files that carry the same id are one page of the tree (the page view names
 /// them all), and what lies below any of them is below that row.
 fn single(mut list: Vec<Node>) -> Vec<Node> {
-    fn prune(list: &mut Vec<Node>, seen: &mut HashSet<String>, extra: &mut Vec<(String, Vec<Node>)>) {
+    /// The children of the repeated rows, by the id they go under.
+    type Extra = HashMap<String, Vec<Node>>;
+    fn prune(list: &mut Vec<Node>, seen: &mut HashSet<String>, extra: &mut Extra) {
         list.retain_mut(|n| {
             let first = seen.insert(n.id.clone());
             if first {
                 prune(&mut n.children, seen, extra);
-            } else {
-                extra.push((n.id.clone(), std::mem::take(&mut n.children)));
+            } else if !n.children.is_empty() {
+                extra.entry(n.id.clone()).or_default().append(&mut n.children);
             }
             first
         });
     }
-    fn under<'a>(list: &'a mut [Node], id: &str) -> Option<&'a mut Node> {
-        list.iter_mut().find_map(|n| if n.id == id { Some(n) } else { under(&mut n.children, id) })
-    }
-    let mut seen = HashSet::new();
-    let mut extra = Vec::new();
-    prune(&mut list, &mut seen, &mut extra);
-    let mut next = 0;
-    while let Some((id, children)) = extra.get_mut(next).map(|e| (e.0.clone(), std::mem::take(&mut e.1))) {
-        next += 1;
-        let mut children = children;
-        prune(&mut children, &mut seen, &mut extra);
-        if let Some(node) = under(&mut list, &id) {
-            node.children.append(&mut children);
+    fn attach(list: &mut [Node], seen: &mut HashSet<String>, extra: &mut Extra) {
+        for n in list {
+            if let Some(mut children) = extra.remove(&n.id) {
+                prune(&mut children, seen, extra);
+                n.children.append(&mut children);
+            }
+            attach(&mut n.children, seen, extra);
         }
+    }
+    let (mut seen, mut extra) = (HashSet::new(), Extra::new());
+    prune(&mut list, &mut seen, &mut extra);
+    // A repeated row can lie below one that the walk has passed already: walk again for those,
+    // while a walk still finds one.
+    let mut left = usize::MAX;
+    while !extra.is_empty() && extra.len() < left {
+        left = extra.len();
+        attach(&mut list, &mut seen, &mut extra);
     }
     list
 }

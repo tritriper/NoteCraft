@@ -176,59 +176,113 @@ fn at_l1_13_b_a_page_with_markers_is_listed_at_open_and_read_only() {
     assert_eq!(w.files(), before);
 }
 
+/// A page to conflict later: real blocks to aim at.
+const BLOCKS: &str = "## Notes\n\nplain text\n\n- [ ] one\n- [ ] two\n  - nested\n";
+
+/// The text of the page with its first line of body in a conflict; every other block stays.
+fn conflict_in(text: &str) -> String {
+    text.replace("plain text\n", "<<<<<<< HEAD\nplain text\n=======\nother text\n>>>>>>> br\n")
+}
+
 /// Parameters that would make each mutating command write the conflicted page or a file with it.
 /// A command that is not listed here fails the sweep, so a new one has to be added.
-fn attacks(command: &str, rev: &str) -> Vec<Value> {
+fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
     let page = json!({ "page": C });
-    let block = |extra: Value| {
-        let mut p = json!({ "page": C, "block": "01JDX3Q5A0F9V8MPQRZZZZZZZ1" });
+    // Heading, paragraph, the items: one, two, nested.
+    let block = |i: usize, extra: Value| {
+        let mut p = json!({ "page": C, "block": blocks[i] });
         p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         p
     };
     match command {
-        "block.delete" | "block.indent" | "block.outdent" => vec![block(json!({}))],
+        "block.delete" => vec![block(1, json!({}))],
+        "block.indent" => vec![block(3, json!({}))],
+        "block.outdent" => vec![block(4, json!({}))],
         "block.insert" => vec![json!({ "page": C, "type": "paragraph", "markdown": "x" })],
-        "block.setChecked" => vec![block(json!({ "checked": true }))],
-        "block.setText" => vec![block(json!({ "markdown": "x" }))],
-        "block.turnInto" => vec![block(json!({ "type": "paragraph" }))],
-        "page.create" => vec![],
-        "page.delete" => vec![page.clone(), json!({ "page": C, "path": C_PATH })],
+        "block.setChecked" => vec![block(2, json!({ "checked": true }))],
+        "block.setText" => vec![block(1, json!({ "markdown": "x" }))],
+        "block.turnInto" => vec![block(1, json!({ "type": "heading", "level": 1 }))],
         "page.duplicate" => vec![page.clone(), json!({ "page": C, "withChildren": true })],
-        "page.emptyTrash" => vec![],
-        "page.move" => vec![json!({ "page": C, "parent": A }), json!({ "page": C, "before": B }), json!({ "page": K, "parent": C, "after": A })],
+        "page.move" => vec![json!({ "page": C, "parent": A }), json!({ "page": C, "before": B }), json!({ "page": K, "parent": A })],
         "page.rename" => vec![json!({ "page": C, "title": "x" })],
-        "page.renameFile" => vec![page.clone()],
-        "page.restore" => vec![page.clone()],
+        "page.renameFile" | "page.trash" => vec![page.clone()],
         "page.setIcon" => vec![json!({ "page": C, "icon": "🎬" })],
-        "page.setMarkdown" => vec![json!({ "page": C, "text": "x", "expectedRev": "0000000000" })],
-        "page.trash" => vec![page.clone()],
-        "section.replace" => vec![json!({ "page": C, "heading": "Notes", "markdown": "x", "expectedRev": rev })],
-        // They act on the selection, which no command can put in a conflicted page.
+        "section.replace" => vec![json!({ "page": C, "heading": "Notes", "markdown": "x" })],
+        // They act on the selection, made before the file became conflicted.
         "text.delete" => vec![json!({ "direction": "backward" })],
         "text.insert" => vec![json!({ "text": "x" })],
-        "text.splitBlock" => vec![],
-        "edit.undo" | "edit.redo" => vec![],
+        "text.splitBlock" => vec![json!({})],
+        "edit.undo" | "edit.redo" => vec![json!({})],
+        // Writes a new file only; its own refusal is tested below.
+        "page.create" => vec![],
+        // The one command that may write a conflicted file.
+        "page.setMarkdown" => vec![],
+        // For pages in the trash: swept on their own.
+        "page.delete" | "page.emptyTrash" | "page.restore" => vec![],
         other => panic!("{other} writes the workspace: add it to the conflict sweep"),
     }
 }
 
 #[test]
 fn at_l1_13_b_no_mutating_command_changes_a_conflicted_page() {
-    let mut w = W::standard();
-    let before = w.files();
-    let rev = w.rev(C);
     let commands: Vec<&str> = Registry::builtin().list().iter().filter(|c| c.mutates).map(|c| c.id).collect();
     assert!(commands.len() > 15, "{commands:?}");
     for command in commands {
-        for params in attacks(command, &rev) {
+        let count = attacks(command, &vec![String::new(); 5]).len();
+        for i in 0..count {
+            let mut w = W::new(&[
+                (A_PATH, &page(A, "Alpha", "a1", "a\n")),
+                (B_PATH, &page(B, "Beta", "a2", "b\n")),
+                (C_PATH, &page(C, "Clash", "a3", BLOCKS)),
+                (K_PATH, &page(K, "Kid", "a1", "k\n")),
+            ]);
+            // Steps to undo and to redo.
+            w.ok("page.setIcon", json!({ "page": C, "icon": "🎬" }));
+            w.ok("page.rename", json!({ "page": C, "title": "Clash two" }));
+            w.ok("edit.undo", json!({}));
+            let got = w.ok("page.get", json!({ "page": C, "format": "blocks" }));
+            let blocks: Vec<String> = got["blocks"].as_array().unwrap().iter().map(|b| b["block"].as_str().unwrap().to_string()).collect();
+            w.ok("select.set", json!({ "page": C, "block": blocks[1], "from": 2, "to": 2 }));
+            w.put(C_PATH, &conflict_in(&w.text(C_PATH)));
+            // The move of the child into Alpha is about the child: conflict it too.
+            if command == "page.move" {
+                w.put(K_PATH, &conflict_in(&page(K, "Kid", "a1", BLOCKS)));
+            }
+            let before = w.files();
+            let params = attacks(command, &blocks).remove(i);
             let e = w.run(command, params.clone()).expect_err(&format!("{command} {params}"));
-            assert_eq!(w.files(), before, "{command} {params}: {e}");
+            assert_eq!(e.code, ErrorCode::Conflict, "{command} {params}: {e}");
+            assert_eq!(w.files(), before, "{command} {params}");
         }
     }
-    // Where the command names the conflicted page itself, the answer says why.
-    for command in ["page.rename", "page.trash", "page.setIcon", "page.renameFile", "page.duplicate", "block.insert", "section.replace"] {
-        let params = attacks(command, &rev).remove(0);
-        assert_eq!(w.err(command, params).code, ErrorCode::Conflict, "{command}");
+}
+
+#[test]
+fn at_l1_13_b_the_trash_commands_keep_a_conflicted_page() {
+    let trashed = conflicted().replace("title: Clash\n", "title: Clash\ntrashed: 2026-11-25T10:14:03Z\n");
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n")), (C_PATH, &trashed)]);
+    let before = w.files();
+    for (command, params) in [
+        ("page.restore", json!({ "page": C })),
+        ("page.delete", json!({ "page": C })),
+        ("page.delete", json!({ "page": C, "path": C_PATH })),
+        ("page.emptyTrash", json!({})),
+    ] {
+        let e = w.err(command, params);
+        assert_eq!(e.code, ErrorCode::Conflict, "{command}: {e}");
+        assert_eq!(w.files(), before, "{command}");
+    }
+}
+
+#[test]
+fn a_move_that_would_rewrite_a_link_in_a_conflicted_or_duplicated_page_changes_nothing() {
+    let linking = page(A, "Alpha", "a1", "[Beta](beta-bbbbbbb1.md)\n");
+    for (path, text) in [(A_PATH, conflict_in(&format!("{linking}\nplain text\n"))), ("pages/copy-aaaaaaa1.md", linking.clone())] {
+        let mut w = W::new(&[(A_PATH, &linking), (B_PATH, &page(B, "Beta", "a2", "b\n")), (K_PATH, &page(K, "Kid", "a3", "k\n"))]);
+        w.put(path, &text);
+        let before = w.files();
+        assert_eq!(w.err("page.move", json!({ "page": B, "parent": K })).code, ErrorCode::Conflict, "{path}");
+        assert_eq!(w.files(), before, "{path}");
     }
 }
 
@@ -499,4 +553,214 @@ fn ten_thousand_files_with_one_id_are_listed_in_one_pass() {
     assert_eq!(w.ok("workspace.rescan", json!({}))["conflicts"].as_array().unwrap().len(), 10_000);
     let e = w.err("page.get", json!({ "page": A }));
     assert!(e.details["paths"].as_array().unwrap().len() <= 20 && e.details["copies"].as_array().unwrap().len() <= 2);
+}
+
+// ---- A base part (diff3, zdiff3) ----
+
+fn based(ours: &str, base: &str, theirs: &str) -> String {
+    format!("<<<<<<< HEAD\n{ours}||||||| base\n{base}=======\n{theirs}>>>>>>> br\n")
+}
+
+#[test]
+fn a_conflict_with_a_base_part_keeps_the_incoming_side_and_the_id() {
+    let body = page(C, "Clash", "a0", &format!("a\n{}after\n", based("mine\n", "old\n", "incoming\n")));
+    let mut w = W::new(&[(C_PATH, &body)]);
+    let e = w.err("page.get", json!({ "page": C }));
+    let theirs = e.details["theirs"].as_str().unwrap();
+    assert!(theirs.ends_with("a\nincoming\nafter\n") && !theirs.contains("old"), "{theirs}");
+    assert!(e.details["ours"].as_str().unwrap().ends_with("a\nmine\nafter\n"));
+
+    let renamed = format!("---\nid: {C}\n{}order: a0\n---\nbody\n", based("title: Mine\n", "title: Old\n", "title: Theirs\n"));
+    let mut w = W::new(&[(C_PATH, &renamed)]);
+    assert_eq!(w.conflicts(), vec![entry(C, C_PATH, "markers")]);
+    let e = w.err("page.get", json!({ "page": C }));
+    assert!(e.details["theirs"].as_str().unwrap().contains("title: Theirs\norder: a0\n---\nbody\n"), "{e:?}");
+    // The id is the page's: no third one is accepted.
+    let rev = w.rev(C);
+    let third = format!("---\nid: {A}\ntitle: x\n---\nbody\n");
+    assert_eq!(w.err("page.setMarkdown", json!({ "page": C, "text": third, "expectedRev": rev })).code, ErrorCode::InvalidParams);
+}
+
+// ---- page.delete with a path ----
+
+const P: &str = "pages/p-aaaaaaa1.md";
+const UNDER_P: &str = "pages/p-aaaaaaa1/x-ccccccc1.md";
+const BESIDE: &str = "pages/x-ccccccc1.md";
+
+#[test]
+fn a_path_does_not_delete_a_page_that_is_not_a_copy() {
+    let mut w =
+        W::new(&[(P, &page(A, "P", "a1", "p\n")), (UNDER_P, &conflict_in(&page(C, "X", "a1", BLOCKS))), (BESIDE, &page(C, "X", "a2", "x\n"))]);
+    let before = w.files();
+    let e = w.err("page.delete", json!({ "page": A, "path": P }));
+    assert_eq!(e.code, ErrorCode::Disabled, "a live page is trashed first: {e}");
+    assert_eq!(w.files(), before);
+    // In the trash it goes like any page, and the conflicted file below it keeps it there.
+    w.ok("page.trash", json!({ "page": A }));
+    let trashed = w.files();
+    assert_eq!(w.err("page.delete", json!({ "page": A, "path": P })).code, ErrorCode::Conflict);
+    assert_eq!(w.files(), trashed);
+}
+
+#[test]
+fn a_second_delete_of_a_copy_does_not_delete_the_last_one() {
+    let mut w = moved_twice();
+    w.ok("page.delete", json!({ "page": C, "path": AWAY }));
+    let before = w.files();
+    assert_eq!(w.err("page.delete", json!({ "page": C, "path": HOME })).code, ErrorCode::Disabled);
+    assert_eq!(w.files(), before);
+}
+
+// ---- Undo and redo ----
+
+#[test]
+fn undo_of_a_source_save_does_not_rewrite_a_file_that_has_got_a_copy() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    let rev = w.rev(A);
+    w.ok("page.setMarkdown", json!({ "page": A, "text": page(A, "Alpha", "a1", "new\n"), "expectedRev": rev }));
+    w.put("pages/copy-aaaaaaa1.md", &w.text(A_PATH));
+    let before = w.files();
+    assert_eq!(w.err("edit.undo", json!({})).code, ErrorCode::Conflict);
+    assert_eq!(w.files(), before);
+}
+
+#[test]
+fn redo_of_a_copy_deletion_needs_another_copy_still() {
+    let mut w = moved_twice();
+    let both = w.files();
+    w.ok("page.delete", json!({ "page": C, "path": AWAY }));
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.files(), both);
+    w.ok("edit.redo", json!({}));
+    w.ok("edit.undo", json!({}));
+    std::fs::remove_file(w.ws.join(HOME)).unwrap();
+    let before = w.files();
+    assert_eq!(w.err("edit.redo", json!({})).code, ErrorCode::Conflict, "it is the only copy now");
+    assert_eq!(w.files(), before);
+}
+
+#[test]
+fn a_batch_that_holds_a_copy_deletion_is_undone_and_redone() {
+    let mut w = moved_twice();
+    let both = w.files();
+    let commands =
+        vec![("page.delete".to_string(), json!({ "page": C, "path": AWAY })), ("page.rename".to_string(), json!({ "page": C, "title": "One" }))];
+    w.s.batch(&commands, &Actor::app()).unwrap();
+    let after = w.files();
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.files(), both);
+    w.ok("edit.redo", json!({}));
+    assert_eq!(w.files(), after);
+}
+
+// ---- Notices and the feed ----
+
+fn cleared(result: &Value) -> bool {
+    result["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["code"] == json!("undo_history_cleared") && n["path"] == json!(A_PATH)))
+}
+
+#[test]
+fn a_command_that_drops_undo_steps_says_so() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    w.ok("page.rename", json!({ "page": A, "title": "Two" }));
+    w.put(A_PATH, &page(A, "Outside", "a1", "a\n"));
+    let r = w.ok("page.setIcon", json!({ "page": A, "icon": "🎬" }));
+    assert!(cleared(&r), "{r}");
+    assert!(!cleared(&w.ok("page.setIcon", json!({ "page": A, "icon": null }))), "said once");
+}
+
+#[test]
+fn a_file_created_or_deleted_outside_and_then_written_has_its_own_record() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    w.put(B_PATH, &page(B, "Beta", "a2", "b\n"));
+    w.ok("page.rename", json!({ "page": B, "title": "Two" }));
+    let kinds = |w: &W| w.s.changes().iter().map(|r| (r.change, r.actor.is_none())).collect::<Vec<_>>();
+    assert_eq!(kinds(&w), [(ChangeKind::Created, true), (ChangeKind::Changed, false)]);
+    std::fs::remove_file(w.ws.join(B_PATH)).unwrap();
+    w.ok("test.appendLine", json!({ "path": B_PATH, "line": "again" }));
+    assert_eq!(kinds(&w)[2..], [(ChangeKind::Deleted, true), (ChangeKind::Created, false)]);
+}
+
+#[test]
+fn a_copy_that_appears_is_recorded_as_conflicted() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    w.put("pages/copy-aaaaaaa1.md", &w.text(A_PATH));
+    w.ok("workspace.rescan", json!({}));
+    assert_eq!(w.s.changes().iter().map(|r| r.change).collect::<Vec<_>>(), [ChangeKind::Conflicted]);
+}
+
+#[test]
+fn the_feed_holds_one_batch_after_its_commit_and_nothing_of_a_failed_one() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n")), (B_PATH, &page(B, "Beta", "a2", "b\n"))]);
+    let rename = |id: &str, title: &str| ("page.rename".to_string(), json!({ "page": id, "title": title }));
+    w.s.batch(&[rename(A, "x"), rename(C, "y")], &Actor::app()).unwrap_err();
+    assert!(w.s.changes().is_empty());
+    w.s.batch(&[rename(A, "x"), rename(B, "y")], &Actor::app()).unwrap();
+    assert_eq!(w.s.changes().len(), 2);
+}
+
+// ---- Text that would make a conflict ----
+
+#[test]
+fn an_ordinary_command_never_makes_a_page_conflicted() {
+    let fence = "```\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n```\n";
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "## Notes\n\ntext\n"))]);
+    let before = w.files();
+    for (command, params) in [
+        ("section.replace", json!({ "page": A, "heading": "Notes", "markdown": fence })),
+        ("page.create", json!({ "title": "New", "markdown": fence })),
+    ] {
+        let e = w.err(command, params);
+        assert_eq!(e.code, ErrorCode::InvalidParams, "{command}: {e}");
+        assert_eq!(w.files(), before, "{command}");
+    }
+    // Block text with marker lines is refused or written so that it is no conflict.
+    let _ = w.run("block.insert", json!({ "page": A, "type": "paragraph", "markdown": "<<<<<<< a\n=======\n>>>>>>> b" }));
+    assert!(w.conflicts().is_empty());
+}
+
+#[test]
+fn set_markdown_with_markers_refuses_the_id_of_another_page() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n")), (B_PATH, &page(B, "Beta", "a2", "b\n"))]);
+    let before = w.files();
+    let rev = w.rev(A);
+    for text in
+        [conflict_in(&page(B, "Alpha", "a1", "plain text\n")), format!("---\n{}---\nx\n", based(&format!("id: {A}\n"), "", &format!("id: {B}\n")))]
+    {
+        let e = w.err("page.setMarkdown", json!({ "page": A, "text": text, "expectedRev": rev }));
+        assert_eq!(e.code, ErrorCode::InvalidParams, "{e}");
+        assert_eq!(w.files(), before);
+    }
+}
+
+// ---- Cost ----
+
+/// Makes every page file look written long ago, so that its size and time can be trusted.
+fn settle(w: &W) {
+    let then = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for path in w.files().keys() {
+        std::fs::File::options().write(true).open(w.ws.join(path)).unwrap().set_modified(then).unwrap();
+    }
+}
+
+#[test]
+fn a_rescan_and_an_undo_read_no_page_that_did_not_change() {
+    let mut w = W::new(&[]);
+    for i in 0..50 {
+        w.put(&format!("pages/p{i}.md"), &format!("page {i}\n"));
+    }
+    w.put(A_PATH, &page(A, "Alpha", "a1", "a\n"));
+    settle(&w);
+    w.ok("workspace.rescan", json!({}));
+    assert_eq!(w.ok("workspace.rescan", json!({}))["changed"], json!([]));
+    assert_eq!(w.s.page_reads(), 0);
+    // Reopening the same workspace reuses what the session knows.
+    w.reopen();
+    assert_eq!(w.s.page_reads(), 0);
+    w.ok("page.rename", json!({ "page": A, "title": "Two" }));
+    w.ok("edit.undo", json!({}));
+    assert!(w.s.page_reads() <= 1, "{}", w.s.page_reads());
+    w.put("pages/p7.md", "changed, longer than it was\n");
+    assert_eq!(w.ok("workspace.rescan", json!({}))["changed"], json!(["pages/p7.md"]));
+    assert!((1..=2).contains(&w.s.page_reads()), "{}", w.s.page_reads());
 }

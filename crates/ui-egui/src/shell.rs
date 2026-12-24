@@ -840,6 +840,7 @@ impl NotecraftApp {
     fn focus_pass(&mut self, ctx: &egui::Context) {
         let id_of = |f: Focus, app: &NotecraftApp| match f {
             Focus::Tree => app.tree.cursor.as_deref().map(row_id),
+            Focus::Page if app.view == View::Conflicts => Some(crate::conflicts::heading_id()),
             Focus::Page if app.source.is_some() => Some(source::editor_id()),
             Focus::Page => Some(app.caret_widget().unwrap_or_else(page_id)),
             Focus::Status => Some(status_id()),

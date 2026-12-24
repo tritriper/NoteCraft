@@ -101,7 +101,18 @@ fn at_l1_13_a_an_unsaved_source_text_is_never_replaced() {
     item(&w.h, Role::MultilineTextInput, "Markdown source").type_text("mine");
     w.h.run();
     let outside = w.file().replace("first line", "theirs");
-    w.away(|w| std::fs::write(&w.file, &outside).unwrap());
+    let beta = std::fs::read_dir(w.project.join("notecraft").join("pages"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("beta"))
+        .unwrap();
+    w.away(|w| {
+        std::fs::write(&w.file, &outside).unwrap();
+        let text = std::fs::read_to_string(&beta).unwrap().replace("title: Beta", "title: Gamma");
+        std::fs::write(&beta, text).unwrap();
+    });
+    assert!(find(&w.h, Role::TreeItem, "Gamma").is_some(), "the rescan ran: {:?}", w.labels());
     let shown = item(&w.h, Role::MultilineTextInput, "Markdown source").accesskit_node().value().unwrap();
     assert!(shown.contains("mine") && !shown.contains("theirs"), "{shown}");
     press(&mut w.h, Modifiers::COMMAND, Key::S);
@@ -183,4 +194,24 @@ fn at_l1_13_c_the_conflicts_panel_lists_them_and_opens_one_from_the_keyboard() {
     }
     press(&mut w.h, Modifiers::NONE, Key::Enter);
     assert!(find(&w.h, Role::MultilineTextInput, "Markdown source").is_some(), "{:?}", w.labels());
+}
+
+#[test]
+fn f6_reaches_the_conflicts_panel_and_closing_it_returns_the_focus() {
+    let mut w = W::new("us13-f6", marked);
+    item(&w.h, Role::TreeItem, "Alpha").focus();
+    w.h.run();
+    let heading = |w: &W| item(&w.h, Role::Heading, "Conflicts").is_focused();
+    w.h.state_mut().run_command(UI_CONFLICTS, &json!({})).unwrap();
+    w.h.run();
+    assert!(heading(&w));
+    // Away and back again.
+    press(&mut w.h, Modifiers::NONE, Key::F6);
+    assert!(!heading(&w));
+    press(&mut w.h, Modifiers::SHIFT, Key::F6);
+    assert!(heading(&w), "{:?}", w.labels());
+    item(&w.h, Role::Button, "Close conflicts").focus();
+    w.h.run();
+    press(&mut w.h, Modifiers::NONE, Key::Enter);
+    assert!(item(&w.h, Role::TreeItem, "Alpha").is_focused(), "back where it was");
 }

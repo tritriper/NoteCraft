@@ -569,22 +569,41 @@ fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
 /// The most of one side or copy of a conflict that an error carries, in bytes.
 const SIDE_MAX: usize = 1 << 20;
 
-fn clip(text: &str) -> &str {
-    let mut end = text.len().min(SIDE_MAX);
-    while !text.is_char_boundary(end) {
+/// `text`, or, when it is too long for an error, what starts at character `at` (where the conflict
+/// is), and whether it was cut.
+fn clip(text: &str, at: usize) -> (&str, bool) {
+    if text.len() <= SIDE_MAX {
+        return (text, false);
+    }
+    let from = text.char_indices().nth(at).map_or(0, |(i, _)| i);
+    let rest = text.get(from..).unwrap_or("");
+    let mut end = rest.len().min(SIDE_MAX);
+    while !rest.is_char_boundary(end) {
         end -= 1;
     }
-    text.get(..end).unwrap_or("")
+    (rest.get(..end).unwrap_or(""), true)
 }
 
-/// The refusal of a page with markers, with both sides for the caller to read.
+/// The characters of the lines that two texts share before they first differ.
+fn shared(a: &str, b: &str) -> usize {
+    a.split_inclusive('\n').zip(b.split_inclusive('\n')).take_while(|(x, y)| x == y).map(|(x, _)| x.chars().count()).sum()
+}
+
+/// The refusal of a page with markers, with both sides for the caller to read: `conflictAt` is the
+/// character where the first conflict starts in each, `lengths` their sizes when one was cut.
 fn with_sides(ctx: &Ctx<'_>, page: &Page, e: CmdError) -> CmdError {
     if e.details.get("reason") != Some(&json!("conflicted")) {
         return e;
     }
     let Ok((text, _)) = read_source(ctx, page) else { return e };
+    let at = text.split_inclusive('\n').take_while(|l| !l.trim_start_matches('\u{FEFF}').starts_with("<<<<<<<")).map(|l| l.chars().count()).sum();
     let (ours, theirs) = frontmatter::conflict_sides(&text);
-    e.with_detail("ours", clip(&ours)).with_detail("theirs", clip(&theirs))
+    let ((a, cut_a), (b, cut_b)) = (clip(&ours, at), clip(&theirs, at));
+    let mut e = e.with_detail("ours", a).with_detail("theirs", b).with_detail("conflictAt", at as u64);
+    if cut_a || cut_b {
+        e = e.with_detail("truncated", true).with_detail("lengths", json!({ "ours": ours.chars().count(), "theirs": theirs.chars().count() }));
+    }
+    e
 }
 
 /// The refusal of a duplicated id, with the text of the first two copies.
@@ -592,11 +611,23 @@ fn with_copies(ctx: &Ctx<'_>, tree: &Tree, id: Id, e: CmdError) -> CmdError {
     if e.details.get("reason") != Some(&json!("duplicate_id")) {
         return e;
     }
-    let copies: Vec<Value> = tree
-        .find(id)
+    let texts: Vec<(&str, String)> =
+        tree.find(id).iter().take(2).filter_map(|p| read_source(ctx, p).ok().map(|(text, _)| (p.path.as_str(), text))).collect();
+    let at = match texts.as_slice() {
+        [(_, a), (_, b)] => shared(a, b),
+        _ => 0,
+    };
+    let copies: Vec<Value> = texts
         .iter()
-        .take(2)
-        .filter_map(|p| read_source(ctx, p).ok().map(|(text, _)| json!({ "path": p.path, "markdown": clip(&text) })))
+        .map(|(path, text)| {
+            let (part, cut) = clip(text, at);
+            let mut copy = json!({ "path": path, "markdown": part, "conflictAt": at });
+            if cut && let Some(o) = copy.as_object_mut() {
+                o.insert("truncated".to_string(), json!(true));
+                o.insert("length".to_string(), json!(text.chars().count()));
+            }
+            copy
+        })
         .collect();
     e.with_detail("copies", Value::Array(copies))
 }
