@@ -35,6 +35,23 @@ struct Due {
     notices: Vec<Value>,
 }
 
+/// What a watcher's path holds, compared with what the session knows.
+enum OnDisk {
+    Known,
+    Changed,
+    /// The parent folder has to be looked at.
+    Parent,
+}
+
+/// The names in the folders listed while looking at a watcher's paths.
+type Listings = HashMap<String, HashSet<String>>;
+
+/// Whether the folder of `path` lists it under exactly this name.
+fn listed(files: &dyn Files, path: &str, listings: &mut Listings) -> bool {
+    let Some((parent, name)) = path.rsplit_once('/') else { return true };
+    listings.entry(parent.to_string()).or_insert_with(|| files.list(parent).unwrap_or_default().into_iter().map(|e| e.name).collect()).contains(name)
+}
+
 /// The most undo notices one rescan reports.
 const NOTICES_MAX: usize = 200;
 
@@ -223,25 +240,49 @@ impl Session {
         self.workspace.as_ref().map(|w| w.dir())
     }
 
-    /// Whether what is at `path` (a page file or a folder under `pages/`) is what the session
-    /// last knew: true after its own writes. Reads only; `false` when it cannot tell.
-    pub(crate) fn matches_disk(&self, path: &str) -> bool {
-        let Some(files) = self.files.as_deref() else { return true };
-        catch_unwind(AssertUnwindSafe(|| {
-            if rescan::is_page_path(path) {
-                return match (self.snapshot.get(path), files.read(path)) {
-                    (Some(known), Ok(Some(bytes))) => known.rev == Some(rev_of(&bytes)),
-                    (None, Ok(None)) => true,
-                    _ => false,
-                };
+    /// What `workspace.rescan` has to look at for `paths` (page files or folders under `pages/`)
+    /// that something happened to: nothing where the disk holds what the session last knew, as
+    /// after its own writes; else the path, or its parent folder when a rescan of the path alone
+    /// would miss something. Reads only.
+    pub(crate) fn rescan_scopes(&self, paths: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+        let Some(files) = self.files.as_deref() else { return BTreeSet::new() };
+        let mut listings = Listings::new();
+        paths
+            .into_iter()
+            .filter_map(|path| match catch_unwind(AssertUnwindSafe(|| self.on_disk(files, &path, &mut listings))).unwrap_or(OnDisk::Changed) {
+                OnDisk::Known => None,
+                OnDisk::Changed => Some(path),
+                OnDisk::Parent => path.rsplit_once('/').map(|(parent, _)| parent.to_string()),
+            })
+            .collect()
+    }
+
+    fn on_disk(&self, files: &dyn Files, path: &str, listings: &mut Listings) -> OnDisk {
+        let below = format!("{path}/");
+        let known_below = || self.snapshot.range(below.clone()..).take_while(|(p, _)| p.starts_with(&below));
+        let has_below = known_below().next().is_some();
+        let same = if rescan::is_page_path(path) {
+            match (self.snapshot.get(path), files.read(path)) {
+                (Some(known), Ok(Some(bytes))) => known.rev == Some(rev_of(&bytes)),
+                // Gone, but it was a folder of pages whose name ends like a page file.
+                (None, Ok(None)) if has_below => return OnDisk::Parent,
+                (None, Ok(None)) => return OnDisk::Known,
+                _ => false,
             }
+        } else {
             let id = self.workspace_id();
-            let Ok((now, _)) = rescan::walk_below(files, id.as_deref(), &self.snapshot, self.clock_ms(), path) else { return false };
-            let below = format!("{path}/");
-            let known = self.snapshot.range(below.clone()..).take_while(|(p, _)| p.starts_with(&below));
-            known.count() == now.len() && now.iter().all(|(p, f)| self.snapshot.get(p).is_some_and(|k| k.same(f)))
-        }))
-        .unwrap_or(false)
+            let Ok((now, _)) = rescan::walk_below(files, id.as_deref(), &self.snapshot, self.clock_ms(), path) else { return OnDisk::Changed };
+            known_below().count() == now.len() && now.iter().all(|(p, f)| self.snapshot.get(p).is_some_and(|k| k.same(f)))
+        };
+        if !same {
+            return OnDisk::Changed;
+        }
+        // Where the file system ignores case, the old spelling of a renamed file or folder still
+        // reads; its folder's listing tells the two apart.
+        if (has_below || self.snapshot.contains_key(path)) && !listed(files, path, listings) {
+            return OnDisk::Parent;
+        }
+        OnDisk::Known
     }
 
     /// Whether the open workspace refuses changes.
@@ -1425,5 +1466,37 @@ mod case_only_tests {
         assert_eq!(names, [NEW, "pages/name-aaaaaaa1/data.csv"]);
         assert_eq!(journals(&s), 0);
         assert!(!s.read_only());
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use crate::files::{DirEntry, EntryKind, FileError};
+
+    /// One file under `pages/`, on a file system that ignores case.
+    struct AnyCase(&'static str);
+
+    impl Files for AnyCase {
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+            Ok(path.eq_ignore_ascii_case(&format!("pages/{}", self.0)).then(|| b"same".to_vec()))
+        }
+        fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+            Ok((folder == "pages").then(|| DirEntry { name: self.0.to_string(), kind: EntryKind::File }).into_iter().collect())
+        }
+        fn write(&mut self, _path: &str, _bytes: &[u8]) -> Result<(), FileError> {
+            Ok(())
+        }
+        fn remove(&mut self, _path: &str) -> Result<(), FileError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_rename_that_only_changes_case_has_the_folder_read_again() {
+        let mut session = Session::with_files(Registry::builtin(), Box::new(AnyCase("a.md")));
+        session.snapshot.insert("pages/A.md".to_string(), Seen::of(None, "pages/A.md", Some(b"same"), None, 0));
+        let scopes = session.rescan_scopes(["pages/A.md".to_string()]);
+        assert_eq!(scopes.into_iter().collect::<Vec<_>>(), ["pages"]);
     }
 }

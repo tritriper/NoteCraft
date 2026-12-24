@@ -428,6 +428,10 @@ impl NotecraftApp {
                 if matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
                     self.links = LinkView::default();
                     self.editor.close_panels();
+                    // The same folder opened again is watched again.
+                    if id != "workspace.close" {
+                        self.watcher.restart();
+                    }
                 }
                 let notices = value.get("notices").and_then(Value::as_array);
                 self.notices += notices.map_or(0, Vec::len);

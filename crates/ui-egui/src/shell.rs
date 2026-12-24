@@ -6,7 +6,9 @@
 use std::collections::{HashMap, HashSet};
 
 use egui::accesskit::Role;
-use egui::{Align, Align2, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use egui::{
+    Align, Align2, Event, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+};
 use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
@@ -140,6 +142,9 @@ impl NotecraftApp {
         let focused = ui.ctx().memory(|m| m.focused());
         let typing =
             focused == Some(source::editor_id()) || focused == Some(crate::editor::link_field_id()) || focused == Some(crate::links::picker_id());
+        // egui matches `Mod+Z` when Shift is down too: a pressed shortcut whose command is not
+        // available must not run a less specific one (redo with nothing to redo would undo).
+        let mut taken: Option<(Modifiers, Key)> = None;
         for (id, mods, key, params) in bound {
             // The text commands' keys (Enter) belong to the focused block, not to the window.
             if id.starts_with("text.") || (typing && !id.starts_with("ui.")) {
@@ -149,9 +154,21 @@ impl NotecraftApp {
                 .registry
                 .get(id)
                 .is_some_and(|s| matches!(palette::invocation(s, &self.session, page.as_deref(), self.command_enabled(id)), Invocation::Ready(_)));
+            if taken.is_some_and(|(m, k)| k == key && m != mods) {
+                continue;
+            }
             if ready && ui.input_mut(|i| i.consume_key(mods, key)) {
                 let _ = self.run_command(id, &params);
                 return;
+            }
+            if !ready
+                && ui.input(|i| {
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && m.matches_logically(mods)))
+                })
+            {
+                taken = Some((mods, key));
             }
         }
     }

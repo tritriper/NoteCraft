@@ -26,6 +26,8 @@ pub struct WatchBatch {
     pub lost: bool,
     /// Why the folder is no longer watched completely, when it is not.
     pub failure: Option<String>,
+    /// The workspace folder itself was removed or renamed: nothing more will arrive.
+    pub stopped: bool,
 }
 
 /// A watcher of one workspace folder.
@@ -43,6 +45,8 @@ pub struct WatchStep {
     pub wait_ms: Option<u64>,
     /// To be told to the person.
     pub failure: Option<String>,
+    /// The watcher is of no more use: drop it and tell the person.
+    pub stopped: bool,
 }
 
 /// A watcher and what it reported and is not yet due.
@@ -52,11 +56,15 @@ pub struct Watching {
     lost: bool,
     /// When the first and the last of the gathered events were taken.
     since: Option<(u64, u64)>,
+    /// Not asked yet.
+    fresh: bool,
 }
 
 impl Watching {
+    /// Starts with one full rescan due: what was written between the scan of the open and the
+    /// start of the watcher reported no event.
     pub fn new(port: Box<dyn FolderWatch>) -> Watching {
-        Watching { port, paths: BTreeSet::new(), lost: false, since: None }
+        Watching { port, paths: BTreeSet::new(), lost: false, since: None, fresh: true }
     }
 
     /// Takes what arrived and, once the folder is quiet or the changes have waited long enough,
@@ -64,8 +72,13 @@ impl Watching {
     /// writes) are left out, so that they cause nothing.
     pub fn poll(&mut self, session: &Session, now_ms: u64) -> WatchStep {
         let batch = self.port.take();
-        let mut arrived = batch.lost;
-        self.lost |= batch.lost;
+        if batch.stopped {
+            self.since = None;
+            return WatchStep { stopped: true, ..WatchStep::default() };
+        }
+        let lost = batch.lost || std::mem::take(&mut self.fresh);
+        let mut arrived = lost;
+        self.lost |= lost;
         for path in batch.paths {
             if path == ROOT {
                 (self.lost, arrived) = (true, true);
@@ -94,7 +107,7 @@ impl Watching {
         if std::mem::take(&mut self.lost) {
             step.rescan = Some(json!({}));
         } else {
-            let differs: Vec<String> = paths.into_iter().filter(|p| !session.matches_disk(p)).collect();
+            let differs = session.rescan_scopes(paths);
             if !differs.is_empty() {
                 step.rescan = Some(json!({ "paths": differs }));
             }

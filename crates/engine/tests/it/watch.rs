@@ -41,7 +41,10 @@ impl Ws {
         session.run("workspace.create", &json!({ "path": dir.to_str().unwrap(), "name": "Demo" }), &Actor::app()).unwrap();
         let queue = Queue::default();
         let watching = Watching::new(Box::new(Fake(queue.clone())));
-        Ws { dir, session, queue, watching }
+        let mut ws = Ws { dir, session, queue, watching };
+        // The rescan that watching starts with.
+        let _ = ws.settle(0);
+        ws
     }
 
     fn run(&mut self, id: &str, params: Value) -> Value {
@@ -84,6 +87,30 @@ impl Ws {
         let first = self.poll(now);
         first.rescan.or_else(|| self.poll(now + QUIET_MS).rescan)
     }
+}
+
+#[test]
+fn watching_starts_with_one_full_rescan() {
+    let ws = Ws::new("start");
+    let mut watching = Watching::new(Box::new(Fake(Queue::default())));
+    assert_eq!(watching.poll(&ws.session, 100).rescan, None);
+    assert_eq!(watching.poll(&ws.session, 100 + QUIET_MS).rescan, Some(json!({})), "what was written since the open is seen");
+    assert_eq!(watching.poll(&ws.session, 9_000), WatchStep::default(), "once");
+}
+
+/// A folder may be named like a page file; moved away, its pages must not stay.
+#[test]
+fn a_folder_named_like_a_page_that_is_moved_away_is_read_again() {
+    let mut ws = Ws::new("md-folder");
+    let folder = ws.session.workspace_dir().unwrap().join("pages/release.md");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("note.md"), "x\n").unwrap();
+    ws.run("workspace.rescan", json!({}));
+    std::fs::rename(&folder, ws.dir.join("aside")).unwrap();
+    ws.event(&["pages/release.md"]);
+    let params = ws.settle(100_000).expect("a rescan");
+    assert_eq!(params, json!({ "paths": ["pages"] }));
+    assert_eq!(ws.run("workspace.rescan", params)["removed"], json!(["pages/release.md/note.md"]));
 }
 
 #[test]
