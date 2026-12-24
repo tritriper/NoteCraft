@@ -127,7 +127,9 @@ pub(super) fn retitle_mentions(ctx: &mut Ctx<'_>, tree: &Tree, page: &Page, text
     // A link without words cannot be seen or followed: a page without a title is mentioned as
     // "Untitled".
     let named = |t: &str| if t.trim().is_empty() { UNTITLED.to_owned() } else { t.to_owned() };
-    let (old, title) = (named(page.meta.title.as_deref().unwrap_or("")), named(title));
+    // The title as the file has it, whole: the one in the tree is cut at the limit.
+    let whole = notecraft_md::frontmatter::read_meta(text).ok().and_then(|m| m.title);
+    let (old, title) = (named(whole.as_deref().or(page.meta.title.as_deref()).unwrap_or("")), named(title));
     let (old, title) = (old.as_str(), title.as_str());
     if old == title {
         return Ok(out);

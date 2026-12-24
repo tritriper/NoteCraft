@@ -60,9 +60,9 @@ static SET_MARKDOWN_FIELDS: [Field; 3] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field {
         name: "text",
-        kind: Kind::Text { max_bytes: MARKDOWN_MAX },
+        kind: Kind::Text { max_bytes: PAGE_FILE_MAX },
         required: true,
-        description: "the whole file, front matter and body (at most 10 MiB)",
+        description: "the whole file, front matter and body (at most 10 MiB; 64 KiB more for a page that is that big already)",
     },
     Field { name: "expectedRev", kind: Kind::String { max_len: 64 }, required: true, description: "the revision of the file the text was made from" },
 ];
@@ -495,7 +495,8 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let was_marked = frontmatter::has_conflict_markers(&old);
     // A conflicted page is repaired wherever it is, the trash included.
     let page = if was_marked { found } else { tree.live(id, Some("page"))? };
-    if !was_marked && bytes.len() > PAGE_FILE_MAX {
+    // Over the limit only a part is shown: writing from it would lose the rest.
+    if bytes.len() > PAGE_FILE_MAX {
         return Err(page_too_large(page));
     }
     let current = rev_of(&bytes);
@@ -506,6 +507,11 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .with_detail("path", page.path.as_str()));
     }
     let new = p.get("text").and_then(Value::as_str).unwrap_or("");
+    // A page `page.create` made at its limit is over 10 MiB with its front matter: it can be saved.
+    let most = if bytes.len() > PAGE_MAX { PAGE_FILE_MAX } else { PAGE_MAX };
+    if new.len() > most {
+        return Err(invalid("text", &format!("longer than {most} bytes")).with_detail("param", "text").with_detail("limit", most as u64));
+    }
     if new == old {
         return Ok(json!({ "page": id.to_string(), "rev": current, "conflicted": was_marked }));
     }

@@ -201,3 +201,109 @@ fn undo_keeps_1000_steps_and_says_when_it_first_drops_one() {
     assert_eq!(w.s.history().len(), 1000);
     assert!(notices(&set(&mut w, 1001)).is_empty(), "told once");
 }
+
+/// `n` bytes of short lines.
+fn lines(n: usize) -> String {
+    let mut out = String::with_capacity(n);
+    while out.len() < n {
+        let take = (n - out.len()).min(100);
+        out.push_str(&"w".repeat(take - 1));
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn a_conflicted_page_over_the_limit_is_listed_and_never_written_from_its_shown_part() {
+    let mut w = W::new();
+    let (id, path) = w.create("Both");
+    let base = w.read(&path);
+    // Just over the limit, and two sides whose closing marker lies past what is read.
+    let small = format!("{base}<<<<<<< ours\na\n=======\nb\n>>>>>>> theirs\n{}", lines(PAGE_MAX));
+    let large = format!("{base}<<<<<<< ours\n{}=======\n{}>>>>>>> theirs\n", lines(6 << 20), lines(6 << 20));
+    for text in [small, large] {
+        w.write(&path, &text);
+        let listed = w.ok("conflict.list", json!({}));
+        assert_eq!(listed["conflicts"][0]["path"], json!(path), "{}", text.len());
+        let e = w.run("page.get", json!({ "page": id, "format": "blocks" })).unwrap_err();
+        assert_eq!(reason(&e), ("conflict", "conflicted"), "{}: {e}", text.len());
+        let shown = w.ok("page.get", json!({ "page": id, "format": "source" }));
+        assert_eq!(shown["truncated"], json!(true));
+        let rev = shown["rev"].clone();
+        let e = w.run("page.setMarkdown", json!({ "page": id, "text": base, "expectedRev": rev })).unwrap_err();
+        assert_eq!(reason(&e), ("read_only", "pageTooLarge"), "{e}");
+        assert_eq!(w.read(&path), text);
+    }
+}
+
+#[test]
+fn the_largest_page_a_command_makes_can_be_moved_copied_searched_linked_and_edited() {
+    let mut w = W::new();
+    let (target, _) = w.create("Target");
+    let target_path = w.ok("page.get", json!({ "page": target }))["path"].as_str().unwrap().to_string();
+    let link = format!("[Target]({})", target_path.strip_prefix("pages/").unwrap());
+    let head = format!("# h\n\n{link}\n\nzebra\n\n# tail\n\n");
+    let body = format!("{head}{}", lines((10 << 20) - head.len()));
+    let r = w.ok("page.create", json!({ "title": "Full", "markdown": body }));
+    let (id, path) = (r["page"].as_str().unwrap().to_string(), r["path"].as_str().unwrap().to_string());
+    assert!(w.read(&path).len() > 10 << 20);
+
+    let source = w.ok("page.get", json!({ "page": id, "format": "source" }));
+    let text = source["markdown"].as_str().unwrap().replacen("zebra", "Zebra", 1);
+    w.ok("page.setMarkdown", json!({ "page": id, "text": text, "expectedRev": source["rev"] }));
+    w.ok("section.replace", json!({ "page": id, "heading": "h", "markdown": format!("# h\n\n{link}\n\nokapi\n") }));
+    let found = w.ok("search.query", json!({ "text": "okapi" }));
+    assert_eq!(found["results"].as_array().map(Vec::len), Some(1), "{found}");
+    let back = w.ok("link.backlinks", json!({ "page": target }));
+    assert!(back.to_string().contains(&id), "{back}");
+    let renamed = w.ok("page.renameFile", json!({ "page": target }));
+    assert!(renamed.get("notices").is_none(), "{renamed}");
+    w.ok("page.duplicate", json!({ "page": id }));
+    let parent = w.create("Parent").0;
+    w.ok("page.move", json!({ "page": id, "parent": parent }));
+}
+
+#[test]
+fn a_linking_page_too_big_to_rewrite_is_reported() {
+    let mut w = W::new();
+    let (target, target_path) = w.create("Target");
+    let (big, path) = w.create("Huge");
+    let name = target_path.strip_prefix("pages/").unwrap();
+    // The link lies past what is read.
+    let text = format!("{}\n{}[Target]({name})\n", w.read(&path), lines(PAGE_MAX + 1000));
+    w.write(&path, &text);
+    let parent = w.create("Parent").0;
+    let moved = w.ok("page.move", json!({ "page": target, "parent": parent }));
+    let said = moved["notices"].as_array().unwrap();
+    assert!(said.iter().any(|n| n["code"] == json!("links_not_rewritten") && n["path"] == json!(path)), "{moved}");
+    assert_eq!(w.read(&path), text, "{big}");
+}
+
+#[test]
+fn a_rename_compares_mentions_with_the_whole_of_a_long_title() {
+    let mut w = W::new();
+    let (id, path) = w.create("Long");
+    let long = "n".repeat(1200);
+    let text = w.read(&path).replace("title: Long", &format!("title: {long}"));
+    w.write(&path, &text);
+    let (_, other) = w.create("Other");
+    let name = path.strip_prefix("pages/").unwrap();
+    let mention = format!("{}\n[{long}]({name})\n", w.read(&other));
+    w.write(&other, &mention);
+    w.ok("page.rename", json!({ "page": id, "title": "Short" }));
+    assert!(w.read(&other).contains(&format!("[Short]({name})")));
+}
+
+#[test]
+fn a_front_matter_over_64_kib_is_not_part_of_the_body() {
+    let mut w = W::new();
+    let (id, path) = w.create("Fat");
+    let base = w.read(&path);
+    w.write(&path, &format!("{}body\n", padded(&base, 70_000)));
+    // Its own id cannot be read: it goes by the one the list gives.
+    let listed = w.ok("page.list", json!({}))["items"][0]["id"].clone();
+    assert_ne!(listed, json!(id));
+    let got = w.ok("page.get", json!({ "page": listed }));
+    let markdown = got["markdown"].as_str().unwrap();
+    assert!(!markdown.contains("pad:") && markdown.ends_with("body\n"), "{}", markdown.len());
+}

@@ -26,6 +26,13 @@ fn front_matter_is_read_and_written_up_to_64_kib() {
 }
 
 #[test]
+fn a_block_with_one_line_past_64_kib_is_oversized_also_when_the_read_stops_in_it() {
+    // What a scan reads of a page: its first 64 KiB and a little more.
+    let head = format!("---\nid: x\nk: {}", "v".repeat(MAX_BYTES));
+    assert_eq!(frontmatter::fence_state(&head), FenceState::TooLarge);
+}
+
+#[test]
 fn front_matter_holds_up_to_1000_keys() {
     let page = |keys: usize| format!("---\n{}---\n", (0..keys).map(|i| format!("k{i}: 1\n")).collect::<String>());
     assert_eq!(frontmatter::fence_state(&page(MAX_KEYS)), FenceState::Closed);

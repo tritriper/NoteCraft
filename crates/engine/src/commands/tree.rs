@@ -31,8 +31,8 @@ use crate::session::Session;
 const LIST_MAX_ITEMS: usize = 100_000;
 /// The most links one page may hold for a move to look at (the rewrite refuses beyond).
 pub(super) const LINKS_MAX: usize = 100_000;
-/// The largest file a move reads or rewrites (file-format §10: the page file limit).
-pub(super) const FILE_MAX: usize = 10 << 20;
+/// The largest file a move reads or rewrites: the page file limit.
+pub(super) use super::page::PAGE_FILE_MAX as FILE_MAX;
 /// The most bytes one move reads.
 pub(super) const MOVE_BYTES_MAX: usize = 64 << 20;
 /// The most operations one move stages: a write and a removal per moved file, a write per
@@ -334,7 +334,13 @@ fn stay_page(ctx: &mut Ctx<'_>, q: &Page, st: &mut Stay<'_, '_>) -> Result<(), C
         return Ok(());
     }
     let Some(head) = ctx.peek(&q.path, FILE_MAX + 8)? else { return Ok(()) };
+    // Only its start is read: a link to a moved page anywhere in it stays as it is, so it is said.
     if head.len() > FILE_MAX {
+        st.notices.push(json!({
+            "code": "links_not_rewritten",
+            "message": "This page is too big to be rewritten: any link in it to a moved page still leads to the old place",
+            "path": q.path,
+        }));
         return Ok(());
     }
     let Ok(head) = String::from_utf8(head) else { return Ok(()) };

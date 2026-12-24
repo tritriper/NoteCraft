@@ -763,6 +763,19 @@ fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
 
 // ---- page.get ----
 
+/// What follows the closing fence of the front matter that opens `text`; all of it when none
+/// closes.
+fn after_fence(text: &str) -> &str {
+    let mut at = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        at += line.len();
+        if n > 0 && matches!(line.trim_end(), "---" | "...") {
+            return text.get(at..).unwrap_or(text);
+        }
+    }
+    text
+}
+
 /// Of a page over 10 MiB, its first whole lines up to that size: what `page.get` shows of it.
 /// `None` for any other page.
 fn first_part(ctx: &Ctx<'_>, page: &Page) -> Result<Option<String>, CmdError> {
@@ -934,10 +947,13 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         o.insert("markdown".to_string(), json!(text));
         return Ok(out);
     }
+    // Markers may lie past the part that is read.
+    if large.is_some() && ctx.session().files().is_some_and(|f| f.marked(&page.path).unwrap_or(false)) {
+        return Err(conflicts::has_markers(&page.path));
+    }
     let conflicted = page.clone();
     let open = match large {
-        Some(text) if !frontmatter::has_conflict_markers(&text) => open_text(ctx, page, false, text.clone(), text.as_bytes())?,
-        Some(_) => return Err(conflicts::has_markers(&page.path)),
+        Some(text) => open_text(ctx, page, false, text.clone(), text.as_bytes())?,
         None => open_page(ctx, page, false).map_err(|e| with_sides(ctx, &conflicted, e))?,
     };
     o.insert("rev".to_string(), json!(rev_of(open.text.as_bytes())));
@@ -972,6 +988,8 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         _ => {
             let markdown = match part {
                 Some(r) => open.text.get(r).unwrap_or(""),
+                // A front matter over the limit is not read, and is no part of the body either.
+                None if open.page.unreadable() == Some("oversized") => after_fence(&open.text),
                 None => frontmatter::split_front_matter(&open.text).1,
             };
             o.insert("markdown".to_string(), json!(markdown));

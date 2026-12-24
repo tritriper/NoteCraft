@@ -133,7 +133,8 @@ fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
         let Some(tail) = tail.filter(|_| at - bom <= MAX_BYTES) else {
             // No closing line in the first 64 KiB: not front matter, unless those 64 KiB read
             // like a mapping, which makes it an oversized one.
-            let oversized = tail_is_beyond(text, at, bom) && shape(&lines) == Shape::Mapping;
+            // Also when nothing follows: what was read may be only the start of the file.
+            let oversized = at - bom > MAX_BYTES && shape(&lines) == Shape::Mapping;
             return Err(if oversized { FrontMatterError::TooLarge } else { FrontMatterError::Missing });
         };
         let (line, line_eol) = split_line(tail);
@@ -148,11 +149,6 @@ fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
         lines.push(Line { text: line, eol: line_eol });
         at += line.len() + line_eol.len();
     }
-}
-
-/// Whether the scan stopped because it passed 64 KiB, not because the text ended.
-fn tail_is_beyond(text: &str, at: usize, bom: usize) -> bool {
-    at - bom > MAX_BYTES && text.get(at..).is_some_and(|t| !t.is_empty())
 }
 
 /// The line of `text` (1-based) to point at when its front matter cannot be used: the first line
@@ -502,17 +498,30 @@ pub fn read_meta(text: &str) -> Result<Meta, FrontMatterError> {
 /// Whether the file holds Git conflict markers: lines starting `<<<<<<<`, `=======` and
 /// `>>>>>>>`, in that order, wherever they are (file-format §11).
 pub fn has_conflict_markers(text: &str) -> bool {
-    let (mut open, mut split) = (false, false);
-    for line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
-        if line.starts_with("<<<<<<<") {
-            open = true;
-        } else if open && line.starts_with("=======") {
-            split = true;
-        } else if split && line.starts_with(">>>>>>>") {
+    let mut markers = Markers::default();
+    text.strip_prefix('\u{FEFF}').unwrap_or(text).lines().any(|line| markers.line(line.as_bytes()))
+}
+
+/// [`has_conflict_markers`] line by line, for a file too big to hold.
+#[derive(Debug, Default)]
+pub struct Markers {
+    open: bool,
+    split: bool,
+}
+
+impl Markers {
+    /// The next line, of which the first seven bytes are enough; `true` once the file has shown
+    /// all three markers.
+    pub fn line(&mut self, line: &[u8]) -> bool {
+        if line.starts_with(b"<<<<<<<") {
+            self.open = true;
+        } else if self.open && line.starts_with(b"=======") {
+            self.split = true;
+        } else if self.split && line.starts_with(b">>>>>>>") {
             return true;
         }
+        false
     }
-    false
 }
 
 /// The two versions a text with conflict markers holds: this copy's and the incoming one, each

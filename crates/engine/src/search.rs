@@ -26,7 +26,7 @@ use crate::pages::{ROOT, Source, scan_source, strip_md};
 use crate::session::Session;
 
 /// The most bytes of a page that are indexed (the page file limit, file-format §10).
-const FILE_MAX: usize = 10 << 20;
+use crate::commands::PAGE_FILE_MAX as FILE_MAX;
 /// How far up a breadcrumb or a trash check walks.
 const DEPTH_MAX: usize = 64;
 

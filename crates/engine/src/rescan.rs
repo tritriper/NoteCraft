@@ -68,6 +68,24 @@ impl Seen {
         }
     }
 
+    /// Of a file that cannot be read whole, a huge one: what its head says it is, and whether
+    /// it is conflicted, wherever the markers lie.
+    fn unread(files: &dyn Files, stamp: Option<String>, path: &str, workspace_id: Option<&str>) -> Seen {
+        let head = files.read_head(path, HEAD).ok().flatten();
+        let mut seen = Seen::of(stamp, path, None, workspace_id, 0);
+        if let Some((id, meta, adopted)) = head.and_then(|h| identify(&h, path, workspace_id)) {
+            seen.item = Some(id);
+            seen.trashed = meta.trashed.as_deref().is_some_and(frontmatter::is_trashed_value);
+            seen.title = meta.title;
+            seen.unreadable = match adopted {
+                Some(Adopted::Unreadable(reason)) => Some(reason),
+                _ => None,
+            };
+        }
+        seen.marked = files.marked(path).unwrap_or(false);
+        seen
+    }
+
     /// The bytes decide: a touch or a checkout that only moves the modification time is no change.
     pub(crate) fn same(&self, other: &Seen) -> bool {
         self.rev == other.rev
@@ -133,7 +151,10 @@ pub(crate) fn walk_below(
                         None => {
                             reads += 1;
                             let bytes = files.read(&path).ok().flatten();
-                            Seen::of(stamp, &path, bytes.as_deref(), workspace_id, now_ms)
+                            match bytes {
+                                Some(bytes) => Seen::of(stamp, &path, Some(&bytes), workspace_id, now_ms),
+                                None => Seen::unread(files, stamp, &path, workspace_id),
+                            }
                         }
                     };
                     out.insert(path, file);
