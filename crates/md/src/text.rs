@@ -9,7 +9,7 @@
 //! and typed text that looks like a written form (`&nbsp;` alone, a leading `&#32;`, `\# x`) is
 //! escaped in turn (`\&nbsp;`, `\&#32;`, `\\# x`).
 
-use crate::{BlockKind, Document, has_long_line};
+use crate::{BlockKind, Document, MAX_LINE_BYTES};
 
 /// What a text block is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,6 +153,11 @@ fn unescape_hash(text: String) -> String {
         Some((core, slashes, tail)) if slashes > 0 => format!("{core}{}#{tail}", "\\".repeat(slashes - 1)),
         _ => text,
     }
+}
+
+/// Whether a line of `text` is over [`MAX_LINE_BYTES`].
+pub(crate) fn has_long_line(text: &str) -> bool {
+    text.len() > MAX_LINE_BYTES && text.split(['\n', '\r']).any(|line| line.len() > MAX_LINE_BYTES)
 }
 
 pub(crate) fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {

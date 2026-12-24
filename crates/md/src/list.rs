@@ -9,8 +9,8 @@
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
-use crate::text::{has_blank_line, read, render_text, unescape_line};
-use crate::{BlockKind, Document, TextError, TextKind, has_long_line, options};
+use crate::text::{has_blank_line, has_long_line, read, render_text, unescape_line};
+use crate::{BlockKind, Document, TextError, TextKind, options};
 
 /// The most levels of items a list can have (file-format §10: block nesting depth 32).
 pub const MAX_LIST_DEPTH: u8 = 32;
