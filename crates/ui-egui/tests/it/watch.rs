@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use egui::accesskit::Role;
+use egui::accesskit::{Live, Role};
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use notecraft_engine::{Actor, FolderWatch, WatchBatch};
 use notecraft_ui_egui::{NotecraftApp, UI_OPEN_PAGE, Waker, WatcherFactory, disk_watcher};
 use serde_json::json;
@@ -90,10 +91,15 @@ fn the_window_s_own_typing_causes_no_reload_no_notice_and_keeps_undo() {
     w.h.run();
     let status = w.h.state().status().to_owned();
     w.event(&fake);
+    assert!(fake.0.borrow().is_empty(), "the watcher was asked");
     assert_eq!(w.h.state().status(), status);
     assert!(item(&w.h, Role::Paragraph, "first line typed").is_focused());
     w.h.state_mut().run_command("edit.undo", &json!({})).unwrap();
     assert!(!std::fs::read_to_string(&w.file).unwrap().contains("typed"));
+    // Right after a write of its own, an outside one to the same file is still seen.
+    w.edit_outside("first line", "changed outside");
+    w.event(&fake);
+    assert!(find(&w.h, Role::Paragraph, "changed outside").is_some(), "{}", w.h.state().status());
 }
 
 #[test]
@@ -109,6 +115,7 @@ fn a_watcher_that_cannot_start_is_said_once_and_focus_still_rescans() {
     );
     let said = w.h.state().status().to_owned();
     assert!(said.contains("not watched") && said.contains("no watches left"), "{said}");
+    assert!(announced(&w, "no watches left"), "a live region says it");
     w.h.state_mut().run_command("workspace.info", &json!({})).unwrap();
     w.h.run();
     assert_eq!(*tried.borrow(), 1, "not tried again for the same folder");
@@ -119,6 +126,61 @@ fn a_watcher_that_cannot_start_is_said_once_and_focus_still_rescans() {
     w.h.input_mut().focused = true;
     w.h.run();
     assert!(find(&w.h, Role::Paragraph, "changed outside").is_some(), "{}", w.h.state().status());
+}
+
+/// Whether the accessibility tree holds `needle` in a polite live region.
+fn announced(w: &W, needle: &str) -> bool {
+    w.h.query_all_by(|_| true).any(|n| {
+        let n = n.accesskit_node();
+        n.live() == Live::Polite && n.label().or_else(|| n.value()).is_some_and(|text| text.contains(needle))
+    })
+}
+
+#[test]
+fn a_workspace_folder_that_goes_away_is_said_and_opening_it_again_watches_it() {
+    let made = Rc::new(RefCell::new(Vec::<Fake>::new()));
+    let keep = made.clone();
+    let mut w = W::new(
+        "watch-stops",
+        Box::new(move |_, _| {
+            let fake = Fake::default();
+            keep.borrow_mut().push(fake.clone());
+            Ok(Box::new(fake))
+        }),
+    );
+    let first = made.borrow()[0].clone();
+    first.0.borrow_mut().push(WatchBatch { stopped: true, ..WatchBatch::default() });
+    w.h.step();
+    w.h.step();
+    assert!(announced(&w, "Watching the folder stopped"), "{}", w.h.state().status());
+    assert_eq!(Rc::strong_count(&first.0), 2, "the watcher is dropped: the test and the list hold the rest");
+    assert_eq!(made.borrow().len(), 1);
+    let project = w.project.clone();
+    open(w.h.state_mut(), &project);
+    w.h.run();
+    assert_eq!(made.borrow().len(), 2, "the same folder, opened again, is watched again");
+}
+
+/// A watcher whose drop fails, as a library's may.
+struct Brittle;
+
+impl FolderWatch for Brittle {
+    fn take(&mut self) -> WatchBatch {
+        WatchBatch::default()
+    }
+}
+
+impl Drop for Brittle {
+    fn drop(&mut self) {
+        panic!("the watcher's thread is gone");
+    }
+}
+
+#[test]
+fn a_watcher_that_fails_while_it_is_dropped_does_not_take_the_window_down() {
+    let mut w = W::new("watch-brittle", Box::new(|_, _| Ok(Box::new(Brittle))));
+    w.h.state_mut().run_command("workspace.close", &json!({})).unwrap();
+    w.h.run();
 }
 
 /// The real watcher, telling `woken` when something arrived.
@@ -174,6 +236,7 @@ fn closing_the_workspace_ends_the_watching() {
             Ok(Box::new(fake))
         }),
     );
+    assert!(alive.borrow().iter().all(|f| f.upgrade().is_some()), "watching while the workspace is open");
     w.h.state_mut().run_as("workspace.close", &json!({}), &Actor::app()).unwrap();
     w.h.run();
     assert_eq!(alive.borrow().len(), 1);
