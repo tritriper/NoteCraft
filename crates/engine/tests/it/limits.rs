@@ -307,3 +307,38 @@ fn a_front_matter_over_64_kib_is_not_part_of_the_body() {
     let markdown = got["markdown"].as_str().unwrap();
     assert!(!markdown.contains("pad:") && markdown.ends_with("body\n"), "{}", markdown.len());
 }
+
+#[test]
+fn no_command_writes_a_second_front_matter_over_one_too_long_to_read() {
+    let mut w = W::new();
+    let (_, path) = w.create("Fat");
+    let base = w.read(&path);
+    // Short lines, so that what the scan reads ends inside one, before its colon.
+    for extra in 0..28 {
+        let head = base.split_once("\n---\n").unwrap().0;
+        let text = format!("{head}\n{}{}---\nbody\n", "p".repeat(extra) + ": x\n", "description_of_item_0001: x\n".repeat(3000));
+        w.write(&path, &text);
+        let listed = w.ok("page.list", json!({}))["items"][0]["id"].as_str().unwrap().to_string();
+        for (command, params) in [
+            ("page.setIcon", json!({ "page": listed, "icon": "\u{1F4C4}" })),
+            ("page.rename", json!({ "page": listed, "title": "Other" })),
+            ("page.trash", json!({ "page": listed })),
+            ("block.insert", json!({ "page": listed, "type": "paragraph", "markdown": "x" })),
+            ("page.duplicate", json!({ "page": listed })),
+        ] {
+            let e = w.run(command, params).unwrap_err();
+            assert_eq!(reason(&e), ("read_only", "oversized"), "{extra} {command}: {e}");
+        }
+        assert_eq!(w.read(&path), text);
+    }
+}
+
+#[test]
+fn link_list_says_that_a_page_over_the_limit_is_not_all_listed() {
+    let mut w = W::new();
+    let (_, path) = w.create("Huge");
+    let text = format!("{}\n{}", w.read(&path), lines(PAGE_MAX + 100));
+    w.write(&path, &text);
+    let listed = w.ok("link.list", json!({}));
+    assert_eq!(notices(&listed), ["links_not_listed"], "{listed}");
+}

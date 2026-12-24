@@ -117,6 +117,22 @@ fn shape(lines: &[Line<'_>]) -> Shape {
     }
 }
 
+/// Whether the lines of an unclosed block read like a mapping in the bytes before `limit`
+/// (file-format §4.0). The line that runs past it may be cut anywhere by whoever read only the
+/// start of the file, so its looks count only when the lines before it say nothing.
+fn reads_as_mapping(lines: &[Line<'_>], starts: &[usize], limit: usize) -> bool {
+    let whole = lines.iter().zip(starts).take_while(|(l, at)| *at + l.text.len() + l.eol.len() <= limit).count();
+    let (before, rest) = lines.split_at(whole);
+    let says_something = |l: &Line<'_>| {
+        let body = l.text.trim();
+        !body.is_empty() && !body.starts_with('#')
+    };
+    if before.iter().any(says_something) {
+        return shape(before) == Shape::Mapping;
+    }
+    rest.first().is_none_or(|l| !says_something(l) || key_of(l.text).is_some())
+}
+
 fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
     let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
     let rest = text.get(bom..).unwrap_or("");
@@ -134,7 +150,7 @@ fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
             // No closing line in the first 64 KiB: not front matter, unless those 64 KiB read
             // like a mapping, which makes it an oversized one.
             // Also when nothing follows: what was read may be only the start of the file.
-            let oversized = at - bom > MAX_BYTES && shape(&lines) == Shape::Mapping;
+            let oversized = at - bom > MAX_BYTES && reads_as_mapping(&lines, &starts, bom + MAX_BYTES);
             return Err(if oversized { FrontMatterError::TooLarge } else { FrontMatterError::Missing });
         };
         let (line, line_eol) = split_line(tail);

@@ -261,6 +261,10 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
     {
         return Err(error);
     }
+    // Whatever the scan of the head said: never a second front matter over one the file has.
+    if kind == Adopted::NoFrontMatter && frontmatter::fence_state(text) != frontmatter::FenceState::Absent {
+        return Err(unreadable(page));
+    }
     let mut out = if matches!(kind, Adopted::NoFrontMatter | Adopted::Folder) {
         let (bom, rest) = if text.starts_with('\u{FEFF}') { ("\u{FEFF}", text.get('\u{FEFF}'.len_utf8()..).unwrap_or("")) } else { ("", text) };
         let crlf = rest.contains("\r\n") && !rest.replace("\r\n", "").contains('\n');

@@ -89,3 +89,29 @@ fn lists_nest_32_levels_and_deeper_is_raw_text() {
     assert!(doc.list_items(0).is_none());
     assert_eq!(doc.write(), deep);
 }
+
+#[test]
+fn a_block_over_64_kib_is_oversized_wherever_the_read_is_cut() {
+    for eol in ["\n", "\r\n"] {
+        let filler = format!("description_of_item_0001: x{eol}");
+        let count = (MAX_BYTES - 80) / filler.len();
+        // Each padding moves the lines under test to other places around the limit.
+        for pad in 0..80 {
+            let mut text = format!("---{eol}{}: x{eol}{}", "p".repeat(pad + 1), filler.repeat(count));
+            for line in ["clé_é€: valeur €", "  - continued", "# comment", "", "other_key:", "last: x"] {
+                text.push_str(&format!("{line}{eol}"));
+            }
+            text.push_str(&format!("{}---{eol}body{eol}", filler.repeat(3)));
+            assert_eq!(frontmatter::fence_state(&text), FenceState::TooLarge);
+            // A scan reads only the start: its first 64 KiB and a few bytes, cut anywhere, inside a
+            // character too.
+            for cut in MAX_BYTES + 1..=MAX_BYTES + 12 {
+                let head = String::from_utf8_lossy(&text.as_bytes()[..cut]);
+                assert_eq!(frontmatter::fence_state(&head), FenceState::TooLarge, "{eol:?}, padding {pad}, cut at {cut}");
+            }
+        }
+    }
+    // A divider and one endless paragraph is still a divider.
+    let prose = format!("---\n\n{}", "word ".repeat(MAX_BYTES / 4));
+    assert_eq!(frontmatter::fence_state(&prose), FenceState::Absent);
+}
