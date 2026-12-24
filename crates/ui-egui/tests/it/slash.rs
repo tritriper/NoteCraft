@@ -6,7 +6,7 @@ use notecraft_engine::Registry;
 use notecraft_ui_egui::UI_SLASH_MENU;
 use serde_json::{Value, json};
 
-use crate::editor::{Page, blocks, texts};
+use crate::editor::{Page, texts};
 use crate::shell::press;
 
 fn typed(p: &mut Page, text: &str) {
@@ -45,9 +45,11 @@ fn kind(ty: &str, level: u64, text: &str) -> (String, u64, String) {
     (ty.to_owned(), level, text.to_owned())
 }
 
-fn focused_text(p: &Page) -> Option<String> {
-    let mut all = blocks(&p.h).into_iter().zip(texts(&p.h));
-    all.find(|(b, _)| b.focused).map(|(_, t)| t)
+/// What a screen reader is on: the marked entry while the menu is open, else the block.
+fn heard(p: &Page) -> Option<String> {
+    let node = p.h.query_all(egui_kittest::kittest::By::new().predicate(|n| n.is_focused())).next()?;
+    let a = node.accesskit_node();
+    a.value().or_else(|| a.label())
 }
 
 #[test]
@@ -58,7 +60,8 @@ fn at_l1_07_a_tit_in_an_empty_block_offers_the_headings_and_enter_takes_the_firs
     let found = options(&p);
     assert_eq!(found.iter().map(|o| o.0.as_str()).collect::<Vec<_>>(), ["Heading 1", "Heading 2", "Heading 3"]);
     assert_eq!(found.iter().map(|o| o.1).collect::<Vec<_>>(), [true, false, false], "the first is chosen");
-    assert_eq!(focused_text(&p).as_deref(), Some("/tit"), "the focus stays in the block");
+    assert_eq!(heard(&p).as_deref(), Some("Heading 1"), "the marked entry is announced");
+    assert_eq!(texts(&p.h), ["/tit"], "and the text goes on in the block");
     p.key(Key::Enter);
     assert!(names(&p).is_empty());
     assert_eq!(kinds(&mut p), [kind("heading", 1, "")], "the empty block is turned");
@@ -97,7 +100,7 @@ fn at_l1_07_b_escape_closes_the_menu_and_keeps_the_text() {
     assert!(!names(&p).is_empty());
     p.key(Key::Escape);
     assert!(names(&p).is_empty());
-    assert_eq!(focused_text(&p).as_deref(), Some("/tit"), "the focus stays in the text");
+    assert_eq!(heard(&p).as_deref(), Some("/tit"), "the focus stays in the text");
     typed(&mut p, "le");
     assert!(names(&p).is_empty(), "it does not come back");
     assert_eq!(kinds(&mut p), [kind("paragraph", 0, "/title")]);
@@ -116,6 +119,8 @@ fn at_l1_07_c_every_block_type_is_listed_with_a_name_and_makes_that_type() {
     p.click(0);
     typed(&mut p, "/");
     let listed = names(&p);
+    let inside = p.h.get_by_role_and_label(Role::ListBox, "Insert a block").query_all_by_role(Role::ListBoxOption).count();
+    assert_eq!(inside, listed.len(), "every entry is in the list box");
     assert!(listed.iter().all(|n| !n.trim().is_empty()), "{listed:?}");
     let distinct: std::collections::HashSet<&String> = listed.iter().collect();
     assert_eq!(distinct.len(), listed.len(), "{listed:?}");
@@ -167,7 +172,7 @@ fn a_space_on_no_match_closes_the_menu_and_enter_then_splits() {
     assert!(p.h.query_by_label("No matching block").is_none());
     p.key(Key::Enter);
     typed(&mut p, "n");
-    assert_eq!(kinds(&mut p).iter().map(|k| k.2.as_str()).collect::<Vec<_>>(), ["/bulleted zz", "n"]);
+    assert_eq!(kinds(&mut p).iter().map(|k| k.2.as_str()).collect::<Vec<_>>(), ["/bulleted zz ", "n"]);
 }
 
 #[test]
@@ -240,7 +245,7 @@ fn the_window_command_opens_the_menu_without_writing_and_refuses_where_it_cannot
     p.key(Key::Enter);
     assert_eq!(kinds(&mut p).iter().map(|k| k.0.as_str()).collect::<Vec<_>>(), ["paragraph", "quote", "code"]);
     assert_eq!(kinds(&mut p)[0].2, "text");
-    p.click(2);
+    p.click(1);
     let refused = p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).unwrap_err();
     assert_eq!(refused.details["reason"], "no_menu", "{refused:?}");
 }

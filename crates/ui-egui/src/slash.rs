@@ -313,14 +313,14 @@ impl NotecraftApp {
         let found = matching(&query);
         let m = self.metrics;
         let caret = galley.pos_from_cursor(CCursor::new(menu.at + menu.slash + query.chars().count())).translate(origin.to_vec2());
-        let height = m.control_height * 8.0;
+        let height = m.control_height * 12.0;
         let above = ui.ctx().content_rect().bottom() - caret.bottom() < height && caret.top() > height;
         let (pivot, at) =
             if above { (egui::Align2::LEFT_BOTTOM, caret.left_top()) } else { (egui::Align2::LEFT_TOP, caret.left_bottom() + vec2(0.0, m.gap)) };
         let line = self.colour(craft_theme::ColorToken::LineFocus, ui.visuals().selection.stroke.color);
         let mut taken = None;
         let mut active = None;
-        let area = egui::Area::new(Id::unique("nc-slash")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at);
+        let area = egui::Area::new(Id::unique("nc-slash")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).fade_in(false);
         let shown = area.show(ui.ctx(), |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
                 ui.set_width(m.indent * 8.0);
