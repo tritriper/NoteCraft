@@ -10,7 +10,7 @@ use serde_json::Value;
 /// The result fields whose strings NoteCraft makes itself: ids, revisions and the names of its own
 /// codes, commands and parameters. Every other string is taken as text from a file or a caller, so a
 /// new result field is marked until it is listed here.
-const OWN_FIELDS: [&str; 25] = [
+const OWN_FIELDS: [&str; 26] = [
     "block",
     "candidates",
     "code",
@@ -30,6 +30,7 @@ const OWN_FIELDS: [&str; 25] = [
     "redone",
     "restoredAncestors",
     "rev",
+    "state",
     "type",
     "undone",
     "updatedLinks",

@@ -1,4 +1,4 @@
-//! Page links (US-L1-09): `link.backlinks`, the mentions `page.rename` updates, and what the links
+//! Page links (US-L1-09): `link.backlinks`, `link.list`, the mentions `page.rename` updates, and what the links
 //! of a page point at. All read the link graph, which is part of the session's search index and
 //! lives and follows the files as it does: a page is read again only when it changed.
 
@@ -8,6 +8,7 @@ use notecraft_md::links::{TextLink, retitle_links};
 use notecraft_model::Id;
 use serde_json::{Map, Value, json};
 
+use super::block::blocks_at;
 use super::page::{read_text, required_id, unreadable};
 use super::tree::{FILE_MAX, LINKS_MAX, OPS_MAX, Pages, conflicted, resolver};
 use crate::adopted::adopted_id;
@@ -234,6 +235,22 @@ impl Listed {
     }
 }
 
+/// What the link that names the workspace path `named` leads to: the one rule, for the window
+/// and `link.list`. Two pages that claim a link make it neither a page nor broken.
+fn target_of(ctx: &Ctx<'_>, state: &SearchState, pages: &linkpath::Resolver<'_, &str>, listed: &mut Listed, named: &str) -> LinkTarget {
+    if strip_md(named).is_none() {
+        return if listed.exact(ctx, named).is_some() { LinkTarget::File } else { LinkTarget::Broken };
+    }
+    match pages.find(named) {
+        Named::Item(path) => match state.page(path) {
+            Some((id, title, trashed)) => LinkTarget::Page { id: id.to_string(), title: title.to_string(), trashed },
+            None => LinkTarget::Broken,
+        },
+        Named::Ambiguous => LinkTarget::Other,
+        Named::Unknown => unindexed(ctx, listed, named),
+    }
+}
+
 /// The target of a link that names no indexed page.
 fn unindexed(ctx: &Ctx<'_>, listed: &mut Listed, named: &str) -> LinkTarget {
     if listed.exact(ctx, named) == Some(EntryKind::File) {
@@ -263,34 +280,154 @@ impl Session {
         let r = IdRef::parse(page).ok_or_else(|| CmdError::invalid(Some("page"), "page: not an id"))?;
         let from = files_of(&ctx, &r)?.into_iter().min().unwrap_or_default();
         let folder = linkpath::folder_of(&from);
-        let named: Vec<Option<String>> =
-            dests.iter().map(|dest| linkpath::parse(dest).and_then(|d| linkpath::join(folder, &d.path)).filter(|p| strip_md(p).is_some())).collect();
-        let found: Vec<Option<LinkTarget>> = with_state(&ctx, |state| {
-            let pages = state.resolver();
-            named
-                .iter()
-                .map(|name| {
-                    let Some(name) = name else { return Some(LinkTarget::Other) };
-                    match pages.find(name) {
-                        Named::Item(path) => {
-                            state.page(path).map(|(id, title, trashed)| LinkTarget::Page { id: id.to_string(), title: title.to_string(), trashed })
-                        }
-                        // Two pages claim it: it opens neither and is not called broken.
-                        Named::Ambiguous => Some(LinkTarget::Other),
-                        Named::Unknown => None,
-                    }
-                })
-                .collect()
-        })?;
-        let mut listed = Listed::default();
-        let targets =
-            found.into_iter().zip(named).map(|(t, name)| t.unwrap_or_else(|| unindexed(&ctx, &mut listed, name.as_deref().unwrap_or_default())));
-        Ok(targets.collect())
+        let named: Vec<Option<String>> = dests.iter().map(|dest| linkpath::parse(dest).and_then(|d| linkpath::join(folder, &d.path))).collect();
+        with_state(&ctx, |state| {
+            let (pages, mut listed) = (state.resolver(), Listed::default());
+            let target = |name: &Option<String>| match name {
+                Some(name) => target_of(&ctx, state, &pages, &mut listed, name),
+                None => LinkTarget::Other,
+            };
+            named.iter().map(target).collect()
+        })
     }
 }
 
-pub(crate) fn specs() -> [CommandSpec; 1] {
+/// How many links `link.list` gives at once, and at most.
+const LIST_DEFAULT: u64 = 100;
+const LIST_MAX: i64 = 1_000;
+/// The longest cursor: a path of the workspace in hexadecimal, with room around it.
+const CURSOR_MAX: usize = 32 << 10;
+/// The most pages named as not listed.
+const UNLISTED_MAX: usize = 20;
+const STATES: [&str; 3] = ["ok", "broken", "trashed"];
+
+static LIST_FIELDS: [Field; 4] = [
+    Field { name: "page", kind: Kind::Id, required: false, description: "the links written in this page; absent: in the whole workspace" },
+    Field { name: "state", kind: Kind::Enum(&STATES), required: false, description: "only the links in this state" },
+    Field { name: "limit", kind: Kind::Integer { min: 1, max: LIST_MAX }, required: false, description: "links, default 100" },
+    Field { name: "cursor", kind: Kind::String { max_len: CURSOR_MAX }, required: false, description: "the cursor of the answer before" },
+];
+
+/// One link of the answer.
+struct Row {
+    path: String,
+    page: String,
+    at: usize,
+    text: String,
+    target: String,
+    state: &'static str,
+}
+
+/// Where the last answer stopped, and what it was asked: opaque to a caller (hexadecimal).
+struct Cursor {
+    page: Option<String>,
+    state: Option<String>,
+    path: String,
+    at: usize,
+}
+
+impl Cursor {
+    fn write(&self) -> String {
+        let value = json!([self.page, self.state, self.path, self.at]).to_string();
+        value.bytes().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn read(text: &str) -> Option<Cursor> {
+        let digits = text.as_bytes();
+        if !digits.len().is_multiple_of(2) {
+            return None;
+        }
+        let byte = |pair: &[u8]| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
+        let value: Value = serde_json::from_slice(&digits.chunks(2).map(byte).collect::<Option<Vec<u8>>>()?).ok()?;
+        let [page, state, path, at] = value.as_array()?.as_slice() else { return None };
+        let own = |v: &Value| v.as_str().map(str::to_string);
+        Some(Cursor { page: own(page), state: own(state), path: own(path)?, at: usize::try_from(at.as_u64()?).ok()? })
+    }
+}
+
+fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let wanted = p.get("state").and_then(Value::as_str);
+    let limit = usize::try_from(p.get("limit").and_then(Value::as_u64).unwrap_or(LIST_DEFAULT)).unwrap_or_default();
+    let page = p.get("page").and_then(Value::as_str);
+    let after = match p.get("cursor").and_then(Value::as_str) {
+        Some(text) => Some(
+            Cursor::read(text)
+                .filter(|c| c.page.as_deref() == page && c.state.as_deref() == wanted)
+                .ok_or_else(|| CmdError::invalid(Some("cursor"), "cursor: not one that this question was answered with"))?,
+        ),
+        None => None,
+    };
+    let only = match page {
+        Some(_) => Some(files_of(ctx, &required_id(p, "page")?)?),
+        None => None,
+    };
+    let (rows, unlisted) = with_state(ctx, |state| {
+        let (pages, mut listed) = (state.resolver(), Listed::default());
+        // A page in the trash is listed when it is asked for, not with the workspace.
+        let in_scope = |path: &str| match &only {
+            Some(paths) => paths.contains(path),
+            None => state.page(path).is_some_and(|(.., trashed)| !trashed),
+        };
+        let mut rows = Vec::new();
+        for (path, id, links) in state.pages_with_links() {
+            if !in_scope(path) {
+                continue;
+            }
+            for link in links {
+                let (state_name, target) = match target_of(ctx, state, &pages, &mut listed, &link.target) {
+                    LinkTarget::Page { id, trashed, .. } => (if trashed { "trashed" } else { "ok" }, id),
+                    LinkTarget::File => ("ok", link.dest.clone()),
+                    LinkTarget::Broken => ("broken", link.dest.clone()),
+                    LinkTarget::Other => continue,
+                };
+                if wanted.is_none_or(|w| w == state_name) {
+                    let (path, page) = (path.to_string(), id.to_string());
+                    rows.push(Row { path, page, at: link.at, text: link.words.clone(), target, state: state_name });
+                }
+            }
+        }
+        let mut unlisted: Vec<String> = state.unchecked().filter(|p| in_scope(p)).map(str::to_string).collect();
+        unlisted.sort();
+        (rows, unlisted)
+    })?;
+    let total = rows.len();
+    let from = after.map_or(0, |c| rows.partition_point(|r| (r.path.as_str(), r.at) <= (c.path.as_str(), c.at)));
+    let part = rows.get(from..from.saturating_add(limit).min(total)).unwrap_or(&[]);
+    let mut links = Vec::with_capacity(part.len());
+    for run in part.chunk_by(|a, b| a.path == b.path) {
+        let Some(first) = run.first() else { continue };
+        let offsets: Vec<usize> = run.iter().map(|r| r.at).collect();
+        for (row, block) in run.iter().zip(blocks_at(ctx, &first.path, &offsets)?) {
+            links.push(json!({ "page": row.page, "block": block, "text": row.text, "target": row.target, "state": row.state }));
+        }
+    }
+    let mut out = json!({ "links": links, "total": total });
+    if let Some(o) = out.as_object_mut() {
+        if let Some(last) = part.last().filter(|_| from + part.len() < total) {
+            let cursor = Cursor { page: page.map(str::to_string), state: wanted.map(str::to_string), path: last.path.clone(), at: last.at };
+            o.insert("cursor".to_string(), json!(cursor.write()));
+        }
+        if !unlisted.is_empty() {
+            let message = "The links of this page are not all listed: the file is over 10 MiB or holds too many links";
+            let notices: Vec<Value> =
+                unlisted.iter().take(UNLISTED_MAX).map(|path| json!({ "code": "links_not_listed", "message": message, "path": path })).collect();
+            o.insert("notices".to_string(), json!(notices));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn specs() -> [CommandSpec; 2] {
     [CommandSpec {
+        id: "link.list",
+        label: "List links",
+        location: "Page › Links",
+        shortcut: None,
+        params: ParamsSchema(&LIST_FIELDS),
+        mutates: false,
+        enabled,
+        run: Handler::Apply(list),
+    }, CommandSpec {
         id: "link.backlinks",
         label: "Show backlinks",
         location: "Page › Linked from",

@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
 
+use super::tree::FILE_MAX;
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
@@ -657,6 +658,47 @@ fn locate(tree: &Tree, id: Id, write: bool) -> Result<Page, CmdError> {
     Ok(page.clone())
 }
 
+/// The ids of the `count` blocks of this version of a file: the same each time it is read.
+fn block_ids_of(ctx: &Ctx<'_>, path: &str, bytes: &[u8], count: usize) -> Result<Vec<Id>, CmdError> {
+    let dg = digest(bytes);
+    if let Some(known) = ctx.session().block_ids().borrow().get(path, &dg).filter(|v| v.len() == count) {
+        return Ok(known.clone());
+    }
+    let fresh = (0..count).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?;
+    ctx.session().block_ids().borrow_mut().put(path, &dg, fresh.clone());
+    Ok(fresh)
+}
+
+/// The block of the page file at `path` that holds each of `offsets` (bytes of its body), with the
+/// id `page.get` gives it; `None` where the file cannot be read as blocks (conflicted, not UTF-8).
+pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize]) -> Result<Vec<Option<String>>, CmdError> {
+    let none = || offsets.iter().map(|_| None).collect();
+    let Some(bytes) = ctx.peek(path, FILE_MAX + 1)? else { return Ok(none()) };
+    if bytes.len() > FILE_MAX || crate::conflicts::marked(&bytes) {
+        return Ok(none());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(none()) };
+    let head = text.len() - frontmatter::split_front_matter(text).1.len();
+    let doc = Document::parse(text);
+    let blocks = contents(&doc);
+    let ids = block_ids_of(ctx, path, &bytes, blocks.len())?;
+    let found = offsets.iter().map(|at| {
+        let at = head + at;
+        let pos = doc.blocks().partition_point(|b| b.span.start <= at).checked_sub(1)?;
+        let first = blocks.partition_point(|(p, _)| *p < pos);
+        let within = match doc.item_starts(pos) {
+            Some(starts) => {
+                let from = doc.blocks().get(pos)?.span.start;
+                starts.partition_point(|s| from + s <= at).saturating_sub(1)
+            }
+            None => 0,
+        };
+        let at = first + within;
+        blocks.get(at).filter(|(p, _)| *p == pos).and_then(|_| ids.get(at)).map(Id::to_string)
+    });
+    Ok(found.collect())
+}
+
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     let (text, bytes) = read_text(ctx, &page)?;
     if write && matches!(page.adopted, Some(Adopted::Unreadable(_))) {
@@ -664,16 +706,7 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     }
     let doc = Document::parse(&text);
     let blocks = contents(&doc);
-    let dg = digest(&bytes);
-    let known = ctx.session().block_ids().borrow().get(&page.path, &dg).filter(|v| v.len() == blocks.len()).cloned();
-    let ids = match known {
-        Some(v) => v,
-        None => {
-            let fresh = (0..blocks.len()).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?;
-            ctx.session().block_ids().borrow_mut().put(&page.path, &dg, fresh.clone());
-            fresh
-        }
-    };
+    let ids = block_ids_of(ctx, &page.path, &bytes, blocks.len())?;
     // The place of each item in its list.
     let mut list = (usize::MAX, 0);
     let nodes: Vec<Node> = blocks

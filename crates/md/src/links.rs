@@ -248,6 +248,8 @@ pub struct TextLink {
     /// What the link says, when it is words only, possibly inside marks that cover all of them;
     /// `None` when it holds anything else (code, an image, a mark on part of the words).
     pub text: Option<String>,
+    /// All the words of the link as a reader sees them, code included.
+    pub label: String,
     /// Where the link begins, a byte of the text.
     pub at: usize,
     /// The bytes the words are written in, when they can be replaced: not for `[label]` and
@@ -264,6 +266,7 @@ struct Reading {
     /// Marks open inside the link.
     depth: usize,
     said: String,
+    label: String,
     plain: bool,
     /// The words began: no mark may follow.
     began: bool,
@@ -292,6 +295,7 @@ pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooMany
                     inner: span.start + 1..end.unwrap_or(span.start + 1),
                     depth: 0,
                     said: String::new(),
+                    label: String::new(),
                     plain: true,
                     began: false,
                     replaceable: matches!(link_type, LinkType::Inline | LinkType::Reference),
@@ -303,7 +307,7 @@ pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooMany
                     return Err(TooManyLinks);
                 }
                 let words = (r.replaceable && r.plain && r.began).then(|| r.inner.start + bom..r.inner.end + bom);
-                out.push(TextLink { dest: r.dest, text: r.plain.then_some(r.said), at: r.at + bom, words });
+                out.push(TextLink { dest: r.dest, text: r.plain.then_some(r.said), label: r.label, at: r.at + bom, words });
             }
             event => {
                 let Some(r) = open.as_mut() else { continue };
@@ -325,12 +329,20 @@ pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooMany
                     Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => r.depth = r.depth.saturating_sub(1),
                     Event::Text(t) => {
                         r.said.push_str(&t);
+                        r.label.push_str(&t);
                         r.began = true;
                         if r.depth == 0 {
                             r.inner.end = r.inner.end.max(span.end);
                         }
                     }
-                    Event::SoftBreak => r.said.push(' '),
+                    Event::SoftBreak => {
+                        r.said.push(' ');
+                        r.label.push(' ');
+                    }
+                    Event::Code(code) => {
+                        r.label.push_str(&code);
+                        r.plain = false;
+                    }
                     _ => r.plain = false,
                 }
             }
