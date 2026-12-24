@@ -22,6 +22,7 @@ use crate::editor::{Block, EditorState};
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
 use crate::shell::ShellLayout;
+use crate::shortcut;
 use crate::source::Source;
 use crate::tree::{DEPTH, Tree};
 
@@ -301,6 +302,9 @@ impl NotecraftApp {
     /// Draws the window: the empty state without a workspace, else the shell.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.apply_theme(ui.ctx());
+        // Before anything reads the keys.
+        let mac = ui.ctx().os().is_mac();
+        ui.input_mut(|i| shortcut::text_first(&mut i.events, mac));
         // The index is built on its own thread; a frame only looks whether it has ended.
         if self.session.poll_index()
             && let Some(p) = self.palette.as_mut()

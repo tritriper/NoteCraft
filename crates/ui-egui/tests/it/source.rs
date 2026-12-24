@@ -349,3 +349,24 @@ fn a_conflicted_page_is_shown_in_source_mode_and_saving_it_with_its_markers_says
     assert!(w.h.state().status().contains("still holds a conflict"), "{}", w.h.state().status());
     assert!(w.text().contains("first line mine"));
 }
+
+#[test]
+fn at_l1_25_c_alt_gr_in_source_mode_types_and_neither_deletes_undoes_nor_saves() {
+    let mut w = W::new("altgr", "\n");
+    let before = w.file();
+    w.enter();
+    w.type_after("first line", " more");
+    let typed = w.text();
+    let alt_gr = Modifiers { ctrl: true, command: true, alt: true, ..Modifiers::NONE };
+    // Ctrl+W, +U, +K and +H delete in a text field, Ctrl+Z undoes, Ctrl+S saves.
+    for (key, text) in [(Key::W, Some("{")), (Key::H, Some("[")), (Key::U, None), (Key::K, None), (Key::Z, None), (Key::S, None)] {
+        let events = &mut w.h.input_mut().events;
+        events.push(egui::Event::ModifiersChanged(alt_gr));
+        events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: alt_gr });
+        events.extend(text.map(|t| egui::Event::Text(t.to_owned())));
+        events.push(egui::Event::ModifiersChanged(Modifiers::NONE));
+        w.h.run();
+    }
+    assert_eq!(w.text(), typed.replace("first line more", "first line more{["));
+    assert_eq!(w.file(), before, "nothing was saved");
+}

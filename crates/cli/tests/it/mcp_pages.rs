@@ -254,18 +254,26 @@ fn replacing_a_page_with_crlf_lines_leaves_one_kind_of_line_ending() {
     assert_eq!(w.disk(), format!("{head}new\r\nline\r\n"));
 }
 
+/// file-format §4.0: `read_only`, with why; the page is repaired in source mode.
 #[test]
 fn replacing_a_page_never_drops_a_front_matter_that_cannot_be_read() {
-    let mut w = W::new("Notes", BODY);
-    let broken = w.disk().replacen("title: Notes\n", "title: Notes\nstray\n", 1);
-    std::fs::write(&w.file, &broken).unwrap();
-    let listed = w.c.execute("page.list", json!({}));
-    w.page = listed["structuredContent"]["items"][0]["id"].as_str().unwrap().to_string();
-    let read = w.c.execute("page.get", json!({ "page": w.page, "format": "source" }));
-    let rev = read["structuredContent"]["rev"].clone();
-    let e = w.err("write_page", json!({ "markdown": "all new", "expectedRev": rev }));
-    assert_eq!(e["details"]["reason"], json!("front_matter"), "{e}");
-    assert_eq!(w.disk(), broken);
+    let long = format!("title: Notes\nnote: {}\n", "x".repeat(70_000));
+    for (line, reason) in [("title: Notes\nstray\n", "unreadable"), ("title: Notes\nid: nonsense\n", "unreadable"), (long.as_str(), "oversized")] {
+        let mut w = W::new("Notes", BODY);
+        let mut broken = w.disk().replacen("title: Notes\n", line, 1);
+        if line.contains("nonsense") {
+            // Only the invalid id is left to make the front matter unusable.
+            broken = broken.replacen(&format!("id: {}\n", w.page), "", 1);
+        }
+        std::fs::write(&w.file, &broken).unwrap();
+        let listed = w.c.execute("page.list", json!({}));
+        w.page = listed["structuredContent"]["items"][0]["id"].as_str().unwrap().to_string();
+        let read = w.c.execute("page.get", json!({ "page": w.page, "format": "source" }));
+        let rev = read["structuredContent"]["rev"].clone();
+        let e = w.err("write_page", json!({ "markdown": "all new", "expectedRev": rev }));
+        assert_eq!((&e["code"], &e["details"]["reason"]), (&json!("read_only"), &json!(reason)), "{line:.40}: {e}");
+        assert_eq!(w.disk(), broken);
+    }
 }
 
 #[test]

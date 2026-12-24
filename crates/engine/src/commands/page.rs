@@ -9,6 +9,7 @@ use notecraft_model::{Id, order, short_id, slug};
 use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
+use super::tree::OPS_MAX;
 use crate::conflicts;
 use crate::ctx::Ctx;
 use crate::emoji;
@@ -226,20 +227,10 @@ pub(super) fn unreadable(page: &Page) -> CmdError {
         .with_detail("path", page.path.as_str())
 }
 
-/// The workspace's creation time when it is a `YYYY-MM-DDThh:mm:ssZ` timestamp. The manifest is a
-/// file anyone can edit, so nothing else is copied from it.
-fn workspace_created(ctx: &Ctx<'_>) -> Option<String> {
-    const SHAPE: &[u8] = b"0000-00-00T00:00:00Z";
-    let created = ctx.session().workspace()?.manifest().workspace.created.as_deref()?;
-    let fits = created.len() == SHAPE.len() && created.bytes().zip(SHAPE).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == *s });
-    fits.then(|| created.to_string())
-}
-
-/// The text of an adopted file after its first write: a front matter with the derived `id`, the
-/// `title` (the file stem unless the file has one) and `created`, then `key`, on top of the body
-/// bytes, which stay as they are (file-format §4.1, ADR 0015). Everything but `key` is the same
-/// on every clone, so that Git can merge two first writes: `created` is the workspace's, never the
-/// time of the write (ADR 0015, amendment US-L1-17).
+/// The text of an adopted file after its first write: a front matter with the derived `id` and the
+/// `title` (the file stem unless the file has one), then `key`, on top of the body bytes, which
+/// stay as they are (file-format §2.1, ADR 0015). Never `created`, which is not known. Everything
+/// but `key` is the same on every clone, so that Git can merge two first writes.
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
     if kind == Adopted::Folder
@@ -256,18 +247,9 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
         text.to_string()
     };
     out = frontmatter::set_key(&out, "id", Some(&page.id.to_string())).map_err(fail)?;
-    for name in ["title", "created"] {
-        if name == key || frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == name) {
-            continue;
-        }
-        let v = match name {
-            "title" => frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")),
-            _ => match workspace_created(ctx) {
-                Some(created) => created,
-                None => continue,
-            },
-        };
-        out = frontmatter::set_key(&out, name, Some(&v)).map_err(fail)?;
+    if key != "title" && !frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == "title") {
+        let title = frontmatter::scalar(page.meta.title.as_deref().unwrap_or(""));
+        out = frontmatter::set_key(&out, "title", Some(&title)).map_err(fail)?;
     }
     frontmatter::set_key(&out, key, value).map_err(fail)
 }
@@ -291,14 +273,27 @@ pub(super) fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, v
     Ok(rev_of(new.as_bytes()))
 }
 
+/// Stages the keys of the neighbours that had to get one of their own (`rewrites`, by place in
+/// `siblings`) and returns their ids: the `updatedOrder` of a result.
+pub(super) fn stage_rewrites(ctx: &mut Ctx<'_>, siblings: &[&Page], rewrites: &[(usize, String)]) -> Result<Vec<String>, CmdError> {
+    let mut updated = Vec::with_capacity(rewrites.len());
+    for (i, key) in rewrites {
+        let Some(sibling) = siblings.get(*i) else { continue };
+        let (text, _) = read_text(ctx, sibling)?;
+        stage_key(ctx, sibling, &text, "order", Some(&frontmatter::scalar(key)))?;
+        updated.push(sibling.id.to_string());
+    }
+    Ok(updated)
+}
+
+/// The `icon` parameter as it is written, when one is given.
+fn icon_param(p: &Map<String, Value>) -> Result<Option<String>, CmdError> {
+    p.get("icon").and_then(Value::as_str).map(|i| emoji::as_icon(i).ok_or_else(|| invalid("icon", NOT_AN_EMOJI))).transpose()
+}
+
 fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = title_param(p)?;
-    let icon = p.get("icon").and_then(Value::as_str);
-    if let Some(i) = icon
-        && !emoji::is_single_emoji(i)
-    {
-        return Err(invalid("icon", NOT_AN_EMOJI));
-    }
+    let icon = icon_param(p)?;
     let (parent_ref, after_ref) = (id_param(p, "parent")?, id_param(p, "after")?);
     let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
     let dropped = given.is_some();
@@ -306,8 +301,8 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // parameters win. A value that would not be valid as a parameter is ignored.
     let given = given.unwrap_or_default();
     let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
-    let icon_dropped = icon.is_none() && given.icon.as_deref().is_some_and(|i| !emoji::is_single_emoji(i));
-    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| emoji::is_single_emoji(i)) };
+    let icon_dropped = icon.is_none() && given.icon.as_deref().is_some_and(|i| emoji::as_icon(i).is_none());
+    let icon = icon.or_else(|| given.icon.as_deref().and_then(emoji::as_icon));
     let tree = scan(ctx)?;
     let (parent_id, after_id) = (resolved(&tree, parent_ref.as_ref(), "parent")?, resolved(&tree, after_ref.as_ref(), "after")?);
     let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
@@ -320,14 +315,27 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     // The new file sits in `dir`: one folder per `/` below `pages`.
     depth_check(dir.matches('/').count(), "parent")?;
-    let siblings = tree.in_folder(&dir);
+    // The siblings that may get a key of their own to make room, and which ones do.
+    let mut siblings: Vec<&Page> = Vec::new();
+    let mut rewrites: Vec<(usize, String)> = Vec::new();
     let key = match after {
         Some(af) => {
-            let a = af.meta.order.as_deref().filter(|k| order::is_usable(k)).ok_or_else(unsupported_order)?;
-            let next = siblings.iter().filter_map(|s| s.meta.order.as_deref()).filter(|k| order::is_usable(k) && *k > a).min();
-            order::between(Some(a), next).ok_or_else(unsupported_order)?
+            // Exactly after the one named, as `page.move` places (file-format §4.3).
+            let names = folded_names(ctx, &dir)?;
+            if let Some(error) = barred(ctx, af, &names) {
+                return Err(error);
+            }
+            siblings = tree.shown_in(&dir).into_iter().filter(|s| barred(ctx, s, &names).is_none()).collect();
+            let at = siblings.iter().position(|s| s.path == af.path).map(|i| i + 1).ok_or_else(CmdError::internal)?;
+            let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
+            let placed = order::place(&keys, at).ok_or_else(unsupported_order)?;
+            rewrites = placed.rewrites;
+            if rewrites.len() >= OPS_MAX {
+                return Err(CmdError::new(ErrorCode::Io, "too many files for one transaction").with_detail("reason", "too_many_files"));
+            }
+            placed.key
         }
-        None => order::after_all(siblings.iter().filter_map(|s| s.meta.order.as_deref())).ok_or_else(unsupported_order)?,
+        None => order::after_all(tree.in_folder(&dir).iter().filter_map(|s| s.meta.order.as_deref())).ok_or_else(unsupported_order)?,
     };
     let id = ctx.new_id()?;
     let short = short_id(id, &|s| tree.tokens.contains(s));
@@ -339,7 +347,13 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         Meta { id: Some(id.to_string()), title: Some(title), order: Some(key), icon, created: Some(timestamp(id.timestamp_ms())?), trashed: None };
     let text = frontmatter::new_page(&meta, body);
     ctx.write(&path, text.as_bytes());
+    let updated_order = stage_rewrites(ctx, &siblings, &rewrites)?;
     let mut result = json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path });
+    if !updated_order.is_empty()
+        && let Some(o) = result.as_object_mut()
+    {
+        o.insert("updatedOrder".to_string(), json!(updated_order));
+    }
     if dropped && let Some(o) = result.as_object_mut() {
         let message = if icon_dropped {
             "The front matter in the Markdown was not kept, except its title; its icon is not one emoji and was not kept, and the parameters you gave win"
@@ -367,10 +381,7 @@ fn read_expected(ctx: &Ctx<'_>, page: &Page, p: &Map<String, Value>) -> Result<(
 }
 
 fn set_icon(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let icon = p.get("icon").and_then(Value::as_str);
-    if icon.is_some_and(|i| !emoji::is_single_emoji(i)) {
-        return Err(invalid("icon", NOT_AN_EMOJI));
-    }
+    let icon = icon_param(p)?;
     let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&given, "page")?;
@@ -378,11 +389,11 @@ fn set_icon(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let (text, current) = read_expected(ctx, page, p)?;
     // Nothing to write when the page already has that icon, or has no `icon` line to remove.
     let has = frontmatter::read_entries(&text).is_ok_and(|e| e.iter().any(|e| e.key == "icon"));
-    let same = match icon {
+    let same = match icon.as_deref() {
         Some(i) => frontmatter::read_meta(&text).ok().and_then(|m| m.icon).is_some_and(|have| have == i),
         None => !has && page.unreadable().is_none(),
     };
-    let rev = if same { current } else { stage_key(ctx, page, &text, "icon", icon.map(frontmatter::scalar).as_deref())? };
+    let rev = if same { current } else { stage_key(ctx, page, &text, "icon", icon.as_deref().map(frontmatter::scalar).as_deref())? };
     Ok(json!({ "page": id.to_string(), "rev": rev }))
 }
 

@@ -202,22 +202,37 @@ pub(crate) fn identify(bytes: &[u8], path: &str, workspace_id: Option<&str>) -> 
         }
     }
     match frontmatter::fence_state(&text) {
-        FenceState::Closed => {
+        FenceState::Absent => Some((derived()?, by_stem(Meta::default()), Some(Adopted::NoFrontMatter))),
+        _ if let Some(why) = front_matter_problem(&text) => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable(why)))),
+        _ => {
             let meta = frontmatter::read_meta(&text).ok()?;
-            let entries = frontmatter::read_entries(&text).ok()?;
-            let id_key = entries.iter().find(|e| e.key == "id").map(|e| &e.value);
-            match id_key {
-                // An `id` that is not a valid id is never replaced: the page is unreadable.
-                Some(value) => match value {
-                    Yaml::Scalar(s) if Id::parse(s).is_ok() => Id::parse(s).ok().map(|id| (id, meta, None)),
-                    _ => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable("unreadable")))),
-                },
-                None => Some((derived()?, by_stem(meta), Some(Adopted::NoId))),
+            match own_id(&text) {
+                Some(Some(id)) => Some((id, meta, None)),
+                _ => Some((derived()?, by_stem(meta), Some(Adopted::NoId))),
             }
         }
-        FenceState::Absent => Some((derived()?, by_stem(Meta::default()), Some(Adopted::NoFrontMatter))),
-        FenceState::TooLarge => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable("oversized")))),
-        FenceState::Unreadable => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable("unreadable")))),
+    }
+}
+
+/// The `id` line of a front matter: `None` without one, `Some(None)` when it is not a valid id.
+fn own_id(text: &str) -> Option<Option<Id>> {
+    let entries = frontmatter::read_entries(text).ok()?;
+    let value = &entries.iter().find(|e| e.key == "id")?.value;
+    Some(match value {
+        Yaml::Scalar(s) => Id::parse(s).ok(),
+        _ => None,
+    })
+}
+
+/// Why the front matter of a page's file cannot be used, when it cannot (file-format §4.0):
+/// `oversized`, or `unreadable` (not YAML, or an `id` that is not a valid id, which is never
+/// replaced). Such a front matter is never rewritten.
+pub fn front_matter_problem(text: &str) -> Option<&'static str> {
+    match frontmatter::fence_state(text) {
+        FenceState::Absent => None,
+        FenceState::TooLarge => Some("oversized"),
+        FenceState::Unreadable => Some("unreadable"),
+        FenceState::Closed => matches!(own_id(text), Some(None)).then_some("unreadable"),
     }
 }
 
