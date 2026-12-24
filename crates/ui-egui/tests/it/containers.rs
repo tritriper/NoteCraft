@@ -237,3 +237,33 @@ fn a_divider_is_taken_away_from_the_line_around_it() {
     p.key(Key::Backspace);
     assert_eq!(p.body(), "a\n\nb\n");
 }
+
+#[test]
+fn deleting_into_a_closed_toggle_opens_it_first() {
+    let body = "<details>\n<summary>more</summary>\n\nhidden\n\n</details>\n\nafter\n";
+    // Delete at the end of the title, Backspace at the start of the line after.
+    for (rows, edge, key) in [(0, Key::End, Key::Delete), (1, Key::Home, Key::Backspace)] {
+        let mut p = Page::new("shut", body);
+        walk(&mut p, 0);
+        press(&mut p.h, MOD, Key::Enter);
+        if rows > 0 {
+            p.key(Key::ArrowDown);
+        }
+        p.key(edge);
+        p.key(key);
+        assert_eq!(p.body(), body, "{key:?}: nothing is changed unseen");
+        assert_eq!(values(&p), ["more", "hidden", "after"], "{key:?}: and what would be joined is shown");
+        assert!(p.h.state().status().contains("opened"), "{:?}", p.h.state().status());
+    }
+}
+
+#[test]
+fn what_looks_like_a_link_in_code_is_not_one() {
+    let mut p = Page::new("codelink", "```\n[a](b.md)\n```\n");
+    walk(&mut p, 0);
+    p.key(Key::ArrowRight);
+    p.key(Key::ArrowRight);
+    press(&mut p.h, Modifiers::ALT, Key::Enter);
+    assert!(p.h.query_by_label("Remove link").is_none());
+    assert!(p.h.state().status().contains("no link"), "{:?}", p.h.state().status());
+}

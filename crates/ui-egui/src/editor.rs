@@ -797,7 +797,7 @@ impl NotecraftApp {
             Input::Key(Key::Enter, mods) => self.enter_key(n, mods, virtual_line),
             Input::Key(key @ (Key::Backspace | Key::Delete), mods) => {
                 if virtual_line {
-                    if key == Key::Backspace {
+                    if key == Key::Backspace && !self.opens_what_it_would_change(n, key) {
                         // A divider holds no caret: from the line under it, Backspace takes it away.
                         if n.checked_sub(1).and_then(|p| self.kind_at(p)) == Some(BlockType::Divider) {
                             self.block_command("block.delete", n - 1, json!({}));
@@ -806,7 +806,7 @@ impl NotecraftApp {
                             self.step_to(n, false);
                         }
                     }
-                } else {
+                } else if !self.opens_what_it_would_change(n, key) {
                     let direction = if key == Key::Backspace { "backward" } else { "forward" };
                     let unit = if mods.command || mods.alt { "word" } else { "char" };
                     let _ = self.run_command("text.delete", &json!({ "direction": direction, "unit": unit }));
@@ -875,6 +875,24 @@ impl NotecraftApp {
         {
             self.editor.focused = Some(at);
         }
+        true
+    }
+
+    /// Backspace or Delete at an edge that would join or remove something inside a closed toggle:
+    /// the toggle is opened and nothing else is done, so that nothing changes unseen.
+    fn opens_what_it_would_change(&mut self, n: usize, key: Key) -> bool {
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        let at = self.caret().filter(|c| n < count && c.0 == n && c.1 == c.2).map(|c| c.1);
+        let len = self.blocks().and_then(|(_, b)| b.get(n)).map_or(0, |b| b.text.chars().count());
+        let shut = self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| b.kind == BlockType::Toggle && self.is_closed(&b.id));
+        if key == Key::Delete && shut && at == Some(len) {
+            self.set_open(n, Some(true));
+        } else if let Some(before) = n.checked_sub(1).filter(|p| key == Key::Backspace && (n >= count || at == Some(0)) && self.hidden(*p)) {
+            self.reveal(before);
+        } else {
+            return false;
+        }
+        self.status = tr("The toggle was opened. Press the key again to join or remove.").to_owned();
         true
     }
 
