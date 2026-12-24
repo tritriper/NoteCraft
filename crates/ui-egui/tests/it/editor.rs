@@ -49,6 +49,10 @@ impl Page {
         self.h = window(&self.project, &self.id);
     }
 
+    pub(crate) fn project(&self) -> &Path {
+        &self.project
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }

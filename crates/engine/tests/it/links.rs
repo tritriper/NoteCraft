@@ -389,6 +389,140 @@ impl Files for Listing {
     }
 }
 
+fn listed(w: &mut W, params: Value) -> (Vec<Value>, u64, Option<String>) {
+    let r = run(&mut w.s, "link.list", params);
+    (r["links"].as_array().unwrap().clone(), r["total"].as_u64().unwrap(), r["cursor"].as_str().map(str::to_string))
+}
+
+#[test]
+fn at_l1_09_e_link_list_gives_broken_and_trashed_links_with_their_page_block_and_state() {
+    let mut w = W::new();
+    let gone = w.page("Gone", "");
+    let live = w.page("Live", "");
+    let a = w.page("Script", "");
+    w.set_body(
+        &a,
+        &format!(
+            "one [live]({}) and [web](https://example.org/x.md) and [top](#top)\n\n- first\n- [old](lost%20page.md) item\n\n[*bin*]({}) [ref][r] [file](data.csv) [no file](nothing.pdf) ![picture](gone.png)\n\n[r]: nowhere.md\n",
+            to(&live),
+            to(&gone)
+        ),
+    );
+    std::fs::write(w.ws.join("pages/data.csv"), "a\n").unwrap();
+    run(&mut w.s, "page.trash", json!({ "page": gone.id }));
+    let before = snapshot(&w.dir);
+    let (links, total, cursor) = listed(&mut w, json!({}));
+    assert_eq!((total, cursor), (6, None), "{links:#?}");
+    let blocks = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks" }))["blocks"].as_array().unwrap().clone();
+    let block_with = |words: &str| blocks.iter().find(|b| b["markdown"].as_str().unwrap().contains(words)).unwrap()["block"].clone();
+    let row = |text: &str| links.iter().find(|l| l["text"] == text).unwrap_or_else(|| panic!("{text}: {links:#?}")).clone();
+    for (text, words, target, state) in [
+        ("live", "[live]", live.id.as_str(), "ok"),
+        ("old", "[old]", "lost%20page.md", "broken"),
+        ("bin", "[*bin*]", gone.id.as_str(), "trashed"),
+        ("ref", "[ref]", "nowhere.md", "broken"),
+        ("file", "[file]", "data.csv", "ok"),
+        ("no file", "[no file]", "nothing.pdf", "broken"),
+    ] {
+        let found = row(text);
+        assert_eq!(found, json!({ "page": a.id, "block": block_with(words), "text": text, "target": target, "state": state }));
+    }
+    // In the order they are written, and only the state asked for.
+    let texts: Vec<&str> = links.iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["live", "old", "bin", "ref", "file", "no file"]);
+    let (broken, total, _) = listed(&mut w, json!({ "state": "broken", "page": a.id }));
+    assert_eq!((broken.len(), total), (3, 3));
+    let (trashed, ..) = listed(&mut w, json!({ "state": "trashed" }));
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(listed(&mut w, json!({ "page": live.id })).1, 0);
+    assert_eq!(snapshot(&w.dir), before, "listing writes nothing");
+    assert!(!w.s.can_redo());
+    // The window reads the same states from the same place.
+    assert_eq!(w.target(&a, "nothing.pdf"), LinkTarget::Broken);
+    assert_eq!(w.target(&a, "data.csv"), LinkTarget::File);
+}
+
+/// A link in a container is in the block a reader finds it in, not in the outer one.
+#[test]
+fn link_list_names_the_block_inside_a_container() {
+    let mut w = W::new();
+    let a = w.page("A", "x");
+    w.set_body(&a, &IN_CONTAINERS.replace("(T)", "[r]").replacen("[r]", "(gone.md)", 1).replace("end [B][r]", "end [B][r]\n\n[r]: gone.md"));
+    let blocks = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks" }))["blocks"].as_array().unwrap().clone();
+    let (links, ..) = listed(&mut w, json!({ "page": a.id }));
+    let words: Vec<&str> = links
+        .iter()
+        .map(|l| blocks.iter().find(|b| b["block"] == l["block"]).unwrap_or_else(|| panic!("{l}"))["markdown"].as_str().unwrap())
+        .collect();
+    let wanted = ["orchid", "tulip", "peony", "dahlia", "crocus", "iris", "end"];
+    assert_eq!(words.len(), wanted.len(), "{words:?}");
+    for (text, word) in words.iter().zip(wanted) {
+        assert!(text.contains(word), "{word}: {text:?}");
+    }
+}
+
+#[test]
+fn link_list_is_paged_and_refuses_what_it_cannot_answer() {
+    let mut w = W::new();
+    let a = w.page("A", "[one](1.md) [two](2.md) [three](3.md)\n");
+    let b = w.page("B", "[four](4.md)\n");
+    let (first, total, cursor) = listed(&mut w, json!({ "limit": 2 }));
+    assert_eq!((first.len(), total), (2, 4));
+    let cursor = cursor.unwrap();
+    let (next, _, more) = listed(&mut w, json!({ "limit": 2, "cursor": cursor }));
+    assert_eq!(more, None);
+    let mut all: Vec<String> = first.iter().chain(&next).map(|l| l["text"].as_str().unwrap().to_string()).collect();
+    all.sort();
+    assert_eq!(all, ["four", "one", "three", "two"]);
+    for params in [
+        json!({ "cursor": cursor, "state": "broken" }),
+        json!({ "cursor": cursor, "page": b.id }),
+        json!({ "cursor": "zz" }),
+        json!({ "cursor": "00" }),
+        json!({ "limit": 0 }),
+        json!({ "limit": 1001 }),
+        json!({ "state": "gone" }),
+    ] {
+        assert_eq!(fail(&mut w.s, "link.list", params.clone()).code, ErrorCode::InvalidParams, "{params}");
+    }
+    assert_eq!(fail(&mut w.s, "link.list", json!({ "page": "01ARZ3NDEKTSV4RRFFQ69G5FAV" })).code, ErrorCode::NotFound);
+    // A trashed page's own links are listed when it is asked for, not with the workspace.
+    run(&mut w.s, "page.trash", json!({ "page": b.id }));
+    assert_eq!(listed(&mut w, json!({})).1, 3);
+    assert_eq!(listed(&mut w, json!({ "page": b.id })).1, 1);
+    assert_eq!(listed(&mut w, json!({ "page": a.id })).1, 3);
+}
+
+#[test]
+fn a_step_taken_back_cannot_be_redone() {
+    let mut w = W::new();
+    let a = w.page("A", "one\n");
+    let before = w.text(&a);
+    let block = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks" }))["blocks"][0]["block"].clone();
+    run(&mut w.s, "block.setText", json!({ "page": a.id, "block": block, "markdown": "refused" }));
+    w.s.take_back(&Actor::app()).unwrap();
+    assert_eq!(w.text(&a), before);
+    assert!(!w.s.can_redo() && w.s.can_undo(), "the step before it stays");
+}
+
+#[test]
+fn link_list_keeps_the_block_ids_given_before_and_gives_ids_that_work() {
+    let mut w = W::new();
+    let first = w.page("First", "mine\n");
+    let held = run(&mut w.s, "page.get", json!({ "page": first.id, "format": "blocks" }))["blocks"][0]["block"].clone();
+    // More pages than the session remembers reads of.
+    for i in 0..600 {
+        std::fs::write(w.ws.join(format!("pages/p{i:03}.md")), "[x](gone.md)\n").unwrap();
+    }
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let (links, total, _) = listed(&mut w, json!({ "limit": 600 }));
+    assert_eq!((links.len(), total), (600, 600));
+    run(&mut w.s, "block.setText", json!({ "page": first.id, "block": held, "markdown": "still here" }));
+    for link in [&links[0], &links[599]] {
+        run(&mut w.s, "block.setText", json!({ "page": link["page"], "block": link["block"], "markdown": "fixed" }));
+    }
+}
+
 /// A page with a link to `target`, its words and a heading inside each kind of container, `T`
 /// standing for the target's path.
 const IN_CONTAINERS: &str = "## Top\n\n> ---\n>\n> in a quote [B](T) orchid\n>\n> ## inner one\n\n> [!TIP]\n> in a callout [B](T) tulip\n\n<details>\n<summary>in a title [B](T) peony</summary>\n\nin a toggle [B](T) dahlia\n\n## inner two\n\n```text\nlet lily: Vec<String>;\n```\n\n</details>\n\n> <details>\n> <summary>[B](T) crocus</summary>\n>\n> - item\n>\n>   under an item [B](T) iris\n>\n> </details>\n\n---\n\n## Last\n\nend [B](T)\n";
@@ -424,6 +558,25 @@ fn a_single_link_in_a_title_or_after_a_rule_in_a_quote_is_a_backlink() {
         w.set_body(&a, &body.replace("(T)", &format!("({})", to(&b))));
         assert_eq!(w.sources(&b), std::slice::from_ref(&a.id), "{body:?}");
     }
+}
+
+#[test]
+fn link_list_says_every_truncation() {
+    let mut w = W::new();
+    let a = w.page("A", &format!("[{}](gone.md)\n", "é".repeat(300)));
+    let (links, ..) = listed(&mut w, json!({ "page": a.id }));
+    let text = links[0]["text"].as_str().unwrap();
+    assert!(text.ends_with('…') && text.chars().count() < 300, "{text}");
+    // More pages whose links are not held than the answer names.
+    let many = "[a](b) ".repeat(100_001);
+    for i in 0..23 {
+        std::fs::write(w.ws.join(format!("pages/m{i:02}.md")), &many).unwrap();
+    }
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let notices = run(&mut w.s, "link.list", json!({}))["notices"].as_array().unwrap().clone();
+    let named = notices.iter().filter(|n| n["code"] == "links_not_listed").count();
+    let cut = notices.iter().find(|n| n["code"] == "notices_truncated").unwrap_or_else(|| panic!("{notices:?}"));
+    assert_eq!(named + cut["count"].as_u64().unwrap() as usize, 23);
 }
 
 #[test]

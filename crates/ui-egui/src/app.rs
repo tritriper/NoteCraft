@@ -15,7 +15,7 @@ use crate::b64;
 use crate::capture;
 use crate::commands::{
     UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE,
-    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -263,8 +263,8 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS
-                | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
+                | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -380,6 +380,10 @@ impl NotecraftApp {
     /// [`run_command`](Self::run_command) for `actor`. After a command that may have changed the
     /// workspace the window reloads what it shows; an error is said in the status line.
     pub fn run_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
+        // Marks chosen on the empty line go as armed ones do: with any change, whoever makes it.
+        if self.registry.get(id).is_some_and(|s| s.mutates) {
+            self.editor.pending = None;
+        }
         let kept = self.kept_caret();
         let shown = self.page.as_ref().map(|p| p.id.clone());
         let selected = self.session.selection();
@@ -390,6 +394,7 @@ impl NotecraftApp {
         let outside = self.session.external_changes();
         if std::mem::replace(&mut self.seen_outside, outside) != outside && id != RESCAN {
             self.refresh();
+            self.editor.pending = None;
             // A command that placed the caret, or that opened another page, has the last word on it.
             if self.session.selection() == selected
                 && self.page.as_ref().map(|p| &p.id) == shown.as_ref()
@@ -632,6 +637,16 @@ impl NotecraftApp {
                     }
                 }
             }
+            UI_SLASH_MENU => {
+                self.need_workspace(id)?;
+                if !self.page_in_sight() {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("The page is not on screen.")).with_detail("reason", "not_shown"))
+                } else if self.open_slash_menu() {
+                    Ok(json!({ "open": true }))
+                } else {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("No block can be inserted at the caret.")).with_detail("reason", "no_menu"))
+                }
+            }
             UI_TRASH => {
                 self.need_workspace(id)?;
                 let show = params.get("show").and_then(Value::as_bool).unwrap_or(true);
@@ -695,9 +710,11 @@ impl NotecraftApp {
         if self.source.is_some() && self.page.as_ref().is_none_or(|p| p.id != id) {
             self.leave_source()?;
         }
-        // What is open under a block belongs to its page.
+        // What is open under a block belongs to its page, and so do the marks chosen at its caret.
         if self.page.as_ref().is_none_or(|p| p.id != id) {
             self.editor.close_panels();
+            self.editor.pending = None;
+            self.session.disarm();
         }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);

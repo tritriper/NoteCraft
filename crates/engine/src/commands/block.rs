@@ -7,9 +7,10 @@
 //! block table by page version and are never written.
 
 use notecraft_md::frontmatter;
+use notecraft_md::links::text_links;
 use notecraft_md::{
-    CalloutKind, Changed, Code, Document, ListKind, Marks, TextBlock, TextError, TextKind, Wrap, block_holds, reference_definitions, set_link_in,
-    toggle_mark_in,
+    CalloutKind, Changed, Code, Document, ListKind, Marks, TextBlock, TextError, TextKind, Wrap, block_holds, reference_definitions, runs_in,
+    set_link_in, toggle_mark_in,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -18,7 +19,9 @@ use serde_json::{Map, Value, json};
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::page_blocks::{At, Content, DEPTH_MAX, Node, Open, contents, normalize, opening_emoji};
 use super::section::{HEADING_MAX, find, sections};
-use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
+use super::tree::{FILE_MAX, LINKS_MAX};
+use crate::address::refused_scheme;
+use crate::blocks::{Armed, PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
@@ -211,6 +214,103 @@ fn locate(tree: &Tree, id: Id, write: bool) -> Result<Page, CmdError> {
     Ok(page.clone())
 }
 
+/// The ids of the `count` blocks of this version of a file: the same each time it is read.
+/// `listed`: the caller only names them in a listing, as its `listed`th page.
+fn block_ids_of(ctx: &Ctx<'_>, path: &str, bytes: &[u8], count: usize, listed: Option<usize>) -> Result<Vec<Id>, CmdError> {
+    let dg = digest(bytes);
+    let known = ctx.session().block_ids().borrow().get(path, &dg).filter(|v| v.len() == count).cloned();
+    let ids = match &known {
+        Some(ids) => ids.clone(),
+        None => (0..count).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?,
+    };
+    let mut table = ctx.session().block_ids().borrow_mut();
+    match listed {
+        Some(answer) => table.put_listed(path, &dg, ids.clone(), answer),
+        None if known.is_some() => table.promote(path, &dg),
+        None => table.put(path, &dg, ids.clone()),
+    }
+    Ok(ids)
+}
+
+/// The block of the page file at `path` that holds each of `offsets` (bytes of its body), with the
+/// id `page.get` gives it; `None` where the file cannot be read as blocks (conflicted, not UTF-8).
+/// `listed`: the page's place in the answer that names them. Also gives how many ids the page has.
+pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize], listed: usize) -> Result<(Vec<Option<String>>, usize), CmdError> {
+    let none = || (offsets.iter().map(|_| None).collect(), 0);
+    let Some(bytes) = ctx.peek(path, FILE_MAX + 1)? else { return Ok(none()) };
+    if bytes.len() > FILE_MAX || crate::conflicts::marked(&bytes) {
+        return Ok(none());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else { return Ok(none()) };
+    let head = text.len() - frontmatter::split_front_matter(text).1.len();
+    let doc = Document::parse(text);
+    let blocks = contents(&doc);
+    let ids = block_ids_of(ctx, path, &bytes, blocks.len(), Some(listed))?;
+    let links = Links::of(text, &doc, &blocks);
+    let found = offsets.iter().map(|at| {
+        let at = head + at;
+        let pos = doc.blocks().partition_point(|b| b.span.start <= at).checked_sub(1)?;
+        ids.get(links.block_at(pos, at)?).map(Id::to_string)
+    });
+    Ok((found.collect(), ids.len()))
+}
+
+/// Which block each link of a page is in.
+struct Links<'a> {
+    doc: &'a Document,
+    nodes: &'a [Node],
+    /// Where the links of the file begin, in order.
+    at: Vec<usize>,
+    definitions: String,
+}
+
+impl<'a> Links<'a> {
+    fn of(text: &str, doc: &'a Document, nodes: &'a [Node]) -> Self {
+        let nested = nodes.iter().any(|n| n.depth > 0 && !n.content.is_item());
+        // Only blocks in blocks need the links to be counted.
+        let links = if nested { text_links(text, LINKS_MAX).unwrap_or_default() } else { Vec::new() };
+        let mut at: Vec<usize> = links.into_iter().map(|l| l.at).collect();
+        at.sort_unstable();
+        let definitions = if nested { reference_definitions(frontmatter::split_front_matter(text).1) } else { String::new() };
+        Links { doc, nodes, at, definitions }
+    }
+
+    /// The place in `nodes` of the block that holds the link at byte `at` of the file, which is in
+    /// block `pos` of the document. In a container the links before it are counted; where the
+    /// count does not come out right, it is the container.
+    fn block_at(&self, pos: usize, at: usize) -> Option<usize> {
+        let span = self.doc.blocks().get(pos)?.span.clone();
+        let starts = self.doc.item_starts(pos);
+        let item = starts.as_ref().map(|s| s.partition_point(|s| span.start + s <= at).saturating_sub(1));
+        let head = |n: &Node| n.at.filter(|a| a.scope.is_none()).map(|a| (a.pos, a.item));
+        let first = self.nodes.iter().position(|n| head(n) == Some((pos, item)))?;
+        let count = 1 + self.nodes.iter().skip(first + 1).take_while(|n| head(n).is_none()).count();
+        if count == 1 {
+            return Some(first);
+        }
+        // The bytes of this block or item.
+        let begin = item.and_then(|i| starts.as_ref()?.get(i)).map_or(span.start, |s| span.start + s);
+        let end = item.and_then(|i| starts.as_ref()?.get(i + 1)).map_or(span.end, |s| span.start + s);
+        let place = |b: usize| self.at.partition_point(|l| *l < b);
+        let mut owners = Vec::new();
+        for (n, node) in self.nodes.iter().enumerate().skip(first).take(count) {
+            let words = match &node.content {
+                Content::Raw(source) => source.as_str(),
+                Content::Code(_) => "",
+                _ => node.text().unwrap_or(""),
+            };
+            if words.contains('[') {
+                let held = text_links(&format!("{words}\n\n{}", self.definitions), LINKS_MAX).unwrap_or_default();
+                owners.extend(held.iter().filter(|l| l.at < words.len()).map(|_| n));
+            }
+        }
+        if owners.len() != place(end) - place(begin) {
+            return Some(first);
+        }
+        owners.get(place(at) - place(begin)).copied().or(Some(first))
+    }
+}
+
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     let (text, bytes) = read_text(ctx, &page)?;
     if write && matches!(page.adopted, Some(Adopted::Unreadable(_))) {
@@ -218,16 +318,7 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     }
     let doc = Document::parse(&text);
     let mut nodes = contents(&doc);
-    let dg = digest(&bytes);
-    let known = ctx.session().block_ids().borrow().get(&page.path, &dg).filter(|v| v.len() == nodes.len()).cloned();
-    let ids = match known {
-        Some(v) => v,
-        None => {
-            let fresh = (0..nodes.len()).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?;
-            ctx.session().block_ids().borrow_mut().put(&page.path, &dg, fresh.clone());
-            fresh
-        }
-    };
+    let ids = block_ids_of(ctx, &page.path, &bytes, nodes.len(), None)?;
     for (node, id) in nodes.iter_mut().zip(ids) {
         node.id = id;
     }
@@ -326,15 +417,15 @@ fn shared(a: &str, b: &str) -> usize {
 }
 
 /// The refusal of a page with markers, with both sides for the caller to read: `conflictAt` is the
-/// character of each, as given, where the first conflict starts, `lengths` their sizes when one was
-/// cut.
+/// character of each, as given, where it first differs from the other, `lengths` their sizes when
+/// one was cut.
 fn with_sides(ctx: &Ctx<'_>, page: &Page, e: CmdError) -> CmdError {
     if e.details.get("reason") != Some(&json!("conflicted")) {
         return e;
     }
     let Ok((text, _)) = read_source(ctx, page) else { return e };
-    let at = text.split_inclusive('\n').take_while(|l| !l.trim_start_matches('\u{FEFF}').starts_with("<<<<<<<")).map(|l| l.chars().count()).sum();
     let (ours, theirs) = frontmatter::conflict_sides(&text);
+    let at = ours.chars().zip(theirs.chars()).take_while(|(a, b)| a == b).count();
     let ((a, cut_a), (b, cut_b)) = (clip(&ours, at), clip(&theirs, at));
     // A cut side starts at its conflict.
     let start = |cut: bool| if cut { 0 } else { at };
@@ -942,6 +1033,7 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut state = ctx.session().edit_state().borrow_mut();
     if state.selection != Some(sel) {
         state.coalesce = None;
+        state.armed = None;
     }
     state.selection = Some(sel);
     Ok(json!({}))
@@ -1016,6 +1108,15 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         // Nothing typed, nothing selected: no write, no step, and the typing state stays.
         return Ok(json!({ "rev": rev_of(c.open.text.as_bytes()), "changed": false }));
     }
+    // Marks armed at this caret, by this client, in this version of the page; used once.
+    let armed = ctx.session().edit_state().borrow_mut().armed.take().filter(|a| {
+        c.from == c.to
+            && a.page == c.open.page.id
+            && a.block == c.block
+            && a.at == c.from
+            && a.actor == *ctx.actor()
+            && a.rev == rev_of(c.open.text.as_bytes())
+    });
     let ins: Vec<char> = typed.chars().collect();
     let page = c.open.page.id;
     // One undo step with the previous typing?
@@ -1064,9 +1165,67 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")?, "converted": name }));
     }
+    let mut caret_at = caret_at;
+    // The marks still to carry: white space takes none (but code), so they wait for the word.
+    let mut kept = Vec::new();
+    let mut lost = false;
+    if let Some(armed) = &armed {
+        let defs = definitions(&c);
+        let (mut text, mut from, mut to) = (c.node()?.text().unwrap_or_default().to_string(), c.from, caret_at);
+        for (name, on) in &armed.marks {
+            let Some(mark) = mark_named(name) else { continue };
+            if from >= to || has_mark(&text, &defs, from, to, mark) == *on {
+                continue;
+            }
+            match toggle_mark_in(&text, &defs, from, to, mark) {
+                Ok(Some(changed)) if block_holds(text_kind(&c.content), &changed.text, &defs) => {
+                    (text, from, to) = (changed.text, changed.from, changed.to);
+                }
+                Ok(None) => kept.push((*name, *on)),
+                _ => lost = true,
+            }
+        }
+        c.node()?.set_text(text);
+        caret_at = to;
+    }
     set_selection(ctx, page, c.block, caret_at, caret_at);
     ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: caret_at, typed_to: caret_at, converted: false });
-    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
+    let rev = stage(ctx, &mut c.open, "text")?;
+    if let Some(armed) = armed.filter(|_| !kept.is_empty()) {
+        ctx.session().edit_state().borrow_mut().armed = Some(Armed { at: caret_at, rev: rev.clone(), marks: kept, ..armed });
+    }
+    let mut out = json!({ "rev": rev });
+    if lost && let Some(o) = out.as_object_mut() {
+        let message = "Markdown cannot hold a mark here: the text was written without it";
+        o.insert("notices".to_string(), json!([{ "code": "mark_not_applied", "message": message }]));
+    }
+    Ok(out)
+}
+
+/// The mark `text.toggleMark` calls `name`.
+fn mark_named(name: &str) -> Option<Marks> {
+    Some(match name {
+        "bold" => Marks::BOLD,
+        "italic" => Marks::ITALIC,
+        "strike" => Marks::STRIKE,
+        "code" => Marks::CODE,
+        _ => return None,
+    })
+}
+
+/// Whether the characters `[from, to)` of `text` that can show `mark` all have it.
+fn has_mark(text: &str, defs: &str, from: usize, to: usize, mark: Marks) -> bool {
+    let byte = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (from, to) = (byte(from), byte(to));
+    runs_in(text, defs).iter().filter(|r| !r.markup && r.range.start < to && from < r.range.end).all(|r| r.marks.has(mark))
+}
+
+/// The kind a block's text is written as.
+fn text_kind(content: &Content) -> TextKind {
+    match content {
+        Content::Text(t) => t.kind,
+        _ => TextKind::Paragraph,
+    }
 }
 
 /// Nothing to change: nothing is written.
@@ -1362,11 +1521,7 @@ fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Chan
         return unchanged(&c);
     }
     // The block writer must not turn a link or an image of the text into literal text.
-    let kind = match &c.content {
-        Content::Text(t) => t.kind,
-        _ => TextKind::Paragraph,
-    };
-    if !block_holds(kind, &change.text, defs) {
+    if !block_holds(text_kind(&c.content), &change.text, defs) {
         return Err(not_held());
     }
     c.node()?.set_text(change.text);
@@ -1379,6 +1534,26 @@ fn definitions(c: &Caret) -> String {
     reference_definitions(frontmatter::split_front_matter(&c.open.text).1)
 }
 
+/// Arms `mark` at the caret, or disarms it: nothing is written.
+fn arm(ctx: &mut Ctx<'_>, c: &Caret, name: &'static str, mark: Marks) -> Value {
+    let (page, rev) = (c.open.page.id, rev_of(c.open.text.as_bytes()));
+    let here = |a: &Armed| a.page == page && a.block == c.block && a.at == c.from && a.rev == rev && a.actor == *ctx.actor();
+    let mut state = ctx.session().edit_state().borrow_mut();
+    let mut marks = state.armed.take().filter(here).map_or_else(Vec::new, |a| a.marks);
+    let armed = !marks.iter().any(|(n, _)| *n == name);
+    if armed {
+        // Whether text typed here would already have the mark: the press then turns it off.
+        let typed = collect(&spliced(&c.chars, c.from, c.from, &['x']));
+        marks.push((name, !has_mark(&typed, &definitions(c), c.from, c.from + 1, mark)));
+    } else {
+        marks.retain(|(n, _)| *n != name);
+    }
+    if !marks.is_empty() {
+        state.armed = Some(Armed { page, block: c.block, at: c.from, rev: rev.clone(), actor: ctx.actor().clone(), marks });
+    }
+    json!({ "rev": rev, "armed": armed })
+}
+
 fn no_marks_in_code(c: &Caret) -> Result<(), CmdError> {
     if matches!(c.content, Content::Code(_)) {
         return Err(invalid("block", "code is plain text: it has no marks or links").with_detail("reason", "code"));
@@ -1387,38 +1562,33 @@ fn no_marks_in_code(c: &Caret) -> Result<(), CmdError> {
 }
 
 fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let mark = match p.get("mark").and_then(Value::as_str) {
-        Some("bold") => Marks::BOLD,
-        Some("italic") => Marks::ITALIC,
-        Some("strike") => Marks::STRIKE,
-        Some("code") => Marks::CODE,
-        _ => return Err(invalid("mark", "bold, italic, strike or code")),
+    let name = p.get("mark").and_then(Value::as_str).unwrap_or("");
+    let (Some(name), Some(mark)) = (["bold", "italic", "strike", "code"].into_iter().find(|n| *n == name), mark_named(name)) else {
+        return Err(invalid("mark", "bold, italic, strike or code"));
     };
     let c = caret(ctx, "text.toggleMark")?;
-    if c.from == c.to {
-        return Err(CmdError::disabled("text.toggleMark", "no_selection"));
-    }
     no_marks_in_code(&c)?;
+    if c.from == c.to {
+        return Ok(arm(ctx, &c, name, mark));
+    }
     let defs = definitions(&c);
     let change = toggle_mark_in(&collect(&c.chars), &defs, c.from, c.to, mark).map_err(|_| not_held())?;
     apply_inline(ctx, c, &defs, change)
 }
 
 /// `url` as it is written as a link destination: white space, angle brackets, backslashes and
-/// unbalanced parentheses percent-encoded. Schemes that run something are refused.
+/// unbalanced parentheses percent-encoded. The schemes SPEC §5.1.5 refuses to write are refused.
 fn destination(url: &str) -> Result<String, CmdError> {
     let url = url.trim();
     if url.is_empty() {
         return Err(invalid("url", "give a url, or null to remove the link"));
     }
+    // A `file:` address may be written; it never opens.
+    if refused_scheme(url).is_some_and(|s| s != "file") {
+        return Err(invalid("url", "links of this scheme are not allowed").with_detail("reason", "scheme"));
+    }
     if url.chars().any(char::is_control) {
         return Err(invalid("url", "a url has no control characters or line breaks"));
-    }
-    if let Some((scheme, _)) = url.split_once(':') {
-        let scheme: String = scheme.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-        if matches!(scheme.as_str(), "javascript" | "vbscript" | "data") {
-            return Err(invalid("url", "links of this scheme are not allowed").with_detail("reason", "scheme"));
-        }
     }
     let mut depth = Some(0usize);
     for c in url.chars() {
