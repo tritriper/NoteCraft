@@ -474,14 +474,15 @@ impl NotecraftApp {
         result
     }
 
-    /// Says in the status line the undo history that a result reports as cleared or dropped.
+    /// Says in the status line the notices of a result that the person has to read: undo history
+    /// cleared or dropped, and a file that is not opened.
     pub(crate) fn say_cleared(&mut self, result: &Value) {
         let cleared: Vec<&str> = result
             .get("notices")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|n| n.get("code").and_then(Value::as_str).is_some_and(|c| c.starts_with("undo_history_")))
+            .filter(|n| n.get("code").and_then(Value::as_str).is_some_and(|c| c.starts_with("undo_history_") || c == "file_skipped"))
             .filter_map(|n| n.get("message").and_then(Value::as_str))
             .collect();
         if !cleared.is_empty() {

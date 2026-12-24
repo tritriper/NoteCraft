@@ -86,6 +86,8 @@ pub struct Session {
     due: BTreeMap<String, Due>,
     /// Whether the last open could look at the whole page tree.
     scanned: bool,
+    /// The files not opened because of their names that have been said already.
+    skipped: RefCell<BTreeSet<String>>,
     /// Page files read by the last walk of the tree.
     page_reads: Cell<usize>,
     /// Notices of undo steps dropped by the running command, for its result.
@@ -124,6 +126,7 @@ impl Session {
             feed: Feed::default(),
             due: BTreeMap::new(),
             scanned: false,
+            skipped: RefCell::default(),
             page_reads: Cell::new(0),
             dropped: Vec::new(),
             lock_wait: LOCK_WAIT,
@@ -480,6 +483,7 @@ impl Session {
     pub(crate) fn found_at_open(&self) -> (Vec<String>, Vec<Value>) {
         let notices = if self.scanned {
             let skipped = self.files.as_deref().map(rescan::unopenable).unwrap_or_default();
+            *self.skipped.borrow_mut() = skipped.iter().cloned().collect();
             let named = skipped.iter().map(|p| (p.as_str(), rescan::BAD_NAME));
             workspace::notices_of(Ok(rescan::unreadable(&self.snapshot).chain(named)))
         } else {
@@ -498,6 +502,15 @@ impl Session {
         let (mut found, reads) =
             catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope, now))).map_err(|_| CmdError::internal())??;
         self.page_reads.set(reads);
+        // A file that appeared with a name that is not opened is said once.
+        let unopened: BTreeSet<String> = rescan::unopenable(files).into_iter().collect();
+        let new: Vec<&String> = unopened.iter().filter(|p| scope.holds(p) && !self.skipped.borrow().contains(*p)).collect();
+        found.notices.extend(workspace::notices_of(Ok(new.iter().map(|p| (p.as_str(), rescan::BAD_NAME)))));
+        {
+            let mut said = self.skipped.borrow_mut();
+            said.retain(|p| !scope.holds(p));
+            said.extend(unopened.iter().filter(|p| scope.holds(p)).cloned());
+        }
         let reloaded: HashSet<String> = found.reloaded().cloned().collect();
         let external: Vec<FileChange> = found.reloaded().map(|p| (p.clone(), self.snapshot.get(p).cloned(), found.now.get(p).cloned())).collect();
         let was = rescan::duplicated(&self.snapshot);

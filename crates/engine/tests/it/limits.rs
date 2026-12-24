@@ -242,8 +242,10 @@ fn the_largest_page_a_command_makes_can_be_moved_copied_searched_linked_and_edit
     let (target, _) = w.create("Target");
     let target_path = w.ok("page.get", json!({ "page": target }))["path"].as_str().unwrap().to_string();
     let link = format!("[Target]({})", target_path.strip_prefix("pages/").unwrap());
-    let head = format!("# h\n\n{link}\n\nzebra\n\n# tail\n\n");
-    let body = format!("{head}{}", lines((10 << 20) - head.len()));
+    // The word and the link stand at the very end, past 10 MiB of the file.
+    let head = "# h\n\nzebra\n\n# tail\n\n";
+    let tail = format!("\n{link}\n\nokapi\n");
+    let body = format!("{head}{}{tail}", lines((10 << 20) - head.len() - tail.len()));
     let r = w.ok("page.create", json!({ "title": "Full", "markdown": body }));
     let (id, path) = (r["page"].as_str().unwrap().to_string(), r["path"].as_str().unwrap().to_string());
     assert!(w.read(&path).len() > 10 << 20);
@@ -251,7 +253,7 @@ fn the_largest_page_a_command_makes_can_be_moved_copied_searched_linked_and_edit
     let source = w.ok("page.get", json!({ "page": id, "format": "source" }));
     let text = source["markdown"].as_str().unwrap().replacen("zebra", "Zebra", 1);
     w.ok("page.setMarkdown", json!({ "page": id, "text": text, "expectedRev": source["rev"] }));
-    w.ok("section.replace", json!({ "page": id, "heading": "h", "markdown": format!("# h\n\n{link}\n\nokapi\n") }));
+    w.ok("section.replace", json!({ "page": id, "heading": "h", "markdown": "# h\n\nchanged\n" }));
     let found = w.ok("search.query", json!({ "text": "okapi" }));
     assert_eq!(found["results"].as_array().map(Vec::len), Some(1), "{found}");
     let back = w.ok("link.backlinks", json!({ "page": target }));
@@ -341,4 +343,54 @@ fn link_list_says_that_a_page_over_the_limit_is_not_all_listed() {
     w.write(&path, &text);
     let listed = w.ok("link.list", json!({}));
     assert_eq!(notices(&listed), ["links_not_listed"], "{listed}");
+}
+
+#[test]
+fn a_mention_written_with_the_cut_title_follows_a_rename_too() {
+    let mut w = W::new();
+    let (id, path) = w.create("Long");
+    let long = "n".repeat(1200);
+    let text = w.read(&path).replace("title: Long", &format!("title: {long}"));
+    w.write(&path, &text);
+    let (_, other) = w.create("Other");
+    let name = path.strip_prefix("pages/").unwrap();
+    // As the picker writes it: with the title the window shows.
+    let mention = format!("{}\n[{}]({name})\n", w.read(&other), "n".repeat(1000));
+    w.write(&other, &mention);
+    w.ok("page.rename", json!({ "page": id, "title": "Short" }));
+    assert!(w.read(&other).contains(&format!("[Short]({name})")));
+}
+
+#[test]
+fn a_section_that_would_grow_a_page_past_the_limit_says_why() {
+    let mut w = W::new();
+    let body = format!("# h\n\nx\n\n# tail\n\n{}", lines((10 << 20) - 30));
+    let id = w.ok("page.create", json!({ "title": "Full", "markdown": body }))["page"].as_str().unwrap().to_string();
+    let e = w.run("section.replace", json!({ "page": id, "heading": "h", "markdown": lines(100 << 10) })).unwrap_err();
+    assert_eq!(reason(&e), ("invalid_params", "pageTooLarge"), "{e}");
+}
+
+#[test]
+fn a_rescan_names_a_file_that_appeared_and_is_not_opened() {
+    let mut w = W::new();
+    w.create("A");
+    assert!(notices(&w.ok("workspace.rescan", json!({}))).is_empty());
+    w.write("pages/CON.md", "x\n");
+    let found = w.ok("workspace.rescan", json!({}));
+    assert_eq!(notices(&found), ["file_skipped"], "{found}");
+    assert!(notices(&w.ok("workspace.rescan", json!({}))).is_empty(), "said once");
+}
+
+#[test]
+fn a_file_over_the_read_limit_is_not_read_again_while_it_stays_the_same() {
+    let mut w = W::new();
+    let (_, path) = w.create("Huge");
+    let text = format!("{}\n{}", w.read(&path), lines(PAGE_MAX + (1 << 20)));
+    w.write(&path, &text);
+    let file = std::fs::File::options().write(true).open(w.ws.join(&path)).unwrap();
+    file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(60)).unwrap();
+    w.ok("conflict.list", json!({}));
+    w.ok("workspace.rescan", json!({}));
+    w.ok("conflict.list", json!({}));
+    assert_eq!(w.s.page_reads(), 0);
 }

@@ -9,7 +9,7 @@ use notecraft_model::Id;
 use serde_json::{Map, Value, json};
 
 use super::block::blocks_at;
-use super::page::{read_text, required_id, unreadable};
+use super::page::{TITLE_MAX, read_text, required_id, unreadable};
 use super::tree::{FILE_MAX, LINKS_MAX, OPS_MAX, Pages, conflicted, resolver};
 use crate::adopted::adopted_id;
 use crate::blocks::ANSWER_IDS_MAX;
@@ -136,15 +136,17 @@ pub(super) fn retitle_mentions(ctx: &mut Ctx<'_>, tree: &Tree, page: &Page, text
     if old == title {
         return Ok(out);
     }
+    // A mention made in the app holds the title as it is shown, cut at the limit.
+    let shown: String = old.chars().take(TITLE_MAX).collect();
     let pages = resolver(tree);
     let retitle = |text: &str, folder: &str, path: &str| {
-        retitle_links(text, LINKS_MAX, title, &mut |link| link.text.as_deref() == Some(old) && leads_to(link, folder, &page.path, &pages)).map_err(
-            |_| {
+        let is_old = |words: &str| words == old || words == shown;
+        retitle_links(text, LINKS_MAX, title, &mut |link| link.text.as_deref().is_some_and(is_old) && leads_to(link, folder, &page.path, &pages))
+            .map_err(|_| {
                 CmdError::new(ErrorCode::Io, format!("{path} holds too many links to rename safely; nothing was changed"))
                     .with_detail("reason", "link_limit")
                     .with_detail("path", path)
-            },
-        )
+            })
     };
     let own = retitle(text, page.folder(), &page.path)?;
     if own.skipped > 0 {

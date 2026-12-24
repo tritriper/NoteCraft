@@ -222,6 +222,7 @@ fn splice(text: &str, list: &[Section], i: usize, markdown: &str) -> Result<(Str
         out.push_str(text.get(range.end..).unwrap_or(""));
         if out.len() > PAGE_FILE_MAX {
             return Err(invalid("markdown", "the page would be larger than 10 MiB")
+                .with_detail("reason", "pageTooLarge")
                 .with_detail("param", "markdown")
                 .with_detail("limit", PAGE_FILE_MAX as u64));
         }

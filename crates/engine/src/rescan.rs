@@ -14,6 +14,7 @@ use crate::conflicts;
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{EntryKind, Files};
 use crate::pages::{Adopted, CONFLICTED, ROOT, identify, strip_md, unnameable};
+use notecraft_store::FILE_MAX_BYTES;
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -49,9 +50,8 @@ impl Seen {
     /// later; 0 when it cannot.
     pub fn of(stamp: Option<String>, path: &str, bytes: Option<&[u8]>, workspace_id: Option<&str>, now_ms: u64) -> Seen {
         let found = bytes.and_then(|b| identify(b.get(..HEAD).unwrap_or(b), path, workspace_id));
-        let modified = stamp.as_deref().and_then(|s| s.rsplit(':').next()).and_then(|n| n.parse::<u128>().ok());
-        // A file that could not be read has no state to keep, and a time of 0 is one not known.
-        let settled = bytes.is_some() && modified.is_some_and(|m| m > 0 && m.saturating_add(SETTLED_NS) < u128::from(now_ms) * 1_000_000);
+        // A file that could not be read has no state to keep.
+        let settled = bytes.is_some() && is_settled(stamp.as_deref(), now_ms);
         let unreadable = match found.as_ref().and_then(|f| f.2) {
             Some(Adopted::Unreadable(reason)) => Some(reason),
             _ => None,
@@ -70,7 +70,10 @@ impl Seen {
 
     /// Of a file that cannot be read whole, a huge one: what its head says it is, and whether
     /// it is conflicted, wherever the markers lie.
-    fn unread(files: &dyn Files, stamp: Option<String>, path: &str, workspace_id: Option<&str>) -> Seen {
+    fn unread(files: &dyn Files, stamp: Option<String>, path: &str, workspace_id: Option<&str>, now_ms: u64) -> Seen {
+        // Only for a file too big to be read at all: any other read that failed is tried again.
+        let size = stamp.as_deref().and_then(|s| s.split(':').next()).and_then(|n| n.parse::<u64>().ok());
+        let settled = size.is_some_and(|n| n > FILE_MAX_BYTES) && is_settled(stamp.as_deref(), now_ms);
         let head = files.read_head(path, HEAD).ok().flatten();
         let mut seen = Seen::of(stamp, path, None, workspace_id, 0);
         if let Some((id, meta, adopted)) = head.and_then(|h| identify(&h, path, workspace_id)) {
@@ -82,7 +85,11 @@ impl Seen {
                 _ => None,
             };
         }
-        seen.marked = files.marked(path).unwrap_or(false);
+        // Kept while the size and the time stay, so that a huge file is not read on every walk.
+        match files.marked(path) {
+            Ok(marked) => (seen.marked, seen.settled) = (marked, settled),
+            Err(_) => seen.marked = false,
+        }
         seen
     }
 
@@ -90,6 +97,12 @@ impl Seen {
     pub(crate) fn same(&self, other: &Seen) -> bool {
         self.rev == other.rev
     }
+}
+
+/// Whether `stamp` is old enough to vouch for the content later; a time of 0 is one not known.
+fn is_settled(stamp: Option<&str>, now_ms: u64) -> bool {
+    let modified = stamp.and_then(|s| s.rsplit(':').next()).and_then(|n| n.parse::<u128>().ok());
+    modified.is_some_and(|m| m > 0 && m.saturating_add(SETTLED_NS) < u128::from(now_ms) * 1_000_000)
 }
 
 /// A file that a command found changed outside: its path and what is there now.
@@ -153,7 +166,7 @@ pub(crate) fn walk_below(
                             let bytes = files.read(&path).ok().flatten();
                             match bytes {
                                 Some(bytes) => Seen::of(stamp, &path, Some(&bytes), workspace_id, now_ms),
-                                None => Seen::unread(files, stamp, &path, workspace_id),
+                                None => Seen::unread(files, stamp, &path, workspace_id, now_ms),
                             }
                         }
                     };

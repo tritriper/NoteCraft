@@ -56,3 +56,14 @@ fn dropping_the_oldest_undo_steps_is_said_in_the_status_line() {
     }
     assert!(app.status().contains("Undo history is full"), "{}", app.status());
 }
+
+#[test]
+fn a_file_that_appears_with_a_name_that_is_not_opened_is_said_in_the_status_line() {
+    let s = Scratch::new("skipped");
+    let (project, _) = workspace(&s, &["A"]);
+    let mut app = NotecraftApp::new(registry());
+    open(&mut app, &project);
+    std::fs::write(project.join("notecraft/pages/CON.md"), "x\n").unwrap();
+    app.run_command("workspace.rescan", &json!({})).unwrap();
+    assert!(app.status().contains("CON.md"), "{}", app.status());
+}
