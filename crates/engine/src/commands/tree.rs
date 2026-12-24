@@ -425,7 +425,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // A folder node that can never be written takes no part: it could not get an order key.
     let names = folded_names(ctx, &target_dir)?;
     let (shown, unwritable): (Vec<&Page>, Vec<&Page>) =
-        tree.shown_in(&target_dir).into_iter().partition(|s| s.path == page.path || barred(s, &names).is_none());
+        tree.shown_in(&target_dir).into_iter().partition(|s| s.path == page.path || barred(ctx, s, &names).is_none());
     let siblings: Vec<&Page> = shown.iter().copied().filter(|s| s.path != page.path).collect();
     let anchor = |anchor: Id, field: &str| -> Result<usize, CmdError> {
         let a = tree.live(anchor, Some(field))?;
@@ -433,7 +433,7 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             return Err(invalid(field, "a page cannot be placed next to itself"));
         }
         if unwritable.iter().any(|s| s.path == a.path)
-            && let Some(error) = barred(a, &names)
+            && let Some(error) = barred(ctx, a, &names)
         {
             return Err(error);
         }

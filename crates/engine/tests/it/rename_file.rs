@@ -424,3 +424,24 @@ fn names_that_only_full_case_folding_makes_equal_lose_nothing() {
         assert_eq!(fs.snapshot(), after, "{old}");
     }
 }
+
+/// On macOS `Café.md` and the folder `Café` can code the `é` differently, and one name then opens
+/// the other: the folder is a node of its own, but its file would be the other page. Where the two
+/// names are apart (Linux), the commands succeed and must leave the other page alone all the same.
+#[test]
+fn writing_a_folder_node_never_touches_a_page_whose_name_codes_an_accent_differently() {
+    for (id, extra) in [("page.renameFile", json!({})), ("page.rename", json!({ "title": "Tea" })), ("page.trash", json!({}))] {
+        let w = &mut W::new();
+        w.put("pages/Caf\u{e9}.md", "another page\n");
+        w.put("pages/Cafe\u{301}/idea.md", "idea\n");
+        w.ok("workspace.rescan", json!({}));
+        let items = w.ok("page.list", json!({}))["items"].clone();
+        let node = items.as_array().unwrap().iter().find(|i| i["title"] == json!("Cafe\u{301}")).unwrap_or_else(|| panic!("{items}"))["id"].clone();
+        let mut params = extra;
+        params["page"] = node;
+        let _ = w.s.run(id, &params, &Actor::app());
+        assert_eq!(w.read("pages/Caf\u{e9}.md"), "another page\n", "{id}");
+        let ideas = w.tree().iter().filter(|(k, v)| k.ends_with("/idea.md") && v.as_ref().unwrap().ends_with(b"idea\n")).count();
+        assert_eq!(ideas, 1, "{id}");
+    }
+}

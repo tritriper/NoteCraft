@@ -161,7 +161,7 @@ pub(super) fn folded_names(ctx: &Ctx<'_>, folder: &str) -> Result<HashSet<String
 
 /// Why the file of a folder without its page can never be written; `None` for every other page.
 /// `names` are the [`folded_names`] of the page's folder.
-pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
+pub(super) fn barred(ctx: &Ctx<'_>, page: &Page, names: &HashSet<String>) -> Option<CmdError> {
     if page.adopted != Some(Adopted::Folder) {
         return None;
     }
@@ -169,8 +169,10 @@ pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
     let error = if name == DB_FILE {
         CmdError::new(ErrorCode::Unsupported, "a folder named `database` cannot become a page: its file would mark a database")
             .with_detail("reason", "reserved_name")
-    } else if names.contains(&name) {
-        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another case; nothing was written", page.path))
+    } else if names.contains(&name) || !matches!(ctx.peek(&page.path, 1), Ok(None)) {
+        // The names can differ in more than case: a file system that ignores how an accent is
+        // coded opens another file under this path.
+        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another spelling; nothing was written", page.path))
             .with_detail("reason", "exists")
     } else {
         return None;
@@ -242,7 +244,7 @@ fn workspace_created(ctx: &Ctx<'_>) -> Option<String> {
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
     if kind == Adopted::Folder
-        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+        && let Some(error) = barred(ctx, page, &folded_names(ctx, page.folder())?)
     {
         return Err(error);
     }
@@ -466,7 +468,7 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .with_detail("line", marker_line(new) as u64));
     }
     if page.adopted == Some(Adopted::Folder)
-        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+        && let Some(error) = barred(ctx, page, &folded_names(ctx, page.folder())?)
     {
         return Err(error);
     }
