@@ -53,6 +53,26 @@ fn shown(title: &str) -> String {
     if title.is_empty() { tr("Untitled").to_owned() } else { title.to_owned() }
 }
 
+/// The title as shown, after the page's icon when it has one (the accessible name starts with what
+/// is drawn).
+fn titled(icon: Option<&str>, title: &str) -> String {
+    match icon {
+        Some(icon) => format!("{icon} {}", shown(title)),
+        None => shown(title),
+    }
+}
+
+/// Said of an icon that is not drawn (US-L1-16): the fonts have no glyph for it.
+const NO_EMOJI_FONT: &str = "emoji font not available yet";
+
+/// Whether the icon can be drawn without a replacement box. On the web the browser draws what the
+/// installed fonts lack, and egui's check does not count it.
+fn drawable(ctx: &egui::Context, icon: &str) -> bool {
+    // A variation selector has no glyph of its own in a font: the shaper takes it with its base.
+    let font = egui::FontId::proportional(1.0);
+    cfg!(target_arch = "wasm32") || ctx.fonts_mut(|f| icon.chars().all(|c| c == '\u{FE0F}' || f.has_glyph(&font, c)))
+}
+
 /// What a panel asks for; applied after the frame's widgets are drawn.
 enum Act {
     Step(Step),
@@ -177,8 +197,13 @@ impl NotecraftApp {
                     sense |= Sense::FOCUSABLE;
                 }
                 let resp = ui.interact(rect, row_id(&row.id), sense);
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, shown(&row.title)));
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, titled(row.icon.as_deref(), &row.title)));
+                let undrawn = row.icon.as_deref().is_some_and(|i| !drawable(ui.ctx(), i));
+                let resp = if undrawn { resp.on_hover_text(tr(NO_EMOJI_FONT)) } else { resp };
                 ui.ctx().accesskit_node_builder(resp.id, |n| {
+                    if undrawn {
+                        n.set_description(tr(NO_EMOJI_FONT));
+                    }
                     n.set_role(Role::TreeItem);
                     n.set_level(row.depth + 1);
                     n.set_selected(open.as_deref() == Some(row.id.as_str()));
@@ -283,7 +308,16 @@ impl NotecraftApp {
         }
         let font = egui::FontId::proportional(m.body_size);
         let weight_marker = if is_open { Stroke::new(m.stroke_thin, text_colour) } else { Stroke::NONE };
-        p.text(pos2(x + m.indent, rect.center().y), Align2::LEFT_CENTER, shown(&row.title), font, text_colour);
+        let mut at = pos2(x + m.indent, rect.center().y);
+        let label = match row.icon.as_deref() {
+            Some(icon) if !drawable(ui.ctx(), icon) => {
+                self.paint_icon_marker(ui, p, pos2(at.x + m.indent / 2.0, at.y));
+                at.x += m.indent;
+                shown(&row.title)
+            }
+            icon => titled(icon, &row.title),
+        };
+        p.text(at, Align2::LEFT_CENTER, label, font, text_colour);
         if is_open {
             // The open page is also marked by a bar, not by colour alone.
             p.line_segment([rect.left_top(), rect.left_bottom()], Stroke::new(m.focus_width, weight_marker.color));
@@ -296,6 +330,12 @@ impl NotecraftApp {
                 StrokeKind::Inside,
             );
         }
+    }
+
+    /// Stands for an icon the fonts cannot draw: a small ring, not a glyph.
+    fn paint_icon_marker(&self, ui: &Ui, painter: &egui::Painter, centre: egui::Pos2) {
+        let colour = self.colour(craft_theme::ColorToken::TextNormal, ui.visuals().text_color());
+        painter.circle_stroke(centre, self.metrics.indent / 4.0, Stroke::new(self.metrics.stroke_thin, colour));
     }
 
     fn apply(&mut self, act: Act) {
@@ -368,19 +408,27 @@ impl NotecraftApp {
             self.source_ui(ui);
             return;
         }
-        let Some(title) = self.page.as_ref().map(|p| shown(&p.title)) else {
+        let Some((id, name)) = self.page.as_ref().map(|p| (p.id.clone(), shown(&p.title))) else {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
         };
+        let icon = self.tree.icon_of(&id);
+        let title = titled(icon, &name);
+        let undrawn = icon.is_some_and(|i| !drawable(ui.ctx(), i));
         let editable = self.can_edit() && !matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Missing(_)));
         // Keys are taken before anything is drawn, so the frame shows their result.
         let focus = self.editor_input(ui, page_id());
         let region = ui.available_rect_before_wrap();
         let resp = ui.interact(region, page_id(), Sense::focusable_noninteractive());
         resp.widget_info(|| WidgetInfo::labeled(Role::Document, true, title.clone()));
-        if !editable {
-            ui.ctx().accesskit_node_builder(resp.id, |n| n.set_read_only());
-        }
+        ui.ctx().accesskit_node_builder(resp.id, |n| {
+            if !editable {
+                n.set_read_only();
+            }
+            if undrawn {
+                n.set_description(tr(NO_EMOJI_FONT));
+            }
+        });
         if resp.has_focus() {
             ui.painter().rect_stroke(
                 region,
@@ -389,7 +437,17 @@ impl NotecraftApp {
                 StrokeKind::Inside,
             );
         }
-        ui.heading(&title);
+        if undrawn {
+            // Wrapped, so a long title goes on under the marker instead of out of the panel.
+            ui.horizontal_wrapped(|ui| {
+                let (slot, marker) = ui.allocate_exact_size(vec2(m.indent, m.row_height), Sense::hover());
+                self.paint_icon_marker(ui, ui.painter(), slot.center());
+                marker.on_hover_text(tr(NO_EMOJI_FONT));
+                ui.heading(&name).on_hover_text(tr(NO_EMOJI_FONT));
+            });
+        } else {
+            ui.heading(&title);
+        }
         if self.workspace.as_ref().is_some_and(|w| w.read_only) {
             ui.label(tr("This workspace is read-only: the page cannot be edited."));
         }
@@ -613,12 +671,18 @@ impl NotecraftApp {
                 .show(ui, |ui| {
                     ui.set_width(width - 2.0 * m.pad);
                     let idle = if pal.mode == Mode::Pages { tr("Search pages") } else { tr("Search commands") };
-                    let name = pal
+                    let removable =
+                        pal.prompt.as_ref().is_some_and(|p| p.pending.first().is_some_and(|f| palette::nullable(&self.registry, p.command, f)));
+                    let heading = pal
                         .prompt
                         .as_ref()
-                        .map_or_else(|| idle.to_owned(), |p| format!("{}: {}", tr(p.label), p.pending.first().copied().unwrap_or("")));
-                    if let Some(p) = &pal.prompt {
-                        ui.label(tr(p.label));
+                        .map(|p| if removable { format!("{} ({})", tr(p.label), tr("leave empty to remove")) } else { tr(p.label).to_owned() });
+                    let name = match (&pal.prompt, &heading) {
+                        (Some(p), Some(heading)) => format!("{heading}: {}", p.pending.first().copied().unwrap_or("")),
+                        _ => idle.to_owned(),
+                    };
+                    if let Some(heading) = &heading {
+                        ui.label(heading);
                     }
                     let (down, up) = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
                     let edit = egui::TextEdit::singleline(&mut pal.query).id(palette_input_id()).hint_text(&name).desired_width(f32::INFINITY);
@@ -705,13 +769,19 @@ impl NotecraftApp {
                             Invocation::Disabled(_) => {}
                         }
                     }
-                    // An Enter on an empty prompt does nothing.
+                    // An Enter on an empty prompt does nothing, unless empty means "remove".
                     if enter
-                        && !pal.query.trim().is_empty()
+                        && (removable || !pal.query.trim().is_empty())
                         && let Some(p) = pal.prompt.as_mut()
                     {
                         if let Some(field) = p.pending.first().copied() {
-                            p.params.insert(field.to_owned(), Value::String(std::mem::take(&mut pal.query)));
+                            let typed = std::mem::take(&mut pal.query);
+                            let value = match typed.trim() {
+                                "" if removable => Value::Null,
+                                trimmed if removable => Value::String(trimmed.to_owned()),
+                                _ => Value::String(typed),
+                            };
+                            p.params.insert(field.to_owned(), value);
                             p.pending.remove(0);
                         }
                         if p.pending.is_empty() {

@@ -237,7 +237,13 @@ fn a_folder_named_database_does_not_stop_a_move_next_to_it() {
         let moved = w.ok("page.move", json!({ "page": child["page"], "parent": null }));
         assert!(w.ws.join(moved["path"].as_str().unwrap()).exists());
         assert!(!w.ws.join(format!("pages/{name}.md")).exists(), "{name}");
+        // Nor does it stop a copy next to it.
+        let copy = w.ok("page.duplicate", json!({ "page": parent["page"] }));
+        assert_eq!(copy.get("updatedOrder"), None, "{copy}");
+        assert!(!w.ws.join(format!("pages/{name}.md")).exists(), "{name}");
         let node = w.id_of(&format!("{name}.md"));
+        let e = w.err("page.duplicate", json!({ "page": node }));
+        assert_eq!(e.details["reason"].as_str(), Some("reserved_name"), "{e}");
         let e = w.err("page.move", json!({ "page": child["page"], "after": node }));
         assert_eq!(e.details["reason"].as_str(), Some("reserved_name"), "{e}");
     }

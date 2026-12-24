@@ -534,3 +534,16 @@ fn spaces_typed_in_an_item_with_children_are_kept() {
     w.typed("d");
     assert_eq!(w.shape(), ["bulleted:0:a c d", "bulleted:1:b"]);
 }
+
+/// Each item is a block, so a section with a list gives, and replaces, one block per item.
+#[test]
+fn the_items_of_a_list_in_a_section_are_blocks_of_that_section() {
+    let mut w = W::new("## A\n\n- a\n  - b\n\n## B\n\n- c\n");
+    let read = w.ok("page.get", json!({ "format": "blocks", "section": "A" }));
+    let texts: Vec<_> = read["blocks"].as_array().unwrap().iter().map(|b| b["markdown"].as_str().unwrap()).collect();
+    assert_eq!(texts, ["A", "a", "b"]);
+    let page = w.page.clone();
+    let done = w.ok("section.replace", json!({ "page": page, "heading": "A", "markdown": "- [ ] new\n" }));
+    assert_eq!(done["replacedBlocks"], json!(2));
+    assert_eq!(w.shape(), ["heading:0:A", "todo:0:new", "heading:0:B", "bulleted:0:c"]);
+}

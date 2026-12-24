@@ -96,6 +96,7 @@ impl Registry {
             .chain(commands::workspace::specs())
             .chain(commands::page::specs())
             .chain(commands::tree::specs())
+            .chain(commands::duplicate::specs())
             .chain(commands::search::specs())
         {
             // Built-in ids are valid and distinct (a unit test checks it).
@@ -171,6 +172,7 @@ mod tests {
             + commands::workspace::specs().len()
             + commands::page::specs().len()
             + commands::tree::specs().len()
+            + commands::duplicate::specs().len()
             + commands::search::specs().len();
         assert_eq!(r.list().len(), expected);
     }

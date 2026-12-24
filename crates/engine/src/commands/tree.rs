@@ -16,6 +16,7 @@ use super::page::{
     stage_key, unreadable, unsupported_order,
 };
 use crate::ctx::Ctx;
+use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::linkpath::{self, Dest};
@@ -30,12 +31,12 @@ const LIST_MAX_ITEMS: usize = 100_000;
 /// The most links one page may hold for a move to look at (the rewrite refuses beyond).
 const LINKS_MAX: usize = 100_000;
 /// The largest file a move reads or rewrites (file-format §10: the page file limit).
-const FILE_MAX: usize = 10 << 20;
+pub(super) const FILE_MAX: usize = 10 << 20;
 /// The most bytes one move reads.
-const MOVE_BYTES_MAX: usize = 64 << 20;
+pub(super) const MOVE_BYTES_MAX: usize = 64 << 20;
 /// The most operations one move stages: a write and a removal per moved file, a write per
 /// rewritten file.
-const OPS_MAX: usize = JOURNAL_MAX_OPS - 1;
+pub(super) const OPS_MAX: usize = JOURNAL_MAX_OPS - 1;
 /// The folders below a page that a move follows.
 const DEPTH_MAX: usize = 64;
 /// The most notices one move reports.
@@ -107,6 +108,13 @@ impl<'a> Lister<'a> {
                 "hasChildren": has_children,
                 "trashed": page.is_trashed(),
             });
+            // Only a value that is one emoji is offered to show; a hand-written other one stays in
+            // the file and `page.get`.
+            if let Some(icon) = page.meta.icon.as_deref().filter(|i| emoji::is_single_emoji(i))
+                && let Some(o) = item.as_object_mut()
+            {
+                o.insert("icon".to_string(), json!(icon));
+            }
             if levels > 1 && has_children {
                 let children = self.items(page.children_dir(), levels - 1)?;
                 if let Some(o) = item.as_object_mut() {
@@ -294,7 +302,7 @@ fn rewrite(text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, 
 }
 
 /// Every file below `dir`, any kind of file, in path order.
-fn files_below(ctx: &Ctx<'_>, dir: &str) -> Result<Vec<String>, CmdError> {
+pub(super) fn files_below(ctx: &Ctx<'_>, dir: &str) -> Result<Vec<String>, CmdError> {
     let mut out = Vec::new();
     let mut stack = vec![(dir.to_string(), 0usize)];
     while let Some((folder, depth)) = stack.pop() {
