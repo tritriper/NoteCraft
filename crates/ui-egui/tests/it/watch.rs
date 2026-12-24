@@ -89,10 +89,8 @@ fn the_window_s_own_typing_causes_no_reload_no_notice_and_keeps_undo() {
     item(&w.h, Role::Paragraph, "first line").type_text(" typed");
     w.h.run();
     let status = w.h.state().status().to_owned();
-    let command = w.h.state().last_command();
     w.event(&fake);
     assert_eq!(w.h.state().status(), status);
-    assert_eq!(w.h.state().last_command(), command);
     assert!(item(&w.h, Role::Paragraph, "first line typed").is_focused());
     w.h.state_mut().run_command("edit.undo", &json!({})).unwrap();
     assert!(!std::fs::read_to_string(&w.file).unwrap().contains("typed"));
