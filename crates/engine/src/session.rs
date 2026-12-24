@@ -9,7 +9,7 @@ use notecraft_model::{Clock, GenError, Id, IdGen, SystemClock};
 use notecraft_store::{Actor, LockError, ReadOnlyReason, WriteLock, digest, is_reserved};
 use serde_json::{Map, Value, json};
 
-use crate::blocks::{BlockTable, Coalesce, EditState, Selection, Typing};
+use crate::blocks::{Armed, BlockTable, Coalesce, EditState, Selection, Typing};
 use crate::commands::PAGE_FILE_MAX;
 use crate::commands::page::rev_of;
 use crate::conflicts;
@@ -186,6 +186,34 @@ impl Session {
     pub fn mark_search_stale(&mut self, paths: &[&str]) {
         for path in paths {
             self.search.get_mut().touch(path);
+        }
+    }
+
+    /// Undoes the newest step and forgets it, so that redo cannot bring back what was refused:
+    /// for a caller that made a change, read it back and does not keep it.
+    pub fn take_back(&mut self, actor: &Actor) -> Result<(), CmdError> {
+        self.run("edit.undo", &Value::Object(Map::new()), actor)?;
+        self.history.redo.pop_back();
+        Ok(())
+    }
+
+    /// Drops the armed marks: for a window whose caret left the text without a command.
+    pub fn disarm(&mut self) {
+        self.edit.borrow_mut().armed = None;
+    }
+
+    /// The marks armed for the text typed next, by the names `text.toggleMark` takes, each with
+    /// whether that text gets it or is to be without it. Empty without a mark `actor` armed.
+    pub fn armed_marks(&self, actor: &Actor) -> Vec<(&'static str, bool)> {
+        let edit = self.edit.borrow();
+        let here = |a: &&Armed| edit.selection.is_some_and(|s| s.page == a.page && s.block == a.block && s.from == a.at && s.to == a.at);
+        edit.armed.as_ref().filter(|a| a.actor == *actor).filter(here).map_or_else(Vec::new, |a| a.marks.clone())
+    }
+
+    /// Drops the armed marks when `command`, about to run, is one that drops them.
+    fn drop_armed(&self, command: &str, mutates: bool) {
+        if mutates && !matches!(command, "text.toggleMark" | "text.insert") {
+            self.edit.borrow_mut().armed = None;
         }
     }
 
@@ -478,6 +506,7 @@ impl Session {
             let dropped = self.history.drop_touching(&reloaded);
             let notices = self.undo_notices(&dropped, &found.now);
             found.notices.extend(notices);
+            self.edit.borrow_mut().armed = None;
             self.edit.borrow_mut().coalesce = None;
             self.seen.borrow_mut().retain(|path, _| !reloaded.contains(path));
         }
@@ -587,6 +616,7 @@ impl Session {
         if spec.mutates && id != "text.insert" {
             self.edit.borrow_mut().coalesce = None;
         }
+        self.drop_armed(id, spec.mutates);
         match spec.run {
             Handler::Apply(handler) => {
                 let snapshot = self.edit.borrow().clone();
@@ -803,6 +833,7 @@ impl Session {
         if let Some(reason) = enabled {
             return Err(CmdError::disabled(id, reason));
         }
+        self.drop_armed(id, spec.mutates);
         let empty = Map::new();
         let map = params.as_object().unwrap_or(&empty);
         let outcome = catch_unwind(AssertUnwindSafe(|| {
@@ -874,6 +905,7 @@ impl Session {
     /// Undo (`undo` true) or redo the newest step, if every file still holds what it left.
     fn travel(&mut self, undo: bool, actor: &Actor) -> CmdResult {
         let _guard = self.locked()?;
+        self.edit.borrow_mut().armed = None;
         let files = self.files.as_deref().ok_or_else(no_workspace)?;
         let stack = if undo { &self.history.undo } else { &self.history.redo };
         let step = stack.back().ok_or_else(|| {

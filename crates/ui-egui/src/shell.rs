@@ -639,8 +639,8 @@ impl NotecraftApp {
         st.label(if self.notices == 1 { tr("1 notice").to_owned() } else { format!("{} {}", self.notices, tr("notices")) });
         let saved = if self.source_dirty() { tr("Not saved") } else { tr("Saved") };
         st.label(if read_only { tr("Read-only workspace") } else { saved });
-        if !self.status.is_empty() {
-            let said = st.label(&self.status);
+        for message in [self.next_text_marks(), (!self.status.is_empty()).then(|| self.status.clone())].into_iter().flatten() {
+            let said = st.label(message);
             // A change of the message is announced without moving focus.
             st.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
         }

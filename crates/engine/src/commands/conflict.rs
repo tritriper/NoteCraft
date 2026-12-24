@@ -27,7 +27,7 @@ fn list(ctx: &mut Ctx<'_>, _params: &Map<String, Value>) -> CmdResult {
             add("markers");
         }
         if duplicated.contains(path) {
-            add("duplicate_id");
+            add("duplicateId");
         }
     }
     Ok(json!({ "conflicts": found }))

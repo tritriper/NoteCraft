@@ -21,8 +21,8 @@ mod text;
 pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
 pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
 pub use inline::{
-    Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, links_in as inline_links, pieces,
-    reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
+    Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, autolinks_in, block_holds, in_code, link_at, link_at_in,
+    links_in as inline_links, pieces, reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
 };
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};
@@ -110,13 +110,32 @@ fn options() -> Options {
 /// parses the rest without metadata blocks, or a later pair of `---` lines (two dividers, one in a
 /// quote) would swallow what stands between them.
 pub(crate) fn front_end(body: &str) -> usize {
-    if !body.starts_with("---") {
+    // The parser's own rule, checked against it in the tests: asked for its first event, it reads the
+    // whole page first.
+    let mut lines = body.split_inclusive('\n');
+    let Some(open) = lines.next().filter(|l| l.strip_prefix("---").is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_whitespace()))) else {
         return 0;
+    };
+    // Where a closing line ends without its line ending: three marks, then spaces.
+    let closes = |line: &str| {
+        let rest = line.strip_prefix("---").or_else(|| line.strip_prefix("..."))?;
+        let after = rest.trim_start_matches(' ');
+        (after.is_empty() || after.starts_with(['\n', '\r'])).then(|| line.len() - after.len())
+    };
+    let mut at = open.len();
+    for (n, line) in lines.enumerate() {
+        let closed = closes(line);
+        // The first line is neither blank nor the closing one.
+        let blank = || line.trim_start_matches([' ', '\t', '\x0b', '\x0c']).starts_with(['\n', '\r']);
+        if n == 0 && (closed.is_some() || blank()) {
+            return 0;
+        }
+        if let Some(end) = closed {
+            return at + end;
+        }
+        at += line.len();
     }
-    match Parser::new_ext(body, options() | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter().next() {
-        Some((Event::Start(Tag::MetadataBlock(_)), span)) if span.start == 0 => span.end,
-        _ => 0,
-    }
+    0
 }
 
 /// Where the block whose content starts at `start` begins: at the start of its line when only
@@ -235,6 +254,9 @@ fn with_toggles(source: &str, parsed: Vec<Block>) -> Vec<Block> {
             open.extend(std::iter::repeat_n(None, opens.saturating_sub(closes)));
             open.truncate(open.len().saturating_sub(closes.saturating_sub(opens)));
         }
+    }
+    if pairs.is_empty() {
+        return parsed;
     }
     let mut pairs = pairs.into_iter().peekable();
     let mut out: Vec<Block> = Vec::with_capacity(parsed.len());
@@ -627,5 +649,30 @@ impl Document {
             out.push_str(eol);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod front_tests {
+    use super::*;
+
+    /// Only the head is given to the parser: it finds the front matter it would find in the page.
+    #[test]
+    fn the_front_matter_ends_where_the_parser_ends_it_in_the_whole_page() {
+        let whole = |body: &str| match Parser::new_ext(body, options() | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter().next() {
+            Some((Event::Start(Tag::MetadataBlock(_)), span)) if span.start == 0 => span.end,
+            _ => 0,
+        };
+        let pieces = ["---", "...", "\n", "\r\n", "\r", " ", "a: b", "-", "\u{a0}", "\x0c"];
+        let mut found = 0;
+        for n in 0..pieces.len().pow(5) {
+            let tail: String = (0..5).map(|i| pieces[n / pieces.len().pow(i) % pieces.len()]).collect();
+            for head in ["---", "---\n", "---\na\n"] {
+                let body = format!("{head}{tail}");
+                assert_eq!(front_end(&body), whole(&body), "{body:?}");
+                found += usize::from(front_end(&body) > 0);
+            }
+        }
+        assert!(found > 1_000, "{found}");
     }
 }

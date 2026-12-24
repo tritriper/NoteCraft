@@ -115,7 +115,7 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-BL-16", mode: "P", lot: "L1", summary: "Turn a block into another type", commands: &["block.turnInto"] },
     Row { feature: "F-BL-17", mode: "P", lot: "L1", summary: "Delete blocks", commands: &["block.delete"] },
     Row { feature: "F-LK-01", mode: "P", lot: "L1", summary: "Page links and mentions by id", commands: &["text.setLink", "block.setText"] },
-    Row { feature: "F-LK-02", mode: "P", lot: "L1", summary: "Backlinks panel", commands: &["link.backlinks"] },
+    Row { feature: "F-LK-02", mode: "P", lot: "L1", summary: "Backlinks panel", commands: &["link.backlinks", "link.list"] },
     Row { feature: "F-LK-03", mode: "P", lot: "L1", summary: "Broken links shown and repairable", commands: &["text.setLink"] },
     Row { feature: "F-SR-01", mode: "all", lot: "L1", summary: "Full-text search with ranking and highlights", commands: &["search.query"] },
     Row { feature: "F-SR-02", mode: "all", lot: "L1", summary: "Quick-open palette by title", commands: &["ui.palette", "search.query"] },

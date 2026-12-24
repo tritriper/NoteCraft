@@ -11,7 +11,7 @@ use egui::{
     Color32, Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
     pos2, vec2,
 };
-use notecraft_engine::{Actor, LinkTarget, cluster_end, cluster_start};
+use notecraft_engine::{Actor, LinkTarget, Selection, cluster_end, cluster_start};
 use notecraft_md::{Definitions, Marks, Run, in_code, link_at_in, runs_in};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
-use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
+use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
 /// What a block of the open page is.
@@ -114,6 +114,15 @@ impl Block {
     }
 }
 
+/// Marks chosen on the empty line of a page, and what must not have changed for them to hold.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    page: String,
+    caret: Option<Selection>,
+    blocks: usize,
+    marks: Vec<&'static str>,
+}
+
 /// What the window remembers between frames about editing. The caret itself is the session's.
 #[derive(Debug, Default)]
 pub(crate) struct EditorState {
@@ -143,6 +152,10 @@ pub(crate) struct EditorState {
     pub(crate) picker: Option<Picker>,
     /// How the texts drawn are styled.
     styles: RefCell<Styles>,
+    /// The question before an address opens.
+    pub(crate) ask: Option<Ask>,
+    /// Marks chosen on the empty line, where there is no caret to arm them at yet.
+    pub(crate) pending: Option<Pending>,
     /// The toggles that are closed: a view state, not saved.
     pub(crate) collapsed: HashSet<String>,
     /// Which blocks of the page are inside a closed toggle.
@@ -159,7 +172,7 @@ impl EditorState {
 
     /// Closes what is open under a block.
     pub(crate) fn close_panels(&mut self) {
-        (self.link, self.menu, self.picker) = (None, None, None);
+        (self.link, self.menu, self.picker, self.ask) = (None, None, None, None);
         self.block_menu = None;
     }
 }
@@ -698,6 +711,11 @@ impl NotecraftApp {
     /// Makes block `n` the focused one and, when the caret is elsewhere, puts it at its end.
     fn enter_block(&mut self, n: usize) {
         self.editor.focused = Some(n);
+        if self.blocks().is_some_and(|(_, b)| n >= b.len()) {
+            self.session.disarm();
+        } else {
+            self.editor.pending = None;
+        }
         if self.caret().is_none_or(|c| c.0 != n) {
             self.select_end(n);
         }
@@ -814,11 +832,7 @@ impl NotecraftApp {
         }
         match input {
             Input::Text(text) => {
-                if !text.is_empty()
-                    && (!virtual_line || self.start_paragraph())
-                    && self.run_command("text.insert", &json!({ "text": text })).is_ok()
-                    && self.caret().and_then(|c| self.kind_at(c.0)) != Some(BlockType::Code)
-                {
+                if !text.is_empty() && self.type_in(virtual_line, &text) && self.caret().and_then(|c| self.kind_at(c.0)) != Some(BlockType::Code) {
                     self.picker_trigger(&text);
                 }
             }
@@ -844,11 +858,15 @@ impl NotecraftApp {
             Input::Key(Key::Tab, mods) => self.tab_key(n, mods.shift),
             Input::Heading(level) => self.turn_into_heading(n, level),
             Input::Mark(mark) => {
-                if virtual_line || self.caret().is_none_or(|c| c.1 == c.2) {
-                    self.status = tr("Select text first: marks for the next typed text are not available yet.").to_owned();
+                if virtual_line {
+                    self.choose_pending(mark);
+                } else if self.caret().is_some_and(|c| c.1 == c.2) {
+                    // Armed for the next typed text; the status line says so while it is.
+                    let _ = self.run_command("text.toggleMark", &json!({ "mark": mark }));
                 } else {
                     self.format("text.toggleMark", &json!({ "mark": mark }));
                 }
+                ui.ctx().request_repaint();
             }
             Input::Link => {
                 if virtual_line {
@@ -886,8 +904,8 @@ impl NotecraftApp {
                 });
                 if url && !code && self.selected_text().is_some() {
                     self.format("text.setLink", &json!({ "url": text }));
-                } else if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
-                    let _ = self.run_command("text.insert", &json!({ "text": text }));
+                } else if !text.is_empty() {
+                    self.type_in(virtual_line, &text);
                 }
             }
             Input::Key(Key::Space, _) | Input::NotYet(_) => {}
@@ -901,6 +919,66 @@ impl NotecraftApp {
             self.editor.focused = Some(at);
         }
         true
+    }
+
+    /// The marks chosen on the empty line, while the page and the caret are those they were
+    /// chosen with.
+    fn pending_marks(&self) -> &[&'static str] {
+        let Some((page, blocks)) = self.blocks() else { return &[] };
+        let holds = |p: &&Pending| p.page == page && p.blocks == blocks.len() && p.caret == self.session.selection();
+        self.editor.pending.as_ref().filter(holds).map_or(&[], |p| p.marks.as_slice())
+    }
+
+    fn choose_pending(&mut self, mark: &'static str) {
+        let mut marks = self.pending_marks().to_vec();
+        match marks.iter().position(|m| *m == mark) {
+            Some(at) => drop(marks.remove(at)),
+            None => marks.push(mark),
+        }
+        let caret = self.session.selection();
+        self.editor.pending =
+            self.blocks().filter(|_| !marks.is_empty()).map(|(page, b)| Pending { page: page.to_owned(), caret, blocks: b.len(), marks });
+    }
+
+    /// Types `text` at the caret, on the empty line making the paragraph first and arming there
+    /// the marks chosen on it. Whether it was typed.
+    fn type_in(&mut self, virtual_line: bool, text: &str) -> bool {
+        if virtual_line {
+            let marks = self.pending_marks().to_vec();
+            self.editor.pending = None;
+            if !self.start_paragraph() {
+                return false;
+            }
+            for mark in marks {
+                let _ = self.run_command("text.toggleMark", &json!({ "mark": mark }));
+            }
+        }
+        self.run_command("text.insert", &json!({ "text": text })).is_ok()
+    }
+
+    /// The marks the next typed text gets or is to be without, in words; none without one.
+    pub(crate) fn next_text_marks(&self) -> Option<String> {
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        let marks: Vec<(&str, bool)> = if !self.page_in_sight() {
+            Vec::new()
+        } else if self.editor.focused == Some(count) {
+            self.pending_marks().iter().map(|m| (*m, true)).collect()
+        } else if self.caret().is_some() {
+            self.session.armed_marks(&Actor::app())
+        } else {
+            Vec::new()
+        };
+        let word = |(mark, on): (&str, bool)| {
+            let mark = tr(match mark {
+                "bold" => "bold",
+                "italic" => "italic",
+                "strike" => "strikethrough",
+                _ => "code",
+            });
+            if on { mark.to_owned() } else { format!("{} {mark}", tr("no")) }
+        };
+        let words: Vec<String> = marks.into_iter().map(word).collect();
+        (!words.is_empty()).then(|| format!("{}: {}", tr("Next typed text"), words.join(", ")))
     }
 
     /// Backspace or Delete at an edge that would join or remove something inside a closed toggle:
@@ -961,9 +1039,15 @@ impl NotecraftApp {
 
     /// Runs a formatting command; when it found nothing to change the status line says so.
     fn format(&mut self, command: &str, params: &Value) -> bool {
+        // A caret inside a link has the link to act on: nothing is empty then.
+        let empty = self
+            .caret()
+            .filter(|c| c.1 == c.2)
+            .is_some_and(|(n, at, _)| !self.block_text(n).is_some_and(|t| self.spans_of(&t).iter().any(|s| s.whole.start < at && at < s.whole.end)));
         let done = self.run_command(command, params);
         if done.as_ref().is_ok_and(|v| v.get("changed") == Some(&Value::Bool(false))) {
-            self.status = tr("Nothing was changed: the selection holds no text to format or link.").to_owned();
+            let why = if empty { "Nothing was changed: the selection holds no text to format or link." } else { "Nothing was changed." };
+            self.status = tr(why).to_owned();
         }
         done.is_ok()
     }
@@ -998,7 +1082,7 @@ impl NotecraftApp {
         self.choose(n, stays, at);
     }
 
-    fn open_link_field(&mut self) {
+    pub(crate) fn open_link_field(&mut self) {
         let Some((n, from, to)) = self.caret() else { return };
         let Some(text) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.text.clone()) else { return };
         let defs = self.editor.styles.borrow().defs.of_text(&text);
@@ -1131,7 +1215,10 @@ impl NotecraftApp {
         let Some(to) = self.neighbour(n, forward) else { return };
         self.editor.focused = Some(to);
         let count = self.blocks().map_or(0, |(_, b)| b.len());
-        if to < count {
+        if to >= count {
+            self.session.disarm();
+        } else {
+            self.editor.pending = None;
             if forward {
                 self.select(to, 0, 0);
             } else {
@@ -1342,13 +1429,14 @@ impl NotecraftApp {
             }
             self.link_field(ui, n);
             self.link_menu(ui, n);
+            self.ask_ui(ui, n);
             self.picker_ui(ui, n);
             self.block_menu(ui, n);
         }
         self.editor.seen = caret;
         for act in acts {
             match act {
-                LinkAct::Follow(n, span) => self.follow(n, &span),
+                LinkAct::Follow(n, span) => self.follow(ui.ctx(), n, &span),
                 LinkAct::Menu(n, span) => self.open_menu(n, &span),
                 LinkAct::Extend(n, at) => pointed = Some((n, Pointer::Click(Some(at), true))),
                 LinkAct::OpenPage(_) => {}

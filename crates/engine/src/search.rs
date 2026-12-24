@@ -40,10 +40,17 @@ struct Info {
     unchecked: bool,
 }
 
-/// One link of a page to a Markdown file of the workspace: the path as the link names it (a stale
-/// one included) and the line it is in, as a reader sees it.
-struct Out {
-    target: String,
+/// One link of a page to a file of the workspace.
+pub(crate) struct Out {
+    /// The path the link names (a stale one included).
+    pub(crate) target: String,
+    /// The destination as it is written.
+    pub(crate) dest: String,
+    /// The link's words, cut at [`SNIPPET_MAX`] characters and then ending in `…`.
+    pub(crate) words: String,
+    /// Where the link begins, a byte of the page's body.
+    pub(crate) at: usize,
+    /// The line it is in, as a reader sees it; only for the first link to each target.
     snippet: String,
 }
 
@@ -90,8 +97,8 @@ impl Lines<'_> {
     }
 }
 
-/// The links of the page at `path`, one for each file they name; `None` when it holds more than
-/// the graph does.
+/// The links of the page at `path` to files of the workspace, in the order they are written;
+/// `None` when it holds more than the graph does.
 /// The body starts at byte `from` of `text`; the whole file is read, so that two rules at the head of
 /// the body are not taken for front matter.
 fn outgoing(path: &str, text: &str, from: usize) -> Option<Vec<Out>> {
@@ -105,9 +112,13 @@ fn outgoing(path: &str, text: &str, from: usize) -> Option<Vec<Out>> {
             .into_iter()
             .filter_map(|link| {
                 let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
-                strip_md(&named)?;
                 let words = link.text.as_deref().unwrap_or("");
-                seen.insert(named.clone()).then(|| Out { snippet: lines.snippet(link.at.saturating_sub(from), words), target: named })
+                let snippet = if seen.insert(named.clone()) { lines.snippet(link.at.saturating_sub(from), words) } else { String::new() };
+                let mut said: String = link.label.chars().take(SNIPPET_MAX).collect();
+                if link.label.chars().nth(SNIPPET_MAX).is_some() {
+                    said.push('…');
+                }
+                Some(Out { snippet, words: said, at: link.at.saturating_sub(from), dest: link.dest, target: named })
             })
             .collect(),
     )
@@ -231,7 +242,7 @@ impl SearchState {
             .iter()
             .filter(|(path, _)| !targets.contains(path.as_str()))
             .filter_map(|(path, info)| {
-                let link = info.links.iter().find(|l| match resolver.find(&l.target) {
+                let link = info.links.iter().filter(|l| strip_md(&l.target).is_some()).find(|l| match resolver.find(&l.target) {
                     Named::Item(found) => targets.contains(found),
                     // A folder without its page has no file, and is linked to by the path it would have.
                     Named::Unknown => targets.contains(l.target.as_str()),
@@ -240,6 +251,13 @@ impl SearchState {
                 Some((path.as_str(), link.snippet.as_str()))
             })
             .collect()
+    }
+
+    /// The indexed pages in path order, each with its links to files of the workspace.
+    pub(crate) fn pages_with_links(&self) -> Vec<(&str, Id, &[Out])> {
+        let mut out: Vec<(&str, Id, &[Out])> = self.pages.iter().map(|(p, i)| (p.as_str(), i.id, i.links.as_slice())).collect();
+        out.sort_unstable_by_key(|(path, ..)| *path);
+        out
     }
 
     /// The pages whose links the graph does not all hold.

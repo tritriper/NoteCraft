@@ -461,4 +461,11 @@ impl Document {
         }
         read_list(self.block_text(pos)?)
     }
+
+    /// Where each item of [`list_items`](Self::list_items) begins, in bytes from the start of its
+    /// block.
+    pub fn item_starts(&self, pos: usize) -> Option<Vec<usize>> {
+        self.list_items(pos)?;
+        Some(found(self.block_text(pos)?)?.iter().map(|i| i.start).collect())
+    }
 }
