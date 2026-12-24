@@ -47,13 +47,17 @@ fn params_for(id: &str) -> Value {
         "page.rename" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "title": "x" }),
         "page.duplicate" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN" }),
         "page.setIcon" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "icon": null }),
+        "page.setMarkdown" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "text": "x", "expectedRev": "x" }),
         "block.insert" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "type": "paragraph" }),
         "block.setText" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "markdown": "x" }),
         "block.turnInto" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "type": "paragraph" }),
+        "block.indent" | "block.outdent" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP" }),
+        "block.setChecked" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "checked": true }),
         "block.delete" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP" }),
         "text.insert" => json!({ "text": "x" }),
         "text.delete" => json!({ "direction": "backward" }),
         "text.splitBlock" => json!({}),
+        "section.replace" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "heading": "x", "markdown": "x" }),
         "page.trash" | "page.restore" | "page.delete" | "page.move" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN" }),
         // `go` names a folder that exists, so a handler that ran by mistake would not block.
         "test.hold" => {

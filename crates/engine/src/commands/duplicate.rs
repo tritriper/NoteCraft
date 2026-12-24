@@ -11,7 +11,10 @@ use notecraft_md::links::destinations;
 use notecraft_model::{Id, order, short_id, slug};
 use serde_json::{Map, Value, json};
 
-use super::page::{depth_check, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_key, timestamp, unreadable, unsupported_order};
+use super::page::{
+    barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_key, timestamp, unreadable,
+    unsupported_order,
+};
 use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, files_below};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -141,7 +144,9 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Right after the original among its siblings.
-    let siblings = tree.shown_in(page.folder());
+    // A folder that can never have a file has no key to change: it does not stand in the way.
+    let names = folded_names(ctx, page.folder())?;
+    let siblings: Vec<&Page> = tree.shown_in(page.folder()).into_iter().filter(|s| s.path == page.path || barred(s, &names).is_none()).collect();
     let at = siblings.iter().position(|s| s.path == page.path).map_or(siblings.len(), |i| i + 1);
     let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
     let placed = order::place(&keys, at).ok_or_else(unsupported_order)?;

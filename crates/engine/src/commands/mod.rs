@@ -4,5 +4,7 @@ pub(crate) mod block;
 pub(crate) mod duplicate;
 pub(crate) mod edit;
 pub(crate) mod page;
+pub(crate) mod search;
+pub(crate) mod section;
 pub(crate) mod tree;
 pub(crate) mod workspace;

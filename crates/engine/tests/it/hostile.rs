@@ -326,6 +326,11 @@ fn sample() -> Sample {
             ("pages/a.md", "---\ntitle: A\n---\nhello\n"),
             ("pages/b.md", "---\ntrashed: true\n---\n"),
             ("pages/db/rows/r.md", "row\n"),
+            // Foreign files (US-L1-17): a BOM, CRLF, nothing, a lone divider.
+            ("pages/bom.md", "\u{feff}text\n"),
+            ("pages/crlf.md", "one\r\ntwo\r\n"),
+            ("pages/empty.md", ""),
+            ("pages/dashes.md", "---"),
             ("pages/live-xxxxxxx1.md", &live),
             ("pages/gone-xxxxxxx2.md", &trashed),
         ],

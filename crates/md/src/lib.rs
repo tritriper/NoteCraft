@@ -5,13 +5,20 @@
 //! the byte span it occupies (ADR 0011). Writing re-emits the source and only replaces blocks that
 //! were edited, so an untouched file is byte-identical and an edit changes nothing outside its own
 //! block (file-format.md §1: unchanged blocks keep their source text). Paragraphs and headings 1
-//! to 3 have a text model (`text` module, US-L1-03); blocks can be inserted and removed.
+//! to 3 have a text model (`text` module, US-L1-03), lists an item model (`list` module,
+//! US-L1-04); blocks can be inserted, removed and rearranged.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod frontmatter;
+mod headings;
 pub mod links;
+mod list;
+mod patch;
 mod text;
 
+pub use headings::{Heading, headings, marks};
+pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
+pub use patch::{Origin, rewrite_list};
 pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;
@@ -59,6 +66,16 @@ struct Item {
     edit: Option<String>,
 }
 
+/// One block of a new working sequence (see [`Document::arrange`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Slot {
+    /// The block now at this position, as it is.
+    Keep(usize),
+    /// A block written anew. `from` is the position it takes the place of, whose line ending it
+    /// keeps.
+    Write { from: Option<usize>, kind: BlockKind, source: String },
+}
+
 /// A parsed Markdown file. Positions given to the editing methods index the working sequence (the
 /// parsed blocks with the inserts, removals and replacements made since); `blocks()` stays the
 /// list as parsed.
@@ -77,6 +94,35 @@ fn options() -> Options {
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_GFM
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+}
+
+/// Where the block whose content starts at `start` begins: at the start of its line when only
+/// spaces and tabs come before it there, else at `start`. The parser leaves that indentation out of
+/// a block's span, but it is the block's own (four spaces make a code block). Never before `floor`.
+/// Over 4 columns or more (a tab always gets there) only code takes it: the parser read anything
+/// else as a continuation line, and written after other neighbours it would turn into code.
+fn with_indent(body: &str, kind: BlockKind, start: usize, floor: usize) -> usize {
+    let before = body.get(floor..start).unwrap_or("");
+    let kept = before.trim_end_matches([' ', '\t']);
+    let indent = before.get(kept.len()..).unwrap_or("");
+    let own = kind == BlockKind::Code || (indent.len() < 4 && !indent.contains('\t'));
+    if own && (kept.is_empty() || kept.ends_with(['\n', '\r'])) { floor + kept.len() } else { start }
+}
+
+/// Where a block ends: after its last line that is not blank. The parser runs a list or a table on
+/// over blank lines and into the indentation of the next line, which belongs to the next block.
+/// Code and HTML may end with blank lines of their own, so their span stays as reported.
+fn own_end(body: &str, kind: BlockKind, span: &Range<usize>) -> usize {
+    if matches!(kind, BlockKind::Code | BlockKind::Html | BlockKind::Toggle) {
+        return span.end;
+    }
+    let text = body.get(span.clone()).unwrap_or("");
+    let kept = text.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let tail = text.get(kept..).unwrap_or("");
+    tail.find(['\n', '\r']).map_or(span.end, |i| {
+        let eol = if tail.get(i..).is_some_and(|t| t.starts_with("\r\n")) { 2 } else { 1 };
+        span.start + kept + i + eol
+    })
 }
 
 fn kind_of(tag: &Tag<'_>, text: &str) -> BlockKind {
@@ -117,6 +163,23 @@ fn raw_part(gap: &str) -> Option<Range<usize>> {
     first.map(|f| f..last)
 }
 
+/// A list's span as whole lines: from the start of its first line (its indentation is part of
+/// its structure) to the end of its last line that is not blank (blank lines separate blocks).
+fn list_span(body: &str, span: Range<usize>, floor: usize) -> Range<usize> {
+    let before = body.get(floor..span.start).unwrap_or("");
+    let line = before.rfind(['\n', '\r']).map_or(0, |i| i + 1);
+    let indented = before.get(line..).is_some_and(|s| !s.is_empty() && s.chars().all(|c| c == ' ' || c == '\t'));
+    let start = if indented { floor + line } else { span.start };
+    let text = body.get(start..span.end).unwrap_or("");
+    let kept = text.trim_end_matches([' ', '\t', '\r', '\n']).len();
+    let tail = text.get(kept..).unwrap_or("");
+    let end = tail.find(['\n', '\r']).map_or(span.end, |i| {
+        let eol = if tail.get(i..).is_some_and(|t| t.starts_with("\r\n")) { 2 } else { 1 };
+        start + kept + i + eol
+    });
+    start..end
+}
+
 /// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
 fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
     let mut out = Vec::with_capacity(parsed.len());
@@ -149,10 +212,13 @@ impl Document {
         let mut depth = 0usize;
         let mut floor = 0usize;
         let mut push = |kind: BlockKind, span: Range<usize>| {
+            let span = if kind == BlockKind::List { list_span(body, span, floor) } else { span };
             let ok = span.start >= floor && span.start <= span.end && body.is_char_boundary(span.start) && body.is_char_boundary(span.end);
             if ok {
-                floor = span.end;
-                parsed.push(Block { kind, span: span.start + bom..span.end + bom });
+                let end = own_end(body, kind, &span);
+                let start = with_indent(body, kind, span.start, floor);
+                floor = end;
+                parsed.push(Block { kind, span: start + bom..end + bom });
             }
         };
         for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
@@ -271,6 +337,58 @@ impl Document {
         true
     }
 
+    /// Makes the working sequence `slots`: blocks kept, rewritten, added or (left out) removed.
+    /// The front matter stays first and as it is. Returns `false`, with nothing changed, when a
+    /// slot names no block or would move or rewrite the front matter.
+    pub fn arrange(&mut self, slots: Vec<Slot>) -> bool {
+        let front = self.kind(0) == Some(BlockKind::FrontMatter);
+        if front && slots.first() != Some(&Slot::Keep(0)) {
+            return false;
+        }
+        let same = slots.len() == self.items.len() && slots.iter().enumerate().all(|(n, s)| *s == Slot::Keep(n));
+        if same {
+            return true;
+        }
+        let crlf = self.crlf();
+        let mut used = vec![false; self.blocks.len()];
+        let mut items = Vec::with_capacity(slots.len());
+        for (n, slot) in slots.into_iter().enumerate() {
+            let mut item = match slot {
+                Slot::Keep(p) => match self.items.get(p) {
+                    Some(item) if !(front && p == 0 && n != 0) => item.clone(),
+                    _ => return false,
+                },
+                Slot::Write { from, kind, source } => {
+                    if kind == BlockKind::FrontMatter || (front && from == Some(0)) {
+                        return false;
+                    }
+                    let old = from.and_then(|p| self.block_text(p));
+                    let ending =
+                        old.and_then(|o| ["\r\n", "\n", "\r"].into_iter().find(|e| o.ends_with(e))).unwrap_or(if crlf { "\r\n" } else { "\n" });
+                    let block_crlf = crlf || old.is_some_and(|o| o.contains("\r\n"));
+                    let orig = from.and_then(|p| self.items.get(p)).and_then(|i| i.orig);
+                    Item { orig, kind, edit: Some(Self::shaped(&source, ending, block_crlf)) }
+                }
+            };
+            // Each block as read is in one place only; a second block made from it is new.
+            if let Some(flag) = item.orig.and_then(|o| used.get_mut(o)) {
+                if *flag {
+                    item.orig = None;
+                }
+                *flag = true;
+            }
+            items.push(item);
+        }
+        self.items = items;
+        self.dirty = true;
+        true
+    }
+
+    /// Whether the block is a list, as read or as it is now, and was rewritten.
+    fn rewritten_list(&self, item: &Item) -> bool {
+        item.edit.is_some() && (item.kind == BlockKind::List || item.orig.and_then(|o| self.blocks.get(o)).is_some_and(|b| b.kind == BlockKind::List))
+    }
+
     /// The file text: the source with edited blocks replaced and everything else untouched. A
     /// document that was not changed is returned as it was read. After a change, blocks that
     /// followed each other as read keep the text between them; any other neighbours are separated
@@ -285,6 +403,8 @@ impl Document {
             out.push_str(self.source.get(..first.span.start).unwrap_or(""));
         }
         let mut prev: Option<usize> = None;
+        // Whether the block before is a list that was rewritten.
+        let mut after_list = false;
         for (n, item) in self.items.iter().enumerate() {
             if n > 0 {
                 match (prev, item.orig) {
@@ -294,6 +414,12 @@ impl Document {
                             _ => "",
                         };
                         out.push_str(gap);
+                        // A rewritten list and its neighbour need a blank line between them, or
+                        // one could read as part of the other.
+                        let breaks = gap.matches('\n').count() + usize::from(out.ends_with("\n\n") || out.ends_with("\n\r\n"));
+                        if (after_list || self.rewritten_list(item)) && breaks == 0 {
+                            out.push_str(eol);
+                        }
                     }
                     _ => {
                         if !out.ends_with('\n') && !out.ends_with('\r') {
@@ -305,6 +431,7 @@ impl Document {
             }
             out.push_str(self.block_text(n).unwrap_or(""));
             prev = item.orig;
+            after_list = self.rewritten_list(item);
         }
         if let (Some(p), Some(last)) = (prev, self.blocks.last())
             && p + 1 == self.blocks.len()

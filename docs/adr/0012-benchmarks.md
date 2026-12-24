@@ -62,3 +62,21 @@ laptop, outside the gate.
 - **Later.** An instruction-count gate (iai-callgrind or equivalent, Linux only, corpus S, fail
   above 10 %) is required once real hot code lands, at the latest with AT-L1-10-e. The work
   counters stay as the portable gate.
+
+## Amendment 2026-12-23 (US-L1-10, AT-L1-10-e)
+
+- **Hot paths.** Text folding (`fold.*`), Markdown parsing (`md.*`) and the search query
+  (`search.*`) are gated at 10 % instead of 15 %.
+- **Instruction counts.** On Linux with valgrind, `bench` runs the xtask binary again under
+  callgrind, collecting only inside one probe function (`instr.fold`, `instr.md_parse`,
+  `instr.search_query`, on 120 small pages of the generator), and gates them at 10 %. No new crate.
+  Elsewhere `bench` says they were not measured and `--update` keeps the committed values.
+- **Limit.** The CI image is not known to have valgrind and this story does not change the
+  workflow (rule 17), so in CI only the work counters gate until a workflow PR installs it. The
+  committed counts depend on the toolchain and the C library; a toolchain move may need `--update`.
+- **Test hook.** `XTASK_BENCH_REGRESS_PERCENT` also adds pages to folding, pages and query rounds to
+  the search counters, and whole probe rounds (from 20 %) to the instruction counts.
+- **Timing.** `bench --search` indexes 10,000 pages and times searches on them (ENF-04, AT-L1-10-d),
+  for information: no test or gate holds a time. It holds on a built index only; the build time it
+  prints comes on top for a search that has to build the index.
+

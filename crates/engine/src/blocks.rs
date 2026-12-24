@@ -6,6 +6,8 @@ use notecraft_model::Id;
 
 /// The most page versions whose block ids are remembered.
 const TABLE_MAX: usize = 512;
+/// The most block ids remembered in all (16 bytes each), so large pages keep fewer versions.
+const TABLE_IDS_MAX: usize = 1 << 20;
 
 /// Block ids by page version. A page version is a file path and the digest of its bytes, so the
 /// ids come back when undo gives a version back, and are new when the bytes are new (a change made
@@ -25,16 +27,19 @@ impl BlockTable {
             self.entries.remove(at);
         }
         self.entries.push((path.to_string(), digest.to_string(), ids));
-        if self.entries.len() > TABLE_MAX {
-            self.entries.remove(0);
+        // The newest version is always kept.
+        let mut total: usize = self.entries.iter().map(|e| e.2.len()).sum();
+        while self.entries.len() > 1 && (self.entries.len() > TABLE_MAX || total > TABLE_IDS_MAX) {
+            total -= self.entries.remove(0).2.len();
         }
     }
 }
 
 /// The session's selection: a caret when `from == to`. Offsets are characters of the block's
-/// inline Markdown source text.
+/// inline Markdown source text. A window reads it (`Session::selection`) to draw the caret; only
+/// commands change it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub struct Selection {
     pub page: Id,
     pub block: Id,
     pub from: usize,
@@ -72,6 +77,8 @@ pub(crate) struct Typing {
     /// Characters in the step, this one included.
     pub chars: usize,
     pub caret: usize,
+    /// Where the caret stood after the typed characters, before a shortcut converted the block.
+    pub typed_to: usize,
     /// The command also converted the block (a Markdown shortcut): the conversion is a step of
     /// its own and typing does not continue.
     pub converted: bool,
@@ -91,7 +98,7 @@ fn extends(c: char) -> bool {
 
 /// Where the cluster that ends at `at` starts (approximate grapheme clusters: a base character
 /// with its accents, selectors and joined parts).
-pub(crate) fn cluster_start(chars: &[char], at: usize) -> usize {
+pub fn cluster_start(chars: &[char], at: usize) -> usize {
     let mut i = at.min(chars.len());
     while i > 0 {
         i -= 1;
@@ -109,7 +116,7 @@ pub(crate) fn cluster_start(chars: &[char], at: usize) -> usize {
 }
 
 /// Where the cluster that starts at `at` ends.
-pub(crate) fn cluster_end(chars: &[char], at: usize) -> usize {
+pub fn cluster_end(chars: &[char], at: usize) -> usize {
     let mut i = at;
     if i >= chars.len() {
         return chars.len();
@@ -184,5 +191,19 @@ mod tests {
         }
         assert!(t.get("p", "0").is_none());
         assert!(t.get("p", &(TABLE_MAX + 4).to_string()).is_some());
+    }
+
+    #[test]
+    fn table_is_bounded_by_the_ids_it_holds_and_keeps_the_newest_version() {
+        let mut t = BlockTable::default();
+        let id = Id::from_bytes([1; 16]);
+        for i in 0..20 {
+            t.put("p", &i.to_string(), vec![id; TABLE_IDS_MAX / 4]);
+        }
+        assert!(t.get("p", "0").is_none());
+        assert!(t.get("p", "19").is_some() && t.get("p", "18").is_some());
+        // One page larger than the cap is still remembered: its blocks must keep their ids.
+        t.put("p", "huge", vec![id; TABLE_IDS_MAX + 1]);
+        assert!(t.get("p", "huge").is_some() && t.get("p", "19").is_none());
     }
 }

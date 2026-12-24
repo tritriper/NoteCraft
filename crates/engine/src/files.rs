@@ -45,10 +45,19 @@ pub trait Files {
             b
         }))
     }
+    /// The size and modification time of a file, as an opaque text that changes when either
+    /// does; `None` when it does not exist or the port does not know. The default does not.
+    fn stamp(&self, _path: &str) -> Result<Option<String>, FileError> {
+        Ok(None)
+    }
     /// The entries of a folder, in name order; an absent folder is empty. The default has none,
     /// so a port that cannot list shows an empty tree.
     fn list(&self, _folder: &str) -> Result<Vec<DirEntry>, FileError> {
         Ok(Vec::new())
+    }
+    /// When a file was last modified, in milliseconds since the Unix epoch, when the port knows.
+    fn modified(&self, _path: &str) -> Option<u64> {
+        None
     }
     /// Creates or replaces a file.
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError>;
@@ -128,6 +137,10 @@ impl Files for DiskFiles {
         self.0.read_head(&rel(path)?, max).map_err(|e| file_error(path, &e))
     }
 
+    fn stamp(&self, path: &str) -> Result<Option<String>, FileError> {
+        self.0.stamp(&rel(path)?).map_err(|e| file_error(path, &e))
+    }
+
     fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
         let entries = self.0.list(&rel(folder)?).map_err(|e| file_error(folder, &e))?;
         Ok(entries
@@ -141,6 +154,12 @@ impl Files for DiskFiles {
                 },
             })
             .collect())
+    }
+
+    fn modified(&self, path: &str) -> Option<u64> {
+        let target = rel(path).ok()?;
+        let at = std::fs::symlink_metadata(self.0.dir().join(target.as_str())).ok()?.modified().ok()?;
+        u64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
     }
 
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {

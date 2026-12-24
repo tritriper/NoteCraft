@@ -412,7 +412,7 @@ fn siblings_with_equal_keys_still_get_the_copy_right_after_the_original() {
 #[test]
 fn the_notice_says_when_the_icon_of_the_front_matter_was_dropped() {
     let mut w = W::new();
-    let mut message = |w: &mut W, params: Value| w.ok("page.create", params)["notices"][0]["message"].as_str().unwrap().to_string();
+    let message = |w: &mut W, params: Value| w.ok("page.create", params)["notices"][0]["message"].as_str().unwrap().to_string();
     let kept = message(&mut w, json!({ "markdown": "---\ntitle: A\nicon: 🎬\n---\nx\n" }));
     let dropped = message(&mut w, json!({ "markdown": "---\ntitle: B\nicon: \u{2764}\n---\nx\n" }));
     assert!(!kept.contains("not one emoji"), "{kept}");

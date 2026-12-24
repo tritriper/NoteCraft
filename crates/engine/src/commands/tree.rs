@@ -12,7 +12,8 @@ use notecraft_store::JOURNAL_MAX_OPS;
 use serde_json::{Map, Value, json};
 
 use super::page::{
-    depth_check, folders_of_file, id_param, invalid, keyed_text, read_text, required_id, resolved, rev_of, stage_key, unreadable, unsupported_order,
+    barred, depth_check, file_bytes, folded_names, folders_of_file, id_param, invalid, keyed_text, read_text, required_id, resolved, rev_of,
+    stage_key, unreadable, unsupported_order,
 };
 use crate::ctx::Ctx;
 use crate::emoji;
@@ -344,6 +345,10 @@ struct Stay<'a, 'b> {
 
 /// Rewrites the links of one page that stays, and notes the ones it cannot rewrite.
 fn stay_page(ctx: &mut Ctx<'_>, q: &Page, st: &mut Stay<'_, '_>) -> Result<(), CmdError> {
+    // A folder without its page has no file, and its path can name another file.
+    if q.adopted == Some(Adopted::Folder) {
+        return Ok(());
+    }
     let Some(head) = ctx.peek(&q.path, FILE_MAX + 8)? else { return Ok(()) };
     if head.len() > FILE_MAX {
         return Ok(());
@@ -406,11 +411,20 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
 
     // Where it goes among its new siblings.
-    let siblings: Vec<&Page> = tree.shown_in(&target_dir).into_iter().filter(|s| s.path != page.path).collect();
+    // A folder node that can never be written takes no part: it could not get an order key.
+    let names = folded_names(ctx, &target_dir)?;
+    let (shown, unwritable): (Vec<&Page>, Vec<&Page>) =
+        tree.shown_in(&target_dir).into_iter().partition(|s| s.path == page.path || barred(s, &names).is_none());
+    let siblings: Vec<&Page> = shown.iter().copied().filter(|s| s.path != page.path).collect();
     let anchor = |anchor: Id, field: &str| -> Result<usize, CmdError> {
         let a = tree.live(anchor, Some(field))?;
         if a.path == page.path {
             return Err(invalid(field, "a page cannot be placed next to itself"));
+        }
+        if unwritable.iter().any(|s| s.path == a.path)
+            && let Some(error) = barred(a, &names)
+        {
+            return Err(error);
         }
         siblings.iter().position(|s| s.path == a.path).ok_or_else(|| invalid(field, "not a child of the new parent"))
     };
@@ -421,9 +435,10 @@ fn page_move(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     let file_name = page.path.rsplit('/').next().unwrap_or(&page.path);
     let new_path = format!("{target_dir}/{file_name}");
-    let current = tree.shown_in(page.folder()).iter().position(|s| s.path == page.path);
+    // Only compared when the page stays in its folder, which is then `target_dir`.
+    let current = shown.iter().position(|s| s.path == page.path);
     if new_path == page.path && current == Some(at) {
-        let bytes = ctx.read(&page.path)?.unwrap_or_default();
+        let bytes = file_bytes(ctx, page)?.unwrap_or_default();
         return Ok(json!({ "page": id.to_string(), "rev": rev_of(&bytes), "path": page.path, "updatedLinks": [], "updatedOrder": [] }));
     }
     let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
