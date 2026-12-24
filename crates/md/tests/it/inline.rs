@@ -273,3 +273,126 @@ fn a_change_keeps_every_byte_and_reading_outside_what_it_concerns() {
     }
     assert!(done > 500, "only {done} changes were made");
 }
+
+#[test]
+fn a_link_is_inserted_right_after_any_mark_code_span_or_link() {
+    for before in ["**this**", "_this_", "~~this~~", "`this`", "[this](a)", "**a** *b*"] {
+        let text = format!("see {before}");
+        let at = text.chars().count();
+        assert_eq!(linked(&text, at, at, Some("u")).unwrap(), format!("{text}[u](u)"));
+    }
+}
+
+#[test]
+fn code_wrapped_over_two_lines_comes_off_and_a_lone_backtick_does_not_stop_code() {
+    let code = |text: &str, from, to| toggle_mark(text, from, to, C).map(|c| c.map(|c| c.text));
+    assert_eq!(code("x `foo\nbar` y", 3, 10), Ok(Some("x foo\nbar y".to_string())));
+    let text = "use the ` key, then run ls";
+    let at = text.chars().count();
+    assert_eq!(code(text, at - 2, at), Ok(Some("use the ` key, then run ``ls``".to_string())));
+}
+
+#[test]
+fn a_definition_whose_address_ends_with_a_backslash_leaves_the_page_marks_working() {
+    let defs = notecraft_md::reference_definitions("[s]: C:\\docs\\\n");
+    let done = notecraft_md::toggle_mark_in("see [it][s]", &defs, 0, 3, B).unwrap().unwrap();
+    assert_eq!(done.text, "**see** [it][s]");
+    assert_eq!(notecraft_md::link_at_in("see [it][s]", &defs, 6, 6).unwrap().dest, "C:\\docs\\");
+}
+
+#[test]
+fn a_selection_is_in_code_only_when_the_whole_of_it_is() {
+    let text = "the `ls -l` and `x`";
+    assert!(notecraft_md::in_code(text, 5, 7));
+    assert!(!notecraft_md::in_code(text, 0, 19), "the selection merely holds code");
+    assert!(!notecraft_md::in_code(text, 5, 18), "two spans");
+    assert!(!notecraft_md::in_code(text, 4, 11), "the backticks are selected too");
+}
+
+/// Why the sweep accepts that a change is refused.
+fn may_refuse(text: &str, from: usize, to: usize, what: &str) -> Option<&'static str> {
+    let chosen: String = text.chars().skip(from).take(to - from).collect();
+    let kept_as_written = ["![i](a.png)", "<https://a.example>", "<br>"];
+    if what == "code" && kept_as_written.iter().any(|k| chosen.contains(k)) {
+        return Some("an image, an autolink or HTML cannot stand inside a code span");
+    }
+    None
+}
+
+/// The caret and both ends of the selection at every token boundary; marks put on and taken off,
+/// links made, replaced and removed. No refusal goes unnoticed.
+#[test]
+fn at_every_token_boundary_a_change_is_made_and_keeps_what_it_does_not_concern() {
+    let tokens = [
+        "word",
+        "**bold**",
+        "_it_",
+        "~~s~~",
+        "`x`",
+        "[l](u)",
+        "![i](a.png)",
+        "<https://a.example>",
+        "<br>",
+        "a!",
+        "*",
+        "`",
+        "[",
+        "snake_case",
+        "&amp;",
+    ];
+    let mut refused = Vec::new();
+    for first in tokens {
+        for second in tokens {
+            let text = format!("{first} {second}");
+            let a = first.chars().count();
+            let ends = [0, a, a + 1, text.chars().count()];
+            for (i, &from) in ends.iter().enumerate() {
+                for &to in &ends[i..] {
+                    let mut check = |what: &str, on: &str, from: usize, to: usize, change: Result<Option<Changed>, _>| match change {
+                        Ok(change) => change,
+                        Err(e) => {
+                            let _: notecraft_md::Unrepresentable = e;
+                            if may_refuse(on, from, to, what).is_none() {
+                                refused.push(format!("{what} on {on:?} {from}..{to}"));
+                            }
+                            None
+                        }
+                    };
+                    for (name, mark) in [("bold", B), ("italic", I), ("strike", S), ("code", C)] {
+                        if let Some(c) = check(name, &text, from, to, toggle_mark(&text, from, to, mark)) {
+                            untouched(&text, from, to, &c.text);
+                            check(name, &c.text, c.from, c.to, toggle_mark(&c.text, c.from, c.to, mark));
+                        }
+                    }
+                    let set = check("link", &text, from, to, set_link(&text, from, to, Some("https://n.example"), "new"));
+                    check("unlink", &text, from, to, set_link(&text, from, to, None, ""));
+                    if from == to && i == ends.len() - 1 {
+                        assert!(set.is_some(), "a link at the end of {text:?}");
+                    }
+                    if let Some(c) = set {
+                        untouched(&text, from, to, &c.text);
+                        // With a selection the link stands there; with a caret it is just before.
+                        let inside = if c.from == c.to { c.from - 2 } else { c.from };
+                        check("replace", &c.text, inside, inside, set_link(&c.text, inside, inside, Some("https://r.example"), "new"));
+                        check("remove", &c.text, inside, inside, set_link(&c.text, inside, inside, None, ""));
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{} refusals:\n{}", refused.len(), refused.join("\n"));
+}
+
+/// The token the selection does not reach keeps its bytes (a backslash apart, where it touches
+/// the change).
+fn untouched(text: &str, from: usize, to: usize, now: &str) {
+    let Some((first, second)) = text.split_once(' ') else { return };
+    let a = first.chars().count();
+    let plain = |s: &str| s.replace('\\', "");
+    if from > a {
+        assert!(plain(now).starts_with(&plain(first)), "{text:?} {from}..{to} became {now:?}");
+    }
+    if to < a + 1 {
+        assert!(plain(now).ends_with(&plain(second)), "{text:?} {from}..{to} became {now:?}");
+    }
+}

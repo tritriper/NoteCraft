@@ -12,7 +12,7 @@ use egui::{
     pos2, vec2,
 };
 use notecraft_engine::{Actor, cluster_end, cluster_start};
-use notecraft_md::{Marks, Run, in_code, link_at_in, reference_definitions, runs_in};
+use notecraft_md::{Definitions, Marks, Run, in_code, link_at_in, runs_in};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -114,35 +114,35 @@ pub(crate) struct EditorState {
 /// A block longer than this, in bytes, is drawn without its marks: reading them costs memory in
 /// proportion to the text.
 const STYLED_MAX: usize = 32 << 10;
-/// The most text, in bytes, whose styles are remembered.
-const REMEMBERED_MAX: usize = 1 << 20;
 
-/// The runs of each block text, parsed once rather than at every frame.
+/// The runs of each block text, parsed once rather than at every frame. A text stays while it is
+/// drawn: what was not asked for since the last frame is forgotten, so it holds no more than the
+/// page does.
 #[derive(Debug, Default)]
 struct Styles {
-    /// The reference definitions of the open page.
-    defs: String,
-    runs: HashMap<String, Arc<[Run]>>,
-    /// The bytes of the texts in `runs`.
-    bytes: usize,
+    /// The reference definitions of the open page, read once for each reading of the page.
+    defs: Definitions,
+    /// For each text, its runs and whether they were asked for in this frame.
+    runs: HashMap<String, (Arc<[Run]>, bool)>,
 }
 
 impl Styles {
+    /// Forgets what the last frame did not draw.
+    fn next_frame(&mut self) {
+        self.runs.retain(|_, (_, used)| std::mem::take(used));
+    }
+
     fn of(&mut self, text: &str) -> Arc<[Run]> {
-        if let Some(found) = self.runs.get(text) {
+        // A block too long to be read is one plain run, which costs nothing to make again.
+        if text.len() > STYLED_MAX {
+            return Arc::from([Run { range: 0..text.len(), marks: Marks::NONE, link: false, markup: false }]);
+        }
+        if let Some((found, used)) = self.runs.get_mut(text) {
+            *used = true;
             return Arc::clone(found);
         }
-        let found: Arc<[Run]> = if text.len() > STYLED_MAX {
-            Arc::from([Run { range: 0..text.len(), marks: Marks::NONE, link: false, markup: false }])
-        } else {
-            runs_in(text, &self.defs).into()
-        };
-        if self.bytes + text.len() > REMEMBERED_MAX {
-            self.runs.clear();
-            self.bytes = 0;
-        }
-        self.bytes += text.len();
-        self.runs.insert(text.to_owned(), Arc::clone(&found));
+        let found: Arc<[Run]> = runs_in(text, &self.defs.of_text(text)).into();
+        self.runs.insert(text.to_owned(), (Arc::clone(&found), true));
         found
     }
 }
@@ -716,7 +716,7 @@ impl NotecraftApp {
                 if virtual_line || self.caret().is_none_or(|c| c.1 == c.2) {
                     self.status = tr("Select text first: marks for the next typed text are not available yet.").to_owned();
                 } else {
-                    let _ = self.run_command("text.toggleMark", &json!({ "mark": mark }));
+                    self.format("text.toggleMark", &json!({ "mark": mark }));
                 }
             }
             Input::Link => {
@@ -752,7 +752,7 @@ impl NotecraftApp {
                 let code =
                     self.caret().is_some_and(|(n, from, to)| self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| in_code(&b.text, from, to)));
                 if url && !code && self.selected_text().is_some() {
-                    let _ = self.run_command("text.setLink", &json!({ "url": text }));
+                    self.format("text.setLink", &json!({ "url": text }));
                 } else if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
                     let _ = self.run_command("text.insert", &json!({ "text": text }));
                 }
@@ -768,6 +768,15 @@ impl NotecraftApp {
             self.editor.focused = Some(at);
         }
         true
+    }
+
+    /// Runs a formatting command; when it found nothing to change the status line says so.
+    fn format(&mut self, command: &str, params: &Value) -> bool {
+        let done = self.run_command(command, params);
+        if done.as_ref().is_ok_and(|v| v.get("changed") == Some(&Value::Bool(false))) {
+            self.status = tr("Nothing was changed: the selection holds no text to format or link.").to_owned();
+        }
+        done.is_ok()
     }
 
     fn selected_text(&self) -> Option<String> {
@@ -803,7 +812,8 @@ impl NotecraftApp {
     fn open_link_field(&mut self) {
         let Some((n, from, to)) = self.caret() else { return };
         let Some(text) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.text.clone()) else { return };
-        let url = link_at_in(&text, &self.editor.styles.borrow().defs, from, to).map_or_else(String::new, |l| l.dest);
+        let defs = self.editor.styles.borrow().defs.of_text(&text);
+        let url = link_at_in(&text, &defs, from, to).map_or_else(String::new, |l| l.dest);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.id.clone()) else { return };
         self.editor.link = Some(LinkField { block: Some(block), from, to, url, new: true });
     }
@@ -835,7 +845,7 @@ impl NotecraftApp {
             let url = if url.is_empty() { Value::Null } else { json!(url) };
             if field.block.is_some() {
                 // The selection the field was opened for, whatever ran since.
-                done = self.select(n, field.from, field.to) && self.run_command("text.setLink", &json!({ "url": url })).is_ok();
+                done = self.select(n, field.from, field.to) && self.format("text.setLink", &json!({ "url": url }));
             } else if url.is_null() {
                 done = true;
             } else if self.start_paragraph() {
@@ -996,6 +1006,7 @@ impl NotecraftApp {
     /// The open page's blocks, one widget each. `focus` is the block that must have focus.
     pub(crate) fn blocks_ui(&mut self, ui: &mut Ui, focus: Option<usize>) {
         let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b.to_vec())) else { return };
+        self.editor.styles.get_mut().next_frame();
         let m = self.metrics;
         let editable = self.can_edit();
         let caret = self.caret();
@@ -1263,7 +1274,7 @@ impl NotecraftApp {
                 // The definitions stand in blocks kept as written.
                 let raw: Vec<&str> =
                     blocks.iter().filter(|b| b.kind == BlockType::Raw && b.text.trim_start().starts_with('[')).map(|b| b.text.as_str()).collect();
-                let defs = reference_definitions(&raw.join("\n\n"));
+                let defs = Definitions::of(&raw.join("\n\n"));
                 let styles = self.editor.styles.get_mut();
                 if styles.defs != defs {
                     *styles = Styles { defs, ..Styles::default() };

@@ -308,3 +308,23 @@ fn double_click(p: &mut Page, at: egui::Pos2) {
     }
     p.h.run();
 }
+
+#[test]
+fn a_url_pasted_over_text_that_merely_holds_code_links_it() {
+    let mut p = Page::new("in-holds", "see the `ls` command\n");
+    start_of(&mut p, 0);
+    press(&mut p.h, COMMAND, Key::A);
+    p.h.event(Event::Paste("https://a.example".to_owned()));
+    p.h.run();
+    assert_eq!(p.body(), "[see the `ls` command](https://a.example)\n");
+}
+
+#[test]
+fn a_url_pasted_over_delimiters_alone_says_that_nothing_changed() {
+    let mut p = Page::new("in-nothing", "**a** b\n");
+    select(&mut p, 0, 0, 2);
+    p.h.event(Event::Paste("https://a.example".to_owned()));
+    p.h.run();
+    assert!(p.h.state().status().contains("Nothing was changed"), "{}", p.h.state().status());
+    assert_eq!(p.body(), "**a** b\n");
+}
