@@ -246,7 +246,7 @@ impl NotecraftApp {
         }
         let id = page.id.clone();
         let mut dests: Vec<String> = Vec::new();
-        if let Body::Blocks(blocks) = &page.body {
+        if let Body::Blocks(blocks) | Body::Cut(blocks) = &page.body {
             for b in blocks.iter().filter(|b| b.kind != BlockType::Raw) {
                 dests.extend(self.spans_of(&b.text).iter().map(|s| s.dest.clone()));
             }

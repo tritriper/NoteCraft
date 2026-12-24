@@ -73,6 +73,9 @@ pub(crate) struct WorkspaceInfo {
     pub read_only: bool,
 }
 
+/// What a page over the size limit says about itself.
+pub(crate) const PAGE_CUT: &str = "This page is over 10 MiB: only its first part is shown, and it cannot be changed here.";
+
 /// The page shown in the editor area.
 pub(crate) struct OpenPage {
     pub id: String,
@@ -82,6 +85,8 @@ pub(crate) struct OpenPage {
 
 pub(crate) enum Body {
     Blocks(Vec<Block>),
+    /// The first part of a page over the size limit: read-only, with a notice (US-L1-21).
+    Cut(Vec<Block>),
     /// Why the text is not shown (rule 15).
     Missing(String),
     /// A conflicted page: read-only, with a notice (US-L1-13).
@@ -465,14 +470,14 @@ impl NotecraftApp {
         result
     }
 
-    /// Says in the status line the undo history that a result reports as cleared.
+    /// Says in the status line the undo history that a result reports as cleared or dropped.
     pub(crate) fn say_cleared(&mut self, result: &Value) {
         let cleared: Vec<&str> = result
             .get("notices")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|n| n.get("code") == Some(&json!("undo_history_cleared")))
+            .filter(|n| n.get("code").and_then(Value::as_str).is_some_and(|c| c.starts_with("undo_history_")))
             .filter_map(|n| n.get("message").and_then(Value::as_str))
             .collect();
         if !cleared.is_empty() {
@@ -683,7 +688,7 @@ impl NotecraftApp {
         }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);
-        let read_only = !matches!(body, Body::Blocks(_)) || !self.can_edit();
+        let read_only = !matches!(body, Body::Blocks(_)) || !self.workspace_editable();
         self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
         self.links.text_changed = true;
         self.tree.cursor = Some(id.clone());
