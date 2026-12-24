@@ -1,5 +1,6 @@
 //! `workspace.create`, `workspace.open`, `workspace.close` and `workspace.info` (ADR 0005).
-//! The first three are run by the session (`Handler::Lifecycle`); `info` is an ordinary read.
+//! The first three are run by the session (`Handler::Lifecycle`); `info` is an ordinary read;
+//! `workspace.rescan` is run by the session too (`Handler::Rescan`, see `rescan`).
 
 use serde_json::{Map, Value, json};
 
@@ -34,6 +35,14 @@ static OPEN_FIELDS: [Field; 2] = [
     Field { name: "readOnly", kind: Kind::Bool, required: false, description: "open without allowing changes" },
 ];
 
+static PATH_ITEM: Kind = Kind::String { max_len: 4096 };
+static RESCAN_FIELDS: [Field; 1] = [Field {
+    name: "paths",
+    kind: Kind::Array { items: &PATH_ITEM, max_items: 10_000 },
+    required: false,
+    description: "only these files or folders, relative to the notecraft folder; absent: everything",
+}];
+
 fn always(_: &Session) -> Option<&'static str> {
     None
 }
@@ -64,7 +73,7 @@ fn info(ctx: &mut Ctx<'_>, _params: &Map<String, Value>) -> CmdResult {
     Ok(out)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 4] {
+pub(crate) fn specs() -> [CommandSpec; 5] {
     [
         CommandSpec {
             id: "workspace.create",
@@ -106,6 +115,16 @@ pub(crate) fn specs() -> [CommandSpec; 4] {
             mutates: false,
             enabled: info_enabled,
             run: Handler::Apply(info),
+        },
+        CommandSpec {
+            id: "workspace.rescan",
+            label: "Rescan workspace",
+            location: "File › Rescan workspace",
+            shortcut: None,
+            params: ParamsSchema(&RESCAN_FIELDS),
+            mutates: false,
+            enabled: info_enabled,
+            run: Handler::Rescan,
         },
     ]
 }

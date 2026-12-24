@@ -1,6 +1,5 @@
 //! Order keys (file-format §4.3): strings over `0-9A-Za-z`, compared by code point, with a key
-//! always available strictly between two others. This is the minimal part US-L1-01 needs (append,
-//! insert after a sibling); the full module, with repair of equal keys, comes with US-L1-02.
+//! always available strictly between two others, and the repair of missing or equal keys ([`place`]).
 //!
 //! A generated key never ends in `0`, the smallest character: nothing could then be placed
 //! before it. Keys that do (hand-made) are not usable as bounds; callers treat them as absent.
@@ -56,9 +55,60 @@ fn midpoint(a: &[u8], b: Option<&[u8]>, depth: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// A key past `key` on an open side: after it (`up`) or before it, without a bound on that side.
+/// Halving the space left would add a character every six calls; this counts instead. The run of
+/// edge digits at the start of `key` (`z` going up, `0` going down), `n` long, says how wide the
+/// counter after it is (`n + 1` digits); when a counter is used up the run grows by one. So the
+/// length grows with the logarithm of the number of keys made. `None` when that key would exceed
+/// the limit.
+fn step(key: &[u8], up: bool) -> Option<String> {
+    let (edge, start) = if up { (DIGITS.len() - 1, 1) } else { (0, DIGITS.len() - 1) };
+    let value = |i: usize| key.get(i).copied().and_then(digit).unwrap_or(0);
+    let run = (0..key.len()).take_while(|&i| value(i) == edge).count();
+    let width = run + 1;
+    if run + width > MAX_KEY_CHARS {
+        return None;
+    }
+    let mut counter: Vec<usize> = (run..run + width).map(value).collect();
+    // One step, and one more when it lands on a `0` at the end, which no key has.
+    for _ in 0..2 {
+        for d in counter.iter_mut().rev() {
+            let wrapped = if up { *d + 1 == DIGITS.len() } else { *d == 0 };
+            *d = if wrapped {
+                DIGITS.len() - 1 - edge
+            } else if up {
+                *d + 1
+            } else {
+                *d - 1
+            };
+            if !wrapped {
+                break;
+            }
+        }
+        if counter.first() == Some(&edge) || counter.last() != Some(&0) {
+            break;
+        }
+    }
+    let mut digits = vec![edge; run];
+    if counter.first() == Some(&edge) {
+        // This width is used up: one more edge digit, and the first value of the wider counter.
+        digits.push(edge);
+        digits.extend(std::iter::repeat_n(DIGITS.len() - 1 - edge, width));
+        digits.push(start);
+    } else {
+        digits.extend(counter);
+    }
+    let out: Option<Vec<u8>> = digits.into_iter().map(|d| DIGITS.get(d).copied()).collect();
+    String::from_utf8(out?).ok().filter(|k| is_usable(k))
+}
+
 /// A key strictly between `before` and `after`; either may be absent (`None`: no bound on that
 /// side). `None` when a given bound is not usable or `before >= after`: the caller decides what
 /// to do (a bound that is not usable is treated as absent by `between_lenient`).
+///
+/// Lengths: with one bound only (appending, prepending) a key grows with the logarithm of the
+/// number of calls; between two bounds, where nothing says which side the next insert takes, by
+/// at most one character for every five inserts at the same spot.
 pub fn between(before: Option<&str>, after: Option<&str>) -> Option<String> {
     if before.is_some_and(|k| !is_usable(k)) || after.is_some_and(|k| !is_usable(k)) {
         return None;
@@ -68,6 +118,15 @@ pub fn between(before: Option<&str>, after: Option<&str>) -> Option<String> {
     {
         return None;
     }
+    let open = match (before, after) {
+        (Some(a), None) => step(a.as_bytes(), true),
+        (None, Some(b)) => step(b.as_bytes(), false),
+        _ => None,
+    };
+    if open.is_some() {
+        return open;
+    }
+    // Both bounds, neither, or a counter too long for the limit: the middle.
     let key = midpoint(before.unwrap_or("").as_bytes(), after.map(str::as_bytes), 0)?;
     String::from_utf8(key).ok().filter(|k| is_usable(k))
 }
@@ -78,6 +137,10 @@ pub fn after_all<'a>(keys: impl IntoIterator<Item = &'a str>) -> Option<String> 
     let last = keys.into_iter().filter(|k| is_usable(k)).max();
     between(last, None)
 }
+
+/// The most neighbours rewritten to make room between long keys: more than the keys that can sit
+/// side by side at the length limit.
+const MAX_WINDOW: usize = 64;
 
 /// Where a moved page goes among its siblings: its own key, and the keys of the siblings that had
 /// to be rewritten so that it can sit there (indices into the list given to [`place`]).
@@ -121,13 +184,15 @@ pub fn place(siblings: &[Option<&str>], at: usize) -> Option<Placement> {
     if at > siblings.len() {
         return None;
     }
-    let finish = |mut keys: Vec<String>, first: usize, moved_last: bool| {
-        if keys.iter().any(|k| !is_usable(k)) {
+    // `moved` is the index, among `keys`, of the moved page's key; the others are those of the
+    // siblings from `first` on.
+    let finish = |mut keys: Vec<String>, first: usize, moved: usize| {
+        if moved >= keys.len() || keys.iter().any(|k| !is_usable(k)) {
             return None;
         }
-        let moved = if moved_last { keys.pop()? } else { keys.remove(0) };
+        let key = keys.remove(moved);
         let rewrites = (first..).zip(keys).collect();
-        Some(Placement { key: moved, rewrites })
+        Some(Placement { key, rewrites })
     };
     let prev_missing = at > 0 && key(at - 1).is_none();
     if prev_missing {
@@ -135,7 +200,7 @@ pub fn place(siblings: &[Option<&str>], at: usize) -> Option<Placement> {
         let first = (0..siblings.len()).find(|&i| key(i).is_none())?;
         let mut keys = Vec::new();
         spread(first.checked_sub(1).and_then(key), None, at - first + 1, &mut keys)?;
-        return finish(keys, first, true);
+        return finish(keys, first, at - first);
     }
     let prev = at.checked_sub(1).and_then(key);
     let next = key(at);
@@ -151,28 +216,37 @@ pub fn place(siblings: &[Option<&str>], at: usize) -> Option<Placement> {
             }
             let (left, right) = (at - a, b - at);
             let mut keys = Vec::new();
-            if left <= right {
-                spread(a.checked_sub(1).and_then(key), Some(p), left + 1, &mut keys)?;
-                finish(keys, a, true)
+            let spread_done = if left <= right {
+                spread(a.checked_sub(1).and_then(key), Some(p), left + 1, &mut keys)
             } else {
-                spread(Some(p), key(b), right + 1, &mut keys)?;
-                finish(keys, at, false)
+                spread(Some(p), key(b), right + 1, &mut keys)
+            };
+            if spread_done.is_some() {
+                return if left <= right { finish(keys, a, left) } else { finish(keys, at, 0) };
             }
         }
-        _ => match between(prev, next) {
-            Some(k) => Some(Placement { key: k, rewrites: Vec::new() }),
-            // Two long neighbours leave no room within the key limit: give one of them a new key.
-            None => {
-                let mut keys = Vec::new();
-                if at > 0 && spread(at.checked_sub(2).and_then(key), next, 2, &mut keys).is_some() {
-                    return finish(keys, at - 1, true);
-                }
-                keys.clear();
-                spread(prev, key(at + 1), 2, &mut keys)?;
-                finish(keys, at, false)
+        _ => {
+            if let Some(k) = between(prev, next) {
+                return Some(Placement { key: k, rewrites: Vec::new() });
             }
-        },
+        }
     }
+    // Long neighbours leave no room within the key limit: give keys of their own to the smallest
+    // run of siblings around the place that makes some, those before it first.
+    for count in 1..=MAX_WINDOW {
+        for before in (0..=count).rev() {
+            let Some(first) = at.checked_sub(before) else { continue };
+            let end = first + count;
+            if end > siblings.len() {
+                continue;
+            }
+            let mut keys = Vec::new();
+            if spread(first.checked_sub(1).and_then(key), key(end), count + 1, &mut keys).is_some() {
+                return finish(keys, first, before);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

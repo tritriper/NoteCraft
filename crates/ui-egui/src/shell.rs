@@ -3,14 +3,18 @@
 //! narrow threshold the sidebar collapses to a toggle and takes the place of the editor when shown.
 //! Every state change goes through `NotecraftApp::run_command` (rule 14).
 
+use std::collections::{HashMap, HashSet};
+
 use egui::accesskit::Role;
 use egui::{Align, Align2, Id, Key, Layout, Modifiers, Order, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR};
-use crate::palette::{self, Invocation, Mode, Prompt};
+use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
+use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::shortcut;
+use crate::source;
 use crate::tree::{Key as TreeKey, Row, Step};
 
 /// Where the regions of the last frame stand, for tests and automation.
@@ -112,9 +116,11 @@ impl NotecraftApp {
         }
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
+        // While the source text has focus, keys such as Enter or `Mod+Z` are the editor's.
+        let typing = ui.ctx().memory(|m| m.focused()) == Some(source::editor_id());
         for (id, mods, key, params) in bound {
             // The text commands' keys (Enter) belong to the focused block, not to the window.
-            if id.starts_with("text.") {
+            if id.starts_with("text.") || (typing && !id.starts_with("ui.")) {
                 continue;
             }
             let ready = self
@@ -357,6 +363,11 @@ impl NotecraftApp {
 
     fn page_ui(&mut self, ui: &mut Ui) {
         let m = self.metrics;
+        // The one switch between the block view and source mode (`source.rs`).
+        if self.source.is_some() {
+            self.source_ui(ui);
+            return;
+        }
         let Some(title) = self.page.as_ref().map(|p| shown(&p.title)) else {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
@@ -382,6 +393,7 @@ impl NotecraftApp {
         if self.workspace.as_ref().is_some_and(|w| w.read_only) {
             ui.label(tr("This workspace is read-only: the page cannot be edited."));
         }
+        let source = ui.button(tr("Source")).clicked();
         ui.add_space(m.gap);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page.as_ref().map(|p| &p.body) {
             Some(Body::Missing(why)) => {
@@ -389,6 +401,9 @@ impl NotecraftApp {
             }
             _ => self.blocks_ui(ui, focus),
         });
+        if source {
+            let _ = self.run_command(UI_SOURCE_MODE, &json!({ "on": true }));
+        }
     }
 
     fn trash_ui(&mut self, ui: &mut Ui) {
@@ -506,12 +521,63 @@ impl NotecraftApp {
         let pages = self.tree.len();
         st.label(if pages == 1 { tr("1 page").to_owned() } else { format!("{pages} {}", tr("pages")) });
         st.label(if self.notices == 1 { tr("1 notice").to_owned() } else { format!("{} {}", self.notices, tr("notices")) });
-        st.label(if read_only { tr("Read-only workspace") } else { tr("Saved") });
+        let saved = if self.source_dirty() { tr("Not saved") } else { tr("Saved") };
+        st.label(if read_only { tr("Read-only workspace") } else { saved });
         if !self.status.is_empty() {
             let said = st.label(&self.status);
             // A change of the message is announced without moving focus.
             st.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
         }
+    }
+
+    /// Pages mode: the live pages for the typed text, at any depth. The title search comes first,
+    /// best match first; then the titles that only hold the typed letters in order. While the text
+    /// is being indexed there is no search yet: the letters alone find, the closest titles first.
+    /// Without text, every page in tree order (there is no list of recent pages yet).
+    fn palette_pages(&mut self, pal: &mut Palette) -> Vec<(String, String)> {
+        if let Some((query, found)) = &pal.found
+            && *query == pal.query
+        {
+            return found.clone();
+        }
+        fn walk(list: &[crate::tree::Node], out: &mut Vec<(String, String)>) {
+            for n in list.iter().filter(|n| !n.trashed) {
+                out.push((n.id.clone(), shown(&n.title)));
+                walk(&n.children, out);
+            }
+        }
+        let mut all = Vec::new();
+        walk(&self.tree.roots, &mut all);
+        let found = if pal.query.trim().is_empty() {
+            all
+        } else if self.session.index_status() == IndexStatus::Building {
+            // A search would wait for the build and hold the frame.
+            let typed = fold(pal.query.trim());
+            all.retain(|(_, title)| palette::subsequence(&pal.query, title));
+            all.sort_by_cached_key(|(_, title)| {
+                let title = fold(title);
+                (title != typed, !title.starts_with(&typed), !title.contains(&typed))
+            });
+            all
+        } else {
+            let params = json!({ "text": pal.query, "scope": "titles", "limit": 200 });
+            // A text the search refuses (too long) leaves the letter matching below.
+            let results = self.session.run("search.query", &params, &Actor::app()).unwrap_or_default();
+            let titles: HashMap<&str, &str> = all.iter().map(|(id, title)| (id.as_str(), title.as_str())).collect();
+            let mut found: Vec<(String, String)> = results
+                .get("results")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r.get("item").and_then(Value::as_str))
+                .filter_map(|id| Some((id.to_owned(), (*titles.get(id)?).to_owned())))
+                .collect();
+            let listed: HashSet<String> = found.iter().map(|(id, _)| id.clone()).collect();
+            found.extend(all.iter().filter(|(id, title)| !listed.contains(id) && palette::subsequence(&pal.query, title)).cloned());
+            found
+        };
+        pal.found = Some((pal.query.clone(), found.clone()));
+        found
     }
 
     fn palette_ui(&mut self, ui: &mut Ui, full: Rect) {
@@ -526,20 +592,7 @@ impl NotecraftApp {
         } else {
             Vec::new()
         };
-        // Pages mode: every live page, at any depth, whose title holds the typed letters in order.
-        let mut pages: Vec<(String, String)> = Vec::new();
-        if pal.mode == Mode::Pages {
-            fn walk(list: &[crate::tree::Node], query: &str, out: &mut Vec<(String, String)>) {
-                for n in list.iter().filter(|n| !n.trashed) {
-                    let title = shown(&n.title);
-                    if palette::subsequence(query, &title) {
-                        out.push((n.id.clone(), title));
-                    }
-                    walk(&n.children, query, out);
-                }
-            }
-            walk(&self.tree.roots, &pal.query, &mut pages);
-        }
+        let pages = if pal.mode == Mode::Pages { self.palette_pages(&mut pal) } else { Vec::new() };
         let count = if pal.mode == Mode::Pages { pages.len() } else { entries.len() };
         if pal.selected >= count {
             pal.selected = entries.iter().position(|e| e.enabled()).unwrap_or(0);
@@ -597,6 +650,10 @@ impl NotecraftApp {
                             pal.selected = 0;
                             ctx.request_repaint();
                         }
+                    }
+                    if pal.mode == Mode::Pages && self.session.index_status() == IndexStatus::Building {
+                        let said = ui.label(tr("The text is being indexed; only titles are searched so far"));
+                        ctx.accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
                     }
                     let n = count;
                     if down && n > 0 {
@@ -696,6 +753,7 @@ impl NotecraftApp {
     fn focus_pass(&mut self, ctx: &egui::Context) {
         let id_of = |f: Focus, app: &NotecraftApp| match f {
             Focus::Tree => app.tree.cursor.as_deref().map(row_id),
+            Focus::Page if app.source.is_some() => Some(source::editor_id()),
             Focus::Page => Some(app.caret_widget().unwrap_or_else(page_id)),
             Focus::Status => Some(status_id()),
             Focus::Palette => Some(palette_input_id()),

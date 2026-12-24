@@ -8,19 +8,20 @@ use std::time::Duration;
 
 use craft_theme::{Appearance, ColorToken, Contrast, Mode, SUITE_DEFAULT, Size, TextSize, Tokens, builtins, resolve};
 use egui::{Color32, Ui};
-use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, Registry, Session};
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, IndexStatus, Registry, Session};
 use serde_json::{Value, json};
 
 use crate::b64;
 use crate::capture;
 use crate::commands::{
     UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
-    UI_TRASH,
+    UI_SOURCE_MODE, UI_TRASH,
 };
 use crate::editor::{Block, EditorState};
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
 use crate::shell::ShellLayout;
+use crate::source::Source;
 use crate::tree::{DEPTH, Tree};
 
 /// The empty state's title (the translation key is the English text).
@@ -28,6 +29,8 @@ pub const EMPTY_STATE_TITLE: &str = "Open or create a workspace";
 
 /// How long a command run for the window waits for another writer.
 const LOCK_WAIT: Duration = Duration::from_millis(200);
+/// How often a frame looks whether the background index is built.
+const INDEX_POLL: Duration = Duration::from_millis(100);
 /// Most bytes of PNG `ui.screenshot` returns inline.
 const INLINE_PNG_MAX: usize = 4 << 20;
 
@@ -113,6 +116,10 @@ pub struct NotecraftApp {
     pub(crate) layout: ShellLayout,
     pub(crate) preview: bool,
     pub(crate) drag: Option<String>,
+    /// The page shown as text instead of blocks (source mode).
+    pub(crate) source: Option<Source>,
+    /// How many texts source mode has taken from disk; each one starts its own undo history.
+    pub(crate) source_loads: u64,
     pub(crate) editor: EditorState,
 }
 
@@ -120,6 +127,7 @@ impl NotecraftApp {
     pub fn new(registry: Registry) -> NotecraftApp {
         let mut session = Session::new(registry.clone());
         session.set_lock_wait(LOCK_WAIT);
+        session.index_in_background();
         let mut app = NotecraftApp {
             registry,
             session,
@@ -146,6 +154,8 @@ impl NotecraftApp {
             layout: ShellLayout::default(),
             preview: false,
             drag: None,
+            source: None,
+            source_loads: 0,
             editor: EditorState::default(),
         };
         app.resolve_theme();
@@ -161,6 +171,7 @@ impl NotecraftApp {
     /// Replaces the window's session (the control host owns the one the channel shares).
     pub fn attach_session(&mut self, mut session: Session) {
         session.set_lock_wait(LOCK_WAIT);
+        session.index_in_background();
         self.session = session;
         self.refresh();
     }
@@ -227,6 +238,7 @@ impl NotecraftApp {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
                 UI_SCREENSHOT | UI_INSPECT | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
     }
@@ -274,6 +286,15 @@ impl NotecraftApp {
     /// Draws the window: the empty state without a workspace, else the shell.
     pub fn ui(&mut self, ui: &mut Ui) {
         self.apply_theme(ui.ctx());
+        // The index is built on its own thread; a frame only looks whether it has ended.
+        if self.session.poll_index()
+            && let Some(p) = self.palette.as_mut()
+        {
+            p.found = None;
+        }
+        if self.session.index_status() == IndexStatus::Building {
+            ui.ctx().request_repaint_after(INDEX_POLL);
+        }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
             self.empty_state(ui);
@@ -322,6 +343,12 @@ impl NotecraftApp {
         }
         let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
         let label = self.registry.get(id).map_or("", |s| s.label);
+        // Another workspace would take the page, and with it a text that is not saved.
+        if self.source_dirty() && matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
+            let message = tr("Save or discard the text in source mode first.").to_owned();
+            self.status.clone_from(&message);
+            return Err(CmdError::new(ErrorCode::Disabled, message).with_detail("reason", "unsavedSource"));
+        }
         // Typing and block edits change the open page only; nothing else needs reloading.
         let text_edit = id.split_once('.').is_some_and(|(area, _)| area == "text");
         let block_edit = text_edit || id.split_once('.').is_some_and(|(area, _)| area == "block");
@@ -334,6 +361,7 @@ impl NotecraftApp {
                 if mutates {
                     if block_edit {
                         self.reload_page();
+                        self.refresh_source();
                     } else {
                         self.refresh();
                     }
@@ -357,6 +385,7 @@ impl NotecraftApp {
             self.workspace = None;
             self.tree = Tree::default();
             self.page = None;
+            self.source = None;
             self.trash.clear();
             self.view = View::Page;
             self.palette = None;
@@ -380,7 +409,11 @@ impl NotecraftApp {
             }
         }
         self.reload_page();
+        self.refresh_source();
         self.reload_trash();
+        if let Some(p) = self.palette.as_mut() {
+            p.found = None;
+        }
     }
 
     /// Reads the open page's blocks again.
@@ -457,6 +490,10 @@ impl NotecraftApp {
                 self.focus_request = Some(Focus::Palette);
                 Ok(json!({ "open": true }))
             }
+            UI_SOURCE_MODE => {
+                self.need_workspace(id)?;
+                self.source_mode(params)
+            }
             UI_TRASH => {
                 self.need_workspace(id)?;
                 let show = params.get("show").and_then(Value::as_bool).unwrap_or(true);
@@ -493,7 +530,7 @@ impl NotecraftApp {
         if self.sidebar_visible() {
             ring.push(Focus::Tree);
         }
-        if self.page.is_some() && self.view == View::Page {
+        if (self.page.is_some() || self.source.is_some()) && self.view == View::Page {
             ring.push(Focus::Page);
         }
         ring.push(Focus::Status);
@@ -512,10 +549,14 @@ impl NotecraftApp {
         if self.narrow { self.sidebar_narrow } else { self.sidebar_wide }
     }
 
-    fn open_page(&mut self, query: &str) -> CmdResult {
+    pub(crate) fn open_page(&mut self, query: &str) -> CmdResult {
         let id = self.tree.resolve(query).ok_or_else(|| {
             CmdError::new(ErrorCode::NotFound, tr("There is no such page.")).with_detail("page", query.chars().take(100).collect::<String>())
         })?;
+        // Opening another page must not drop a text that is not saved.
+        if self.source.is_some() && self.page.as_ref().is_none_or(|p| p.id != id) {
+            self.leave_source()?;
+        }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);
         let read_only = matches!(body, Body::Missing(_)) || !self.can_edit();

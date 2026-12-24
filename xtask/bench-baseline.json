@@ -1,10 +1,20 @@
 {
   "corpus": "S",
   "metrics": {
+    "fold.bytes_in": 10473994,
+    "fold.bytes_out": 10473992,
+    "fold.pages": 11001,
+    "instr.fold": 24432402,
+    "instr.md_parse": 95768034,
+    "instr.search_query": 132245836,
     "md.blocks": 69400,
     "md.bytes_in": 10473994,
-    "md.bytes_out": 10550994,
+    "md.bytes_out": 10550995,
     "md.pages": 11001,
+    "search.candidates": 39450,
+    "search.hits": 3500,
+    "search.pages": 300,
+    "search.text_bytes": 18977125,
     "store.commit_bytes": 247661,
     "store.commit_ops": 50,
     "store.counted_items": 11001

@@ -9,4 +9,6 @@ mod shell;
 mod shell_control;
 mod shell_page;
 mod shell_review;
+mod shell_search;
 mod shell_shortcuts;
+mod source;

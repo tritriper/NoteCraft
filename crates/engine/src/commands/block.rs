@@ -14,8 +14,10 @@ use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
+use std::ops::Range;
 
-use super::page::{invalid, keyed_text, read_text, required_id, rev_of, unreadable};
+use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
+use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -27,9 +29,26 @@ use crate::session::Session;
 /// Markdown of one block, in bytes (commands.md §1.0: any string).
 const MARKDOWN_MAX: usize = 1 << 20;
 
-static PAGE_GET_FIELDS: [Field; 2] = [
+static PAGE_GET_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
-    Field { name: "format", kind: Kind::Enum(&["markdown", "blocks"]), required: false, description: "markdown (default) or blocks" },
+    Field {
+        name: "format",
+        kind: Kind::Enum(&["markdown", "blocks", "outline", "source"]),
+        required: false,
+        description: "markdown (default: the body), blocks, outline (headings only) or source (the whole file, as markdown)",
+    },
+    Field {
+        name: "section",
+        kind: Kind::String { max_len: HEADING_MAX },
+        required: false,
+        description: "only the section under the heading with this text",
+    },
+    Field {
+        name: "headingIndex",
+        kind: Kind::Integer { min: 0, max: 1 << 40 },
+        required: false,
+        description: "only the section under this heading, counted from 0",
+    },
 ];
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
@@ -256,9 +275,9 @@ enum Piece {
 }
 
 /// A page's file read for block commands: the text, the parsed document and its blocks.
-struct Open {
-    page: Page,
-    text: String,
+pub(super) struct Open {
+    pub page: Page,
+    pub text: String,
     doc: Document,
     nodes: Vec<Node>,
     /// Whether the page had a list item when it was read.
@@ -283,6 +302,17 @@ impl Open {
                 }
             }
         }
+    }
+
+    /// Whether block `i`, as it was read, starts inside `range` of the file; an item counts with
+    /// its list.
+    pub fn starts_in(&self, i: usize, range: &Range<usize>) -> bool {
+        self.node(i).and_then(|n| self.doc.blocks().get(n.from?)).is_some_and(|b| range.contains(&b.span.start))
+    }
+
+    /// How many blocks of the page as read start inside `range` of the file.
+    pub fn count_in(&self, range: &Range<usize>) -> usize {
+        (0..self.nodes.len()).filter(|i| self.starts_in(*i, range)).count()
     }
 
     /// The position after block `i` and everything nested under it.
@@ -480,7 +510,7 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     Ok(Open { page, text, doc, nodes, had_items })
 }
 
-fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
+pub(super) fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
     let r = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&r, "page")?;
@@ -498,7 +528,7 @@ fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open
 
 /// The file text for the body's new text; an adopted file gets its front matter with its first
 /// write (ADR 0015).
-fn final_text(ctx: &Ctx<'_>, open: &Open, body: String) -> Result<String, CmdError> {
+pub(super) fn final_text(ctx: &Ctx<'_>, open: &Open, body: String) -> Result<String, CmdError> {
     if body == open.text || open.page.adopted.is_none() {
         return Ok(body);
     }
@@ -584,25 +614,65 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let id = tree.resolve(&r, "page")?;
     let page = locate(&tree, id, false)?;
     let parent = page.parent.and_then(|i| tree.pages.get(i)).map(|q| q.id.to_string());
-    let open = open_page(ctx, page, false)?;
     let mut out = json!({
-        "page": open.page.id.to_string(),
-        "title": open.page.meta.title,
+        "page": page.id.to_string(),
+        "title": page.meta.title,
         "parent": parent,
-        "order": open.page.meta.order,
-        "icon": open.page.meta.icon,
-        "created": open.page.meta.created,
-        "trashed": tree.is_hidden(&open.page),
-        "path": open.page.path,
-        "rev": rev_of(open.text.as_bytes()),
+        "order": page.meta.order,
+        "icon": page.meta.icon,
+        "created": page.meta.created,
+        "trashed": tree.is_hidden(&page),
+        "path": page.path,
     });
-    let blocks = p.get("format").and_then(Value::as_str) == Some("blocks");
-    if let Some(o) = out.as_object_mut() {
-        if blocks {
-            o.insert("blocks".to_string(), Value::Array(blocks_json(&open)));
-        } else {
-            let body = frontmatter::split_front_matter(&open.text).1;
-            o.insert("markdown".to_string(), json!(body));
+    let format = p.get("format").and_then(Value::as_str);
+    let wanted = p.contains_key("section") || p.contains_key("headingIndex");
+    if wanted && matches!(format, Some("outline" | "source")) {
+        return Err(invalid("format", "the outline and the source are of the whole page; ask for them without a section"));
+    }
+    let Some(o) = out.as_object_mut() else { return Err(CmdError::internal()) };
+    if format == Some("source") {
+        // The file as it is, conflicted or unreadable included: nothing is parsed.
+        let (text, bytes) = read_source(ctx, &page)?;
+        o.insert("rev".to_string(), json!(rev_of(&bytes)));
+        o.insert("markdown".to_string(), json!(text));
+        return Ok(out);
+    }
+    let open = open_page(ctx, page, false)?;
+    o.insert("rev".to_string(), json!(rev_of(open.text.as_bytes())));
+    let mut part = None;
+    if wanted {
+        let list = sections(&open.text);
+        let i = find(&list, p, "section")?;
+        if let Some(s) = list.get(i) {
+            o.insert("heading".to_string(), json!(s.heading.text));
+            o.insert("level".to_string(), json!(s.heading.level));
+            o.insert("headingIndex".to_string(), json!(i));
+            part = Some(s.range());
+        }
+    }
+    match format {
+        Some("outline") => {
+            let list: Vec<Value> = sections(&open.text)
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let size = open.text.get(s.range()).map_or(0, |t| t.chars().count());
+                    json!({ "level": s.heading.level, "text": s.heading.text, "headingIndex": i, "size": size })
+                })
+                .collect();
+            o.insert("headings".to_string(), Value::Array(list));
+        }
+        Some("blocks") => {
+            let inside = |i: usize| part.as_ref().is_none_or(|r| open.starts_in(i, r));
+            let list: Vec<Value> = blocks_json(&open).into_iter().enumerate().filter(|(i, _)| inside(*i)).map(|(_, b)| b).collect();
+            o.insert("blocks".to_string(), Value::Array(list));
+        }
+        _ => {
+            let markdown = match part {
+                Some(r) => open.text.get(r).unwrap_or(""),
+                None => frontmatter::split_front_matter(&open.text).1,
+            };
+            o.insert("markdown".to_string(), json!(markdown));
         }
     }
     Ok(out)

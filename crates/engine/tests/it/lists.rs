@@ -359,12 +359,25 @@ fn a_paragraph_inserted_after_a_nested_item_goes_after_the_whole_item() {
     assert_eq!(w.shape(), ["bulleted:0:a", "bulleted:1:b", "bulleted:1:c", "paragraph:0:new", "bulleted:0:d"]);
 }
 
+/// Without the block between them, the indented block would be read as part of the item.
+#[test]
+fn deleting_what_keeps_an_indented_block_out_of_a_list_is_refused() {
+    for indented in ["    code\n", "  p\n"] {
+        let body = format!("- a\n\nx\n\n{indented}");
+        let mut w = W::new(&body);
+        let x = w.id(1);
+        let e = w.err("block.delete", json!({ "block": x }));
+        assert_eq!(e.details.get("reason"), Some(&json!("unrepresentable")), "{indented:?}: {e}");
+        assert_eq!(w.body(), body);
+    }
+}
+
 #[test]
 fn a_list_mark_that_cannot_convert_is_typed_as_text() {
     let mut w = W::new("x\n\n    code\n");
     w.caret(0, 0);
     w.typed("- ");
-    assert_eq!(w.shape(), ["paragraph:0:- x", "raw:0:code"]);
+    assert_eq!(w.shape(), ["paragraph:0:- x", "raw:0:    code"]);
 }
 
 #[test]

@@ -2,11 +2,13 @@
 //! byte-identical. The corpus is generated here (our own work, deterministic), so line endings
 //! never depend on a checkout's conversion settings.
 
+mod headings;
 mod links;
 mod lists;
 mod reader;
 mod roundtrip;
 mod text;
+mod untouched;
 
 use notecraft_md::{BlockKind, Document};
 
@@ -86,6 +88,16 @@ const FRAGMENTS: &[&str] = &[
     "\u{a0}\u{a0}non-breaking spaces\n",
     "\\\n",
     "    \n",
+    "  indented paragraph\n",
+    "   ## indented heading\n",
+    " - indented\n - list\n",
+    "  > indented quote\n",
+    "  ```\n  indented fence\n  ```\n",
+    " | a |\n |---|\n",
+    "   <div>\n   </div>\n",
+    "  ***\n",
+    "\n    code after a blank line\n",
+    "\tcode after a tab\n",
 ];
 
 const FRONT_MATTERS: &[&str] = &[

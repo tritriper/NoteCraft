@@ -1,7 +1,7 @@
 //! The editing session: `run` is the one entry point for every command.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -17,7 +17,9 @@ use crate::history::{Change, History, HistoryEntry, Step};
 use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::registry::{Handler, Registry};
+use crate::rescan::{self, Snapshot};
 use crate::roots::{Roots, outside};
+use crate::search::{IndexStatus, SearchCache};
 use crate::workspace::{self, Opened};
 
 /// A registry, the workspace files (optional), the open workspace, the automation roots, the id
@@ -41,6 +43,9 @@ pub struct Session {
     /// absent file. The hash check of a commit compares it with the file under the lock
     /// (ADR 0008 #4).
     seen: RefCell<HashMap<String, Option<String>>>,
+    /// The page files as the session last knew them (at open, after its own writes, at a rescan):
+    /// what `workspace.rescan` compares the disk with.
+    snapshot: Snapshot,
     /// How long a mutating command waits for another writer (ADR 0007 #8).
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
@@ -51,6 +56,10 @@ pub struct Session {
     block_ids: RefCell<BlockTable>,
     edit: RefCell<EditState>,
     clock: RefCell<Box<dyn Clock + Send>>,
+    /// The full-text index, built or being built (`search`).
+    search: RefCell<SearchCache>,
+    /// Whether opening a workspace starts to build its index.
+    background_index: bool,
 }
 
 impl Session {
@@ -67,12 +76,15 @@ impl Session {
             recovery_pending: false,
             recovery_blocked: false,
             seen: RefCell::new(HashMap::new()),
+            snapshot: Snapshot::default(),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
             pending: None,
             block_ids: RefCell::new(BlockTable::default()),
             edit: RefCell::new(EditState::default()),
             clock: RefCell::new(Box::new(SystemClock)),
+            search: RefCell::new(SearchCache::default()),
+            background_index: false,
         }
     }
 
@@ -91,6 +103,41 @@ impl Session {
 
     pub(crate) fn edit_state(&self) -> &RefCell<EditState> {
         &self.edit
+    }
+
+    pub(crate) fn search_cache(&self) -> &RefCell<SearchCache> {
+        &self.search
+    }
+
+    /// From now on, and at once for an open workspace, the full-text index is built on a thread
+    /// of its own when a workspace opens, without waiting for a search (SPEC §8; the app).
+    pub fn index_in_background(&mut self) {
+        self.background_index = true;
+        self.start_index();
+    }
+
+    fn start_index(&mut self) {
+        if let (true, Some(ws)) = (self.background_index, &self.workspace) {
+            self.search.get_mut().start(ws);
+        }
+    }
+
+    pub fn index_status(&self) -> IndexStatus {
+        self.search.borrow().status()
+    }
+
+    /// Takes in the background build if it has ended, without waiting; whether it just did.
+    pub fn poll_index(&mut self) -> bool {
+        self.search.get_mut().finish(false)
+    }
+
+    /// Marks page files (workspace-relative) changed outside the session, so that the next search
+    /// reads them again. Like `workspace.rescan`, but for paths the caller knows: it reads and
+    /// writes nothing itself, and ignores a path that cannot be a page.
+    pub fn mark_search_stale(&mut self, paths: &[&str]) {
+        for path in paths {
+            self.search.get_mut().touch(path);
+        }
     }
 
     pub fn selection(&self) -> Option<Selection> {
@@ -194,6 +241,34 @@ impl Session {
         self.recovery_pending = false;
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
+        // A tree too large to read leaves an empty snapshot; the rescan then reports the limit.
+        self.snapshot = self.files.as_deref().and_then(|f| rescan::snapshot(f).ok()).unwrap_or_default();
+        *self.search.borrow_mut() = SearchCache::default();
+        self.start_index();
+    }
+
+    /// `workspace.rescan` (commands.md §2): compares the page files with what the session knew,
+    /// reloads what differs and drops the undo steps that touch it. Writes nothing.
+    fn rescan(&mut self, params: &Map<String, Value>) -> CmdResult {
+        let scope = rescan::Scope::parse(params)?;
+        let workspace_id = self.workspace.as_ref().map(|w| w.manifest().id_text.clone()).ok_or_else(no_workspace)?;
+        let files = self.files.as_deref().ok_or_else(no_workspace)?;
+        let found =
+            catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope))).map_err(|_| CmdError::internal())??;
+        let reloaded: HashSet<String> = found.reloaded().cloned().collect();
+        if !reloaded.is_empty() {
+            self.history.drop_touching(&reloaded);
+            self.edit.borrow_mut().coalesce = None;
+            self.seen.borrow_mut().retain(|path, _| !reloaded.contains(path));
+        }
+        for path in &reloaded {
+            self.search.get_mut().touch(path);
+            match found.now.get(path) {
+                Some(file) => self.snapshot.insert(path.clone(), file.clone()),
+                None => self.snapshot.remove(path),
+            };
+        }
+        Ok(found.to_json())
     }
 
     /// The gate for commands that change files: read-only first, then the write root.
@@ -272,6 +347,10 @@ impl Session {
             }
             Handler::Undo => self.travel(true, actor),
             Handler::Redo => self.travel(false, actor),
+            Handler::Rescan => {
+                let empty = Map::new();
+                self.rescan(params.as_object().unwrap_or(&empty))
+            }
             Handler::Lifecycle(which) => {
                 let empty = Map::new();
                 let map = params.as_object().unwrap_or(&empty);
@@ -492,6 +571,8 @@ impl Session {
         if found.journals > 0 {
             // The files changed under the session: what it read before is stale.
             self.seen.borrow_mut().clear();
+            *self.search.borrow_mut() = SearchCache::default();
+            self.start_index();
         }
         if found.failed.is_empty() {
             self.recovery_pending = false;
@@ -568,6 +649,10 @@ impl Session {
         if plan.is_empty() {
             return Ok(Vec::new());
         }
+        // Before writing, so a commit that fails half-way is read again too.
+        for p in &plan {
+            self.search.get_mut().touch(&p.path);
+        }
         if plan.len() >= 2 && files.journaled() {
             let txid = self.ids.get_mut().generate().map_err(id_error)?.to_string();
             let mut tx = Tx::new(txid, command, actor.clone(), plan);
@@ -614,8 +699,10 @@ impl Session {
     /// bytes.
     fn committed(&mut self, plan: Vec<Planned>) -> Vec<Change> {
         let mut seen = self.seen.borrow_mut();
+        let (snapshot, files) = (&mut self.snapshot, self.files.as_deref());
         plan.into_iter()
             .map(|p| {
+                rescan::note_written(snapshot, files, &p.path, p.after.as_deref());
                 seen.insert(p.path.clone(), p.after.as_deref().map(digest));
                 Change { path: p.path, before: p.before, after: p.after }
             })

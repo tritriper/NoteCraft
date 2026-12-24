@@ -12,7 +12,7 @@ use unicode_normalization::UnicodeNormalization;
 /// version nibble `8` and the variant bits `10`. `workspace_id` is the id as written in
 /// `workspace.json`.
 ///
-/// This lives in the engine until `Id::derived` moves to `model` with US-L1-17 (ADR 0004 #11).
+/// This lives in the engine until `Id::derived` moves to `model` (ADR 0004 #11).
 pub fn adopted_id(workspace_id: &str, path: &str) -> Id {
     let normalised: String = path.nfc().collect();
     let hex = digest(format!("{workspace_id}/{normalised}").as_bytes());
