@@ -171,7 +171,7 @@ fn a_text_or_emoji_symbol_is_accepted_and_written_with_the_emoji_selector() {
         assert_eq!(line(&w.read(&path), "icon"), Some(want.as_str()), "setIcon");
         for params in [json!({ "title": "B", "icon": symbol }), json!({ "markdown": format!("---\ntitle: C\nicon: {symbol}\n---\nx\n") })] {
             let r = w.ok("page.create", params);
-            assert!(r.get("notices").map_or(true, |n| !n.to_string().contains("not one emoji")), "{r}");
+            assert!(!r["notices"].to_string().contains("not one emoji"), "{r}");
             assert_eq!(line(&w.read(r["path"].as_str().unwrap()), "icon"), Some(want.as_str()), "create");
         }
     }
