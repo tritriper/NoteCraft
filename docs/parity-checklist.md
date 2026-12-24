@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 28 of 143.
+Covered: 29 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,7 +31,7 @@ Covered: 28 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (22 of 48 covered)
+## L1 — Pages (23 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
@@ -41,7 +41,7 @@ Covered: 28 of 143.
 - [x] F-PG-06 — Page icon (emoji) (P)
 - [x] F-PG-07 — Duplicate a page (P)
 - [x] F-BL-01 — Paragraphs and headings 1–3 (P)
-- [ ] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
+- [x] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
 - [x] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
 - [x] F-BL-04 — To-dos (P)
 - [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story
@@ -57,9 +57,9 @@ Covered: 28 of 143.
 - [ ] F-BL-15 — Reorder blocks by drag and keyboard (P)
 - [x] F-BL-16 — Turn a block into another type (P)
 - [x] F-BL-17 — Delete blocks (P)
-- [ ] F-LK-01 — Page links and mentions by id (P)
+- [ ] F-LK-01 — Page links and mentions by id (P) — not yet: text.setLink links to a page; mentions and the page picker are US-L1-09
 - [ ] F-LK-02 — Backlinks panel (P)
-- [ ] F-LK-03 — Broken links shown and repairable (P)
+- [ ] F-LK-03 — Broken links shown and repairable (P) — not yet: broken links are not shown yet (US-L1-09)
 - [x] F-SR-01 — Full-text search with ranking and highlights (all)
 - [x] F-SR-02 — Quick-open palette by title (all)
 - [ ] F-GT-02 — Lossless Markdown round trip; hand edits read back (P)
