@@ -22,6 +22,10 @@ pub const UI_PALETTE: &str = "ui.palette";
 pub const UI_SOURCE_MODE: &str = "ui.sourceMode";
 /// Opens the menu of the link at the caret.
 pub const UI_LINK_MENU: &str = "ui.linkMenu";
+/// Opens or closes a toggle (a view state, never written).
+pub const UI_TOGGLE_BLOCK: &str = "ui.toggleBlock";
+/// Opens the menu of the callout or code block at the caret.
+pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
 /// Moves focus to the next region (tree, page, status line).
@@ -44,6 +48,11 @@ static SOURCE_MODE_FIELDS: [Field; 3] = [
     Field { name: "page", kind: Kind::Id, required: false, description: "the page; default the open page" },
     Field { name: "on", kind: Kind::Bool, required: false, description: "true shows the source, false the blocks (saving); absent toggles" },
     Field { name: "discard", kind: Kind::Bool, required: false, description: "true shows the blocks without saving the text" },
+];
+
+static TOGGLE_FIELDS: [Field; 2] = [
+    Field { name: "block", kind: Kind::Id, required: false, description: "the toggle; default the one with the caret" },
+    Field { name: "open", kind: Kind::Bool, required: false, description: "true opens, false closes; absent switches" },
 ];
 
 static TRASH_FIELDS: [Field; 1] =
@@ -77,7 +86,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 12] {
+fn specs() -> [CommandSpec; 14] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -98,6 +107,8 @@ fn specs() -> [CommandSpec; 12] {
         CommandSpec { shortcut: Some("Mod+Shift+P"), ..spec(UI_PALETTE, "Command palette", ParamsSchema(&PALETTE_FIELDS)) },
         spec(UI_SOURCE_MODE, "Source mode", ParamsSchema(&SOURCE_MODE_FIELDS)),
         CommandSpec { shortcut: Some("Alt+Enter"), ..spec(UI_LINK_MENU, "Link options", ParamsSchema::NONE) },
+        spec(UI_TOGGLE_BLOCK, "Open or close a toggle", ParamsSchema(&TOGGLE_FIELDS)),
+        CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
         CommandSpec { shortcut: Some("Shift+F6"), ..spec(UI_FOCUS_PREVIOUS, "Focus previous region", ParamsSchema::NONE) },

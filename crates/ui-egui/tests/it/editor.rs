@@ -44,9 +44,13 @@ impl Page {
     }
 
     /// Closes the window and opens the workspace again in a new one.
-    fn reopen(&mut self) {
+    pub(crate) fn reopen(&mut self) {
         self.h.state_mut().run_command("workspace.close", &json!({})).unwrap();
         self.h = window(&self.project, &self.id);
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
     }
 
     /// Types `^` and returns where it landed in block `n` (in characters), then takes it back.
@@ -327,20 +331,20 @@ fn a_block_shows_its_role_and_text_takes_focus_and_escape_leaves_the_editor() {
 
 #[test]
 fn a_raw_block_is_shown_read_only_says_why_and_is_not_edited() {
-    let mut p = Page::new("raw", "text\n\n> quote\n");
+    let mut p = Page::new("raw", "text\n\n<div>\n");
     let b = blocks(&p.h);
-    assert_eq!((b[1].role, b[1].text.as_str(), b[1].editable), (Role::Code, "> quote", false), "{b:?}");
+    assert_eq!((b[1].role, b[1].text.as_str(), b[1].editable), (Role::Code, "<div>", false), "{b:?}");
     let node = p.h.get_by_role(Role::Code);
     assert!(node.accesskit_node().description().is_some_and(|d| d.contains("cannot be edited")), "says why");
     p.click(1);
     p.type_text("x");
-    assert_eq!(p.body(), "text\n\n> quote\n");
+    assert_eq!(p.body(), "text\n\n<div>\n");
     // The arrows step over it, and a line after it can still be written.
     p.click(0);
     p.key(Key::End);
     p.key(Key::ArrowRight);
     p.type_text("after");
-    assert_eq!(p.body(), "text\n\n> quote\n\nafter\n");
+    assert_eq!(p.body(), "text\n\n<div>\n\nafter\n");
 }
 
 #[test]

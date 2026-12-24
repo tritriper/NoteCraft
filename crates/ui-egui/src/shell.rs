@@ -63,11 +63,11 @@ fn titled(icon: Option<&str>, title: &str) -> String {
 }
 
 /// Said of an icon that is not drawn (US-L1-16): the fonts have no glyph for it.
-const NO_EMOJI_FONT: &str = "emoji font not available yet";
+pub(crate) const NO_EMOJI_FONT: &str = "emoji font not available yet";
 
 /// Whether the icon can be drawn without a replacement box. On the web the browser draws what the
 /// installed fonts lack, and egui's check does not count it.
-fn drawable(ctx: &egui::Context, icon: &str) -> bool {
+pub(crate) fn drawable(ctx: &egui::Context, icon: &str) -> bool {
     // A variation selector has no glyph of its own in a font: the shaper takes it with its base.
     let font = egui::FontId::proportional(1.0);
     cfg!(target_arch = "wasm32") || ctx.fonts_mut(|f| icon.chars().all(|c| c == '\u{FE0F}' || f.has_glyph(&font, c)))
