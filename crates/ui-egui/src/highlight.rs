@@ -553,6 +553,23 @@ pub(crate) fn spans(language: Language, code: &str) -> Vec<(Range<usize>, Kind)>
     scan.found
 }
 
+/// What a walk through a program remembers from one token to the next.
+#[derive(Default)]
+struct Walk<'a> {
+    /// The last character that was neither blank nor in a comment: it tells a value from a
+    /// division, a key, a property.
+    last: Option<char>,
+    /// Where the line ends on which an unclosed regular expression was tried.
+    no_regex: usize,
+    /// Braces open (CSS), arrays and inline tables open (TOML, YAML).
+    depth: usize,
+    /// `((` open and here-documents waiting for their lines (shell).
+    sums: usize,
+    heredocs: Vec<&'a str>,
+    /// Whether a value of YAML may start here: only there does a quote open a string.
+    value: bool,
+}
+
 /// The walk through a text. `at` only ever grows, by whole characters.
 struct Scan<'a> {
     code: &'a str,
@@ -694,30 +711,19 @@ impl<'a> Scan<'a> {
 
     /// The languages made of comments, strings, numbers and words.
     fn program(&mut self, language: Language) {
-        use Language as L;
         let table = language.table();
+        let mut walk = Walk { value: true, ..Walk::default() };
         // Whether only blanks precede on this line.
         let mut line_start = true;
-        // The last character that was neither blank nor in a comment: it tells a value from a
-        // division, a key, a property.
-        let mut last: Option<char> = None;
-        // Where the line ends on which an unclosed regular expression was tried.
-        let mut no_regex = 0;
-        // Braces open (CSS), `((` open and here-documents waiting for their lines (shell).
-        let mut depth = 0_usize;
-        let mut sums = 0_usize;
-        let mut heredocs: Vec<&str> = Vec::new();
-        // Whether a value of YAML may start here: only there does a quote open a string.
-        let mut value = true;
         while let Some(c) = self.peek() {
             let from = self.at;
             if c == '\n' {
                 self.bump();
                 line_start = true;
-                value = true;
-                if !heredocs.is_empty() {
-                    self.heredocs(&heredocs);
-                    heredocs.clear();
+                walk.value = true;
+                if !walk.heredocs.is_empty() {
+                    self.heredocs(&walk.heredocs);
+                    walk.heredocs.clear();
                 }
                 continue;
             }
@@ -728,156 +734,185 @@ impl<'a> Scan<'a> {
             let first = line_start;
             line_start = false;
             // A key opens a line of YAML or TOML.
-            if first && (language == L::Yaml || language == L::Toml && depth == 0) && self.key(language) {
-                line_start = language == L::Yaml && self.code.get(from..self.at) == Some("-");
-                last = self.code.get(from..self.at).and_then(|s| s.chars().next_back());
+            if first && (language == Language::Yaml || language == Language::Toml && walk.depth == 0) && self.key(language) {
+                line_start = language == Language::Yaml && self.code.get(from..self.at) == Some("-");
+                walk.last = self.code.get(from..self.at).and_then(|s| s.chars().next_back());
                 continue;
             }
-            let spaced = self.code.get(..from).and_then(|s| s.chars().next_back()).is_none_or(char::is_whitespace);
-            // `#` opens a comment in YAML and the shell only at the start of a word.
-            let inside_word = match language {
-                L::Yaml => !spaced,
-                L::Shell => !spaced && !matches!(last, Some(';' | '(' | '&' | '|')),
-                _ => false,
-            };
-            // In JavaScript, `\/*` and `\//` belong to a regular expression that was not told apart.
-            let inside_word = inside_word || matches!(language, L::JavaScript | L::TypeScript) && last == Some('\\');
-            if !inside_word && table.line.iter().any(|m| self.next_is(m)) {
-                self.line();
-                self.mark(from, Kind::Comment);
+            if self.comment_here(language, walk.last) {
                 continue;
             }
-            if let Some((open, close)) = table.block
-                && !inside_word
-                && self.next_is(open)
-            {
-                self.comment(open, close, table.nested);
-                continue;
-            }
-            let starts_value = std::mem::take(&mut value);
-            if language == L::Shell && c == '$' {
-                // `$$` is a name; `$'…'` is a string with escapes.
-                if self.next_is("$$") {
-                    self.skip("$$");
-                    last = Some('0');
-                    continue;
-                }
-                if self.next_is("$'") {
-                    self.skip("$'");
-                    self.string(&quote("'", true, true));
-                    self.mark(from, Kind::Text);
-                    last = Some('"');
-                    continue;
-                }
-            }
-            // A quote in a plain YAML value is a letter of it.
-            let letter = language == L::Yaml && !starts_value;
-            if !letter && let Some(q) = table.quotes.iter().find(|q| self.next_is(q.mark)) {
-                self.skip(q.mark);
-                if language == L::Yaml {
-                    self.string_or_line(q);
-                } else {
-                    self.string(q);
-                }
-                let is_key = language == L::Json && self.code.get(self.at..).is_some_and(|r| r.trim_start().starts_with(':'));
-                self.mark(from, if is_key { Kind::Key } else { Kind::Text });
-                last = Some('"');
-                continue;
-            }
-            if language == L::Rust && c == '\'' {
-                self.character();
-                last = Some('\'');
+            let starts_value = std::mem::take(&mut walk.value);
+            if self.string_here(language, c, starts_value, &mut walk.last) {
                 continue;
             }
             let joins = table.word.contains(&c) && !self.rest().chars().nth(1).is_some_and(|d| d.is_ascii_digit() || d == '.');
             if c.is_alphabetic() || c == '_' || joins {
-                last = Some(self.word(language, from, first, last, depth));
+                walk.last = Some(self.word(language, from, first, walk.last, walk.depth));
                 continue;
             }
             // A number, not one stuck in a word such as `-1` in CSS.
-            let fraction = c == '.' && last != Some('.') && self.rest().chars().nth(1).is_some_and(|d| d.is_ascii_digit());
+            let fraction = c == '.' && walk.last != Some('.') && self.rest().chars().nth(1).is_some_and(|d| d.is_ascii_digit());
             if table.numbers && (c.is_ascii_digit() || fraction) {
                 self.number();
                 self.mark(from, Kind::Number);
-                last = Some('0');
+                walk.last = Some('0');
                 continue;
             }
-            match (language, c) {
-                // Not after `<` nor before `>`: those are the tags of JSX.
-                (L::JavaScript | L::TypeScript, '/')
-                    if from >= no_regex && !self.next_is("/>") && last.is_none_or(|p| "(,=:[!&|?{};+-*%>~^".contains(p)) =>
-                {
-                    if !self.regex() {
-                        no_regex = from + self.code.get(from..).map_or(0, |r| r.find('\n').unwrap_or(r.len()));
-                    }
-                    last = Some('/');
-                    continue;
-                }
-                (L::C | L::Cpp, '#') if first => {
-                    self.bump();
-                    self.take_while(|c| c == ' ' || c == '\t');
-                    self.take_while(|c| c.is_ascii_alphabetic());
-                    self.mark(from, Kind::Keyword);
-                    last = Some('#');
-                    continue;
-                }
-                (L::Css, '@') => {
-                    self.bump();
-                    self.take_while(|c| c.is_ascii_alphabetic() || c == '-');
-                    self.mark(from, Kind::Keyword);
-                    last = Some('@');
-                    continue;
-                }
-                (L::Css, '#') if depth > 0 && !matches!(last, Some('{' | ';' | '}')) && self.hex_colour() => {
-                    self.bump();
-                    self.take_while(|c| c.is_ascii_alphanumeric());
-                    self.mark(from, Kind::Number);
-                    last = Some('0');
-                    continue;
-                }
-                (L::Css, '{') => depth = depth.saturating_add(1),
-                (L::Css, '}') => depth = depth.saturating_sub(1),
-                // The lines of a TOML array are no tables and hold no keys.
-                (L::Toml, '[' | '{') => depth = depth.saturating_add(1),
-                (L::Toml, ']' | '}') => depth = depth.saturating_sub(1),
-                (L::Yaml, '[' | '{') if starts_value || depth > 0 => {
-                    depth = depth.saturating_add(1);
-                    value = true;
-                }
-                (L::Yaml, ']' | '}') => depth = depth.saturating_sub(1),
-                (L::Yaml, ',') => value = depth > 0,
-                (L::Yaml, ':') => value = depth > 0 || self.rest().chars().nth(1).is_none_or(char::is_whitespace),
-                // A tag or an anchor before the value.
-                (L::Yaml, '&' | '!') if starts_value => {
-                    self.take_while(|c| !c.is_whitespace() && !matches!(c, ',' | '[' | ']' | '{' | '}'));
-                    value = true;
-                    continue;
-                }
-                // `\'` and the like outside quotes open nothing.
-                (L::Shell, '\\') => {
-                    self.bump();
-                    self.bump();
-                    last = Some('\\');
-                    continue;
-                }
-                (L::Shell, '(') if self.next_is("((") => sums = sums.saturating_add(1),
-                (L::Shell, ')') if self.next_is("))") => sums = sums.saturating_sub(1),
-                (L::Shell, '<') if self.next_is("<<") => {
-                    if let Some(end) = self.heredoc()
-                        && sums == 0
-                        && self.unclosed.len() < HEREDOCS_LOST
-                        && !self.unclosed.contains(&end)
-                    {
-                        heredocs.push(end);
-                    }
-                    last = Some('<');
-                    continue;
-                }
-                _ => {}
-            }
-            self.bump();
-            last = Some(c);
+            self.sign(language, c, first, starts_value, &mut walk);
         }
+    }
+
+    /// Walks the comment that is next, if one is.
+    fn comment_here(&mut self, language: Language, last: Option<char>) -> bool {
+        let table = language.table();
+        let from = self.at;
+        let spaced = self.code.get(..from).and_then(|s| s.chars().next_back()).is_none_or(char::is_whitespace);
+        let not_here = match language {
+            // `#` opens a comment in YAML and the shell only at the start of a word.
+            Language::Yaml => !spaced,
+            Language::Shell => !spaced && !matches!(last, Some(';' | '(' | '&' | '|')),
+            // `\/*` and `\//` belong to a regular expression that was not told apart.
+            Language::JavaScript | Language::TypeScript => last == Some('\\'),
+            _ => false,
+        };
+        if not_here {
+            return false;
+        }
+        if table.line.iter().any(|m| self.next_is(m)) {
+            self.line();
+            self.mark(from, Kind::Comment);
+            return true;
+        }
+        if let Some((open, close)) = table.block
+            && self.next_is(open)
+        {
+            self.comment(open, close, table.nested);
+            return true;
+        }
+        false
+    }
+
+    /// Walks the string or character that is next, if one is.
+    fn string_here(&mut self, language: Language, c: char, starts_value: bool, last: &mut Option<char>) -> bool {
+        let from = self.at;
+        if language == Language::Shell && c == '$' {
+            // `$$` is a name; `$'…'` is a string with escapes.
+            if self.next_is("$$") {
+                self.skip("$$");
+                *last = Some('0');
+                return true;
+            }
+            if self.next_is("$'") {
+                self.skip("$'");
+                self.string(&quote("'", true, true));
+                self.mark(from, Kind::Text);
+                *last = Some('"');
+                return true;
+            }
+        }
+        // A quote in a plain YAML value is a letter of it.
+        let letter = language == Language::Yaml && !starts_value;
+        if !letter && let Some(q) = language.table().quotes.iter().find(|q| self.next_is(q.mark)) {
+            self.skip(q.mark);
+            if language == Language::Yaml {
+                self.string_or_line(q);
+            } else {
+                self.string(q);
+            }
+            let is_key = language == Language::Json && self.code.get(self.at..).is_some_and(|r| r.trim_start().starts_with(':'));
+            self.mark(from, if is_key { Kind::Key } else { Kind::Text });
+            *last = Some('"');
+            return true;
+        }
+        if language == Language::Rust && c == '\'' {
+            self.character();
+            *last = Some('\'');
+            return true;
+        }
+        false
+    }
+
+    /// Walks what is neither blank, comment, string, word nor number: the sign that is next, and
+    /// what it opens.
+    fn sign(&mut self, language: Language, c: char, first: bool, starts_value: bool, walk: &mut Walk<'a>) {
+        use Language as L;
+        let from = self.at;
+        match (language, c) {
+            // Not after `<` nor before `>`: those are the tags of JSX.
+            (L::JavaScript | L::TypeScript, '/')
+                if from >= walk.no_regex && !self.next_is("/>") && walk.last.is_none_or(|p| "(,=:[!&|?{};+-*%>~^".contains(p)) =>
+            {
+                if !self.regex() {
+                    walk.no_regex = from + self.code.get(from..).map_or(0, |r| r.find('\n').unwrap_or(r.len()));
+                }
+                walk.last = Some('/');
+                return;
+            }
+            (L::C | L::Cpp, '#') if first => {
+                self.bump();
+                self.take_while(|c| c == ' ' || c == '\t');
+                self.take_while(|c| c.is_ascii_alphabetic());
+                self.mark(from, Kind::Keyword);
+                walk.last = Some('#');
+                return;
+            }
+            (L::Css, '@') => {
+                self.bump();
+                self.take_while(|c| c.is_ascii_alphabetic() || c == '-');
+                self.mark(from, Kind::Keyword);
+                walk.last = Some('@');
+                return;
+            }
+            (L::Css, '#') if walk.depth > 0 && !matches!(walk.last, Some('{' | ';' | '}')) && self.hex_colour() => {
+                self.bump();
+                self.take_while(|c| c.is_ascii_alphanumeric());
+                self.mark(from, Kind::Number);
+                walk.last = Some('0');
+                return;
+            }
+            (L::Css, '{') => walk.depth = walk.depth.saturating_add(1),
+            (L::Css, '}') => walk.depth = walk.depth.saturating_sub(1),
+            // The lines of a TOML array are no tables and hold no keys.
+            (L::Toml, '[' | '{') => walk.depth = walk.depth.saturating_add(1),
+            (L::Toml, ']' | '}') => walk.depth = walk.depth.saturating_sub(1),
+            (L::Yaml, '[' | '{') if starts_value || walk.depth > 0 => {
+                walk.depth = walk.depth.saturating_add(1);
+                walk.value = true;
+            }
+            (L::Yaml, ']' | '}') => walk.depth = walk.depth.saturating_sub(1),
+            (L::Yaml, ',') => walk.value = walk.depth > 0,
+            (L::Yaml, ':') => walk.value = walk.depth > 0 || self.rest().chars().nth(1).is_none_or(char::is_whitespace),
+            // A tag or an anchor before the value.
+            (L::Yaml, '&' | '!') if starts_value => {
+                self.take_while(|c| !c.is_whitespace() && !matches!(c, ',' | '[' | ']' | '{' | '}'));
+                walk.value = true;
+                return;
+            }
+            // `\'` and the like outside quotes open nothing.
+            (L::Shell, '\\') => {
+                self.bump();
+                self.bump();
+                walk.last = Some('\\');
+                return;
+            }
+            (L::Shell, '(') if self.next_is("((") => walk.sums = walk.sums.saturating_add(1),
+            (L::Shell, ')') if self.next_is("))") => walk.sums = walk.sums.saturating_sub(1),
+            (L::Shell, '<') if self.next_is("<<") => {
+                if let Some(end) = self.heredoc()
+                    && walk.sums == 0
+                    && self.unclosed.len() < HEREDOCS_LOST
+                    && !self.unclosed.contains(&end)
+                {
+                    walk.heredocs.push(end);
+                }
+                walk.last = Some('<');
+                return;
+            }
+            _ => {}
+        }
+        self.bump();
+        walk.last = Some(c);
     }
 
     /// A word: a keyword, the prefix of a string, or a name. Returns its last character.
