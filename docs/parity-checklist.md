@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 27 of 143.
+Covered: 28 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,7 +31,7 @@ Covered: 27 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (21 of 48 covered)
+## L1 — Pages (22 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
@@ -80,7 +80,7 @@ Covered: 27 of 143.
 - [ ] F-UI-13 — Light, dark and high-contrast themes (all, UI)
 - [ ] F-UI-14 — Welcome screen, empty states, sample workspace (all)
 - [ ] F-AG-10 — MCP notifications and control-channel events (all)
-- [ ] F-PG-11 — Rename a page's file to match its title (P)
+- [x] F-PG-11 — Rename a page's file to match its title (P)
 
 ## L2 — Databases (0 of 34 covered)
 

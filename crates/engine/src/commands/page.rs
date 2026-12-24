@@ -14,7 +14,7 @@ use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
-use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, scan};
+use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, case_folded, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -155,11 +155,6 @@ pub(super) fn file_bytes(ctx: &Ctx<'_>, page: &Page) -> Result<Option<Vec<u8>>, 
     ctx.read(&page.path)
 }
 
-/// A name as a case-insensitive file system compares it.
-fn case_folded(name: &str) -> String {
-    name.to_uppercase().to_lowercase()
-}
-
 /// The names in `folder`, case folded.
 pub(super) fn folded_names(ctx: &Ctx<'_>, folder: &str) -> Result<HashSet<String>, CmdError> {
     Ok(ctx.list(folder)?.iter().map(|e| case_folded(&e.name)).collect())
@@ -167,7 +162,7 @@ pub(super) fn folded_names(ctx: &Ctx<'_>, folder: &str) -> Result<HashSet<String
 
 /// Why the file of a folder without its page can never be written; `None` for every other page.
 /// `names` are the [`folded_names`] of the page's folder.
-pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
+pub(super) fn barred(ctx: &Ctx<'_>, page: &Page, names: &HashSet<String>) -> Option<CmdError> {
     if page.adopted != Some(Adopted::Folder) {
         return None;
     }
@@ -175,8 +170,10 @@ pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
     let error = if name == DB_FILE {
         CmdError::new(ErrorCode::Unsupported, "a folder named `database` cannot become a page: its file would mark a database")
             .with_detail("reason", "reserved_name")
-    } else if names.contains(&name) {
-        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another case; nothing was written", page.path))
+    } else if names.contains(&name) || !matches!(ctx.peek(&page.path, 1), Ok(None)) {
+        // The names can differ in more than case: a file system that ignores how an accent is
+        // coded opens another file under this path.
+        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another spelling; nothing was written", page.path))
             .with_detail("reason", "exists")
     } else {
         return None;
@@ -238,7 +235,7 @@ pub(super) fn unreadable(page: &Page) -> CmdError {
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
     if kind == Adopted::Folder
-        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+        && let Some(error) = barred(ctx, page, &folded_names(ctx, page.folder())?)
     {
         return Err(error);
     }
@@ -326,10 +323,10 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         Some(af) => {
             // Exactly after the one named, as `page.move` places (file-format §4.3).
             let names = folded_names(ctx, &dir)?;
-            if let Some(error) = barred(af, &names) {
+            if let Some(error) = barred(ctx, af, &names) {
                 return Err(error);
             }
-            siblings = tree.shown_in(&dir).into_iter().filter(|s| barred(s, &names).is_none()).collect();
+            siblings = tree.shown_in(&dir).into_iter().filter(|s| barred(ctx, s, &names).is_none()).collect();
             let at = siblings.iter().position(|s| s.path == af.path).map(|i| i + 1).ok_or_else(CmdError::internal)?;
             let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
             let placed = order::place(&keys, at).ok_or_else(unsupported_order)?;
@@ -482,7 +479,7 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .with_detail("line", marker_line(new) as u64));
     }
     if page.adopted == Some(Adopted::Folder)
-        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+        && let Some(error) = barred(ctx, page, &folded_names(ctx, page.folder())?)
     {
         return Err(error);
     }

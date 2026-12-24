@@ -32,6 +32,13 @@ pub(crate) fn strip_md(name: &str) -> Option<&str> {
     ext.eq_ignore_ascii_case(".md").then_some(stem)
 }
 
+/// A name or path as a file system that ignores case may compare it: two that fold alike can be
+/// one file. Lower, upper, lower covers what full case folding makes of `ß` and `ẞ` (`ss`), `ſ`
+/// (`s`) and ligatures such as `ﬁ`; `to_lowercase` alone does not.
+pub(crate) fn case_folded(name: &str) -> String {
+    name.to_lowercase().to_uppercase().to_lowercase()
+}
+
 /// A path the store refuses to open for the names in it (a colon, a Windows device name, a
 /// trailing dot): foreign folders and files can carry one.
 pub(crate) fn unnameable(path: &str) -> bool {

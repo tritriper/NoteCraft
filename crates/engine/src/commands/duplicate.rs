@@ -149,7 +149,7 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // Right after the original among its siblings.
     // A folder that can never have a file has no key to change: it does not stand in the way.
     let names = folded_names(ctx, page.folder())?;
-    let siblings: Vec<&Page> = tree.shown_in(page.folder()).into_iter().filter(|s| s.path == page.path || barred(s, &names).is_none()).collect();
+    let siblings: Vec<&Page> = tree.shown_in(page.folder()).into_iter().filter(|s| s.path == page.path || barred(ctx, s, &names).is_none()).collect();
     let at = siblings.iter().position(|s| s.path == page.path).map_or(siblings.len(), |i| i + 1);
     let keys: Vec<Option<&str>> = siblings.iter().map(|s| s.key()).collect();
     let placed = order::place(&keys, at).ok_or_else(unsupported_order)?;

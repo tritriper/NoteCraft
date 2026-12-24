@@ -4,6 +4,7 @@ mod control;
 mod editor;
 mod lists;
 mod parity;
+mod rename_file;
 mod screenshot;
 mod shell;
 mod shell_control;
