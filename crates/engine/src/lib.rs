@@ -39,6 +39,7 @@ pub use history::{HistoryEntry, UNDO_LIMIT};
 pub use lock::{LOCK_WAIT, Process};
 pub use notecraft_search::fold;
 pub use notecraft_store::{ACTOR_NAME_MAX, Actor, ActorKind};
+pub use pages::front_matter_problem;
 pub use registry::{CommandInfo, CommandSpec, Handler, Lifecycle, Registry};
 pub use roots::Roots;
 pub use schema::{Field, Kind, ParamsSchema};
