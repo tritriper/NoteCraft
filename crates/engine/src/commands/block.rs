@@ -20,6 +20,7 @@ use std::ops::Range;
 use super::tree::FILE_MAX;
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::section::{HEADING_MAX, find, sections};
+use crate::address::refused_scheme;
 use crate::blocks::{Armed, PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::emoji;
@@ -1574,20 +1575,18 @@ fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 }
 
 /// `url` as it is written as a link destination: white space, angle brackets, backslashes and
-/// unbalanced parentheses percent-encoded. Schemes that run something are refused.
+/// unbalanced parentheses percent-encoded. The schemes SPEC §5.1.5 refuses to write are refused.
 fn destination(url: &str) -> Result<String, CmdError> {
     let url = url.trim();
     if url.is_empty() {
         return Err(invalid("url", "give a url, or null to remove the link"));
     }
+    // A `file:` address may be written; it never opens.
+    if refused_scheme(url).is_some_and(|s| s != "file") {
+        return Err(invalid("url", "links of this scheme are not allowed").with_detail("reason", "scheme"));
+    }
     if url.chars().any(char::is_control) {
         return Err(invalid("url", "a url has no control characters or line breaks"));
-    }
-    if let Some((scheme, _)) = url.split_once(':') {
-        let scheme: String = scheme.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
-        if matches!(scheme.as_str(), "javascript" | "vbscript" | "data") {
-            return Err(invalid("url", "links of this scheme are not allowed").with_detail("reason", "scheme"));
-        }
     }
     let mut depth = Some(0usize);
     for c in url.chars() {

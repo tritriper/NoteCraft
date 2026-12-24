@@ -8,6 +8,7 @@
 //! commands open, create and close the session's workspace on disk (ADR 0005).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod address;
 mod adopted;
 mod blocks;
 pub mod catalog;
@@ -32,6 +33,7 @@ mod search;
 mod session;
 mod workspace;
 
+pub use address::{Address, address};
 pub use adopted::adopted_id;
 pub use blocks::{Selection, cluster_end, cluster_start};
 pub use commands::link::LinkTarget;

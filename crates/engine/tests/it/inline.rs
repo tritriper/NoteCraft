@@ -380,3 +380,16 @@ fn a_space_keeps_the_mark_armed_for_the_word_after_it() {
     type_text(&mut w, "b");
     assert!(w.body().contains("`b`"), "{}", w.body());
 }
+
+#[test]
+fn set_link_refuses_the_schemes_that_run_something_and_writes_a_file_address() {
+    let mut w = W::new("word\n");
+    w.select_text(0, "word");
+    for url in ["javascript:alert(1)", "VBScript:x", "data:text/html,x", "&#106;avascript:x", "%6Aavascript:x", " java\tscript:x"] {
+        let e = w.run("text.setLink", json!({ "url": url })).unwrap_err();
+        assert_eq!(e.details["reason"], "scheme", "{url} {e}");
+    }
+    assert_eq!(w.body(), "word\n");
+    w.link(json!("file:///tmp/x"));
+    assert_eq!(w.body(), "[word](file:///tmp/x)\n");
+}
