@@ -393,9 +393,9 @@ mod tests {
         let registry = Registry::builtin();
         assert!(registry.get("page.move").is_some());
         assert!(covered(&registry).contains(&("F-PG-04", true)));
-        assert!(registry.get("block.insert").is_some());
-        assert!(covered(&registry).contains(&("F-BL-05", false)), "block.insert does not make quotes yet");
-        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-BL-05" && !c.covered));
+        assert!(registry.get("block.setProps").is_some());
+        assert!(covered(&registry).contains(&("F-BL-07", false)), "code is not highlighted yet");
+        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-BL-07" && !c.covered));
     }
 
     #[test]

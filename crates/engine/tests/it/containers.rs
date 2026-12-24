@@ -592,3 +592,80 @@ fn every_command_on_every_block_of_a_nested_page_keeps_the_texts() {
     }
     assert!(refused.is_empty(), "{} refusals:\n{}", refused.len(), refused.join("\n"));
 }
+
+/// Text that looks like markup stays text in every kind of block: it is held as typed, or the
+/// command says why it cannot be, and nothing else changes.
+#[test]
+fn text_that_looks_like_markup_stays_the_text_of_its_block() {
+    let texts = [
+        "[!NOTE]",
+        "[!tip] 💡",
+        "\\[!NOTE]",
+        "- a",
+        "* * *",
+        "# a",
+        "> a",
+        "```",
+        "~~~",
+        "---",
+        "===",
+        "___",
+        "<details>",
+        "</details>",
+        "</summary>",
+        "<summary>x</summary>",
+        "<!-- c",
+        "<b>",
+        "a < b & c",
+        "&amp;",
+        "&lt;",
+        "&nbsp;",
+        " lead",
+        "trail ",
+        "\\",
+        "1. a",
+        "|a|",
+        "[x]: /y",
+        "[ ] a",
+        "`",
+        "**",
+        "![x](y)",
+        "a  ",
+        "+",
+        "2)",
+    ];
+    let body = "> q\n>\n> p\n\n> [!TIP]\n> c\n\n<details>\n<summary>t</summary>\n\nin\n\n- li\n\n  under\n\n</details>\n\ntail\n";
+    let mut wrong = Vec::new();
+    let mut w = W::new(body);
+    let blocks = w.blocks().len();
+    for n in 0..blocks {
+        for text in texts {
+            let block = w.id(n);
+            let before = w.model();
+            match w.run("block.setText", json!({ "block": block, "markdown": text })) {
+                Err(e) => {
+                    assert_eq!(w.body(), body);
+                    wrong.push(format!("{n} {} {text:?}: {e}", before[n]["type"]));
+                }
+                Ok(_) => {
+                    if w.body() == body {
+                        continue;
+                    }
+                    let mut want = before.clone();
+                    want[n]["markdown"] = json!(text);
+                    want[n]["shape"] = json!(format!(
+                        "{}:{}:{text}",
+                        want[n]["type"].as_str().unwrap(),
+                        want[n]["shape"].as_str().unwrap().split(':').nth(1).unwrap()
+                    ));
+                    w.reopen();
+                    assert_eq!(w.model(), want, "{n} {text:?}: {:?}", w.body());
+                    std::fs::write(w.ws.join(&w.path), format!("{}{body}", w.head)).unwrap();
+                }
+            }
+        }
+    }
+    // Only an image line has a form of its own that is not text.
+    wrong.retain(|w| !w.contains("\"![x](y)\""));
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -175,7 +175,8 @@ impl NotecraftApp {
         let Some((id, kind, info)) = here else { return };
         let Some(mut menu) = self.editor.block_menu.take_if(|m| m.block == id) else { return };
         let in_text = ui.memory(|m| m.focused()).is_some_and(|f| f == crate::shell::page_id() || self.is_block_widget(f));
-        if !menu.new && in_text {
+        // A capture of the window (`ui.screenshot`) has a focus of its own and must not close it.
+        if !self.preview && !menu.new && in_text {
             return;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
