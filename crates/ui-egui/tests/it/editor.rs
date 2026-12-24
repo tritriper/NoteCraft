@@ -11,12 +11,9 @@ use serde_json::json;
 
 use crate::shell::{Scratch, harness_sized, open, press, registry, workspace};
 
-/// Heading 1 to 3 (SPEC §5.1.4): `Cmd+Alt+digit` on macOS, `Ctrl+Shift+digit` elsewhere.
-const HEADING: Modifiers = if cfg!(target_os = "macos") {
-    Modifiers { command: true, alt: true, ..Modifiers::NONE }
-} else {
-    Modifiers { command: true, shift: true, ..Modifiers::NONE }
-};
+/// Heading 1 to 3 (SPEC §5.1.4), `Ctrl+Shift+digit`: the test window says it runs on Linux on every
+/// machine. `headings_are_on_the_digit_keys_of_each_platform_whatever_the_layout` tests macOS.
+const HEADING: Modifiers = Modifiers { command: true, shift: true, ..Modifiers::NONE };
 
 type H = Harness<'static, NotecraftApp>;
 
