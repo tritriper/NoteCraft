@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use egui::accesskit::Role;
 use egui::text::CCursor;
-use egui::{Galley, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
-use notecraft_engine::{Actor, IndexStatus, LinkTarget};
-use notecraft_md::{in_code, inline_links, runs_in};
+use egui::{Galley, Id, Key, Modifiers, OpenUrl, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
+use notecraft_engine::{Actor, Address, IndexStatus, LinkTarget, address};
+use notecraft_md::{autolinks_in, in_code, inline_links, runs_in};
 use serde_json::{Value, json};
 
 use crate::app::{Body, NotecraftApp, View, tr};
@@ -61,11 +61,12 @@ pub(crate) struct Span {
 
 /// The links of a block's text, in order, read in one pass however many there are.
 pub(crate) fn spans(text: &str, defs: &str) -> Vec<Span> {
-    if !text.contains(']') {
+    if !text.contains([']', '<']) {
         return Vec::new();
     }
-    let mut links = inline_links(text, defs);
-    links.sort_by_key(|(whole, _)| whole.start);
+    let mut links: Vec<(Range<usize>, String, bool)> = inline_links(text, defs).into_iter().map(|(whole, link)| (whole, link.dest, false)).collect();
+    links.extend(autolinks_in(text, defs).into_iter().map(|(whole, dest)| (whole, dest, true)));
+    links.sort_by_key(|(whole, ..)| whole.start);
     let runs = runs_in(text, defs);
     let mut words = runs.iter().filter(|r| r.link && !r.markup).peekable();
     // Byte positions are turned into character positions going forward only.
@@ -76,19 +77,23 @@ pub(crate) fn spans(text: &str, defs: &str) -> Vec<Span> {
         chars
     };
     let mut out = Vec::with_capacity(links.len());
-    for (whole, link) in links {
+    for (whole, dest, auto) in links {
         while words.next_if(|r| r.range.start < whole.start).is_some() {}
         let mut found: Option<Range<usize>> = None;
         while let Some(run) = words.next_if(|r| r.range.end <= whole.end) {
             found = Some(found.map_or(run.range.clone(), |f| f.start..run.range.end));
         }
-        let Some(found) = found else { continue };
+        let Some(mut found) = found else { continue };
+        if auto {
+            // The words of an autolink are what stands between its brackets.
+            found = whole.start + 1..whole.end.saturating_sub(1).max(whole.start + 1);
+        }
         let start = chars_to(whole.start);
         let from = chars_to(found.start);
         let to = chars_to(found.end);
         let end = chars_to(whole.end);
         let said = text.get(found).unwrap_or("").to_owned();
-        out.push(Span { words: from..to, whole: start..end, said, dest: link.dest });
+        out.push(Span { words: from..to, whole: start..end, said, dest });
     }
     out
 }
@@ -149,6 +154,52 @@ pub(crate) enum LinkAct {
     /// A click that extends the selection.
     Extend(usize, CCursor),
     OpenPage(String),
+}
+
+const INVALID: &str = "This address cannot be opened: it is not a well-formed address.";
+
+/// Where following a link leads.
+#[derive(Debug, Clone)]
+enum Aim {
+    Page {
+        id: String,
+        title: String,
+    },
+    Trashed,
+    Broken,
+    /// A file of the workspace that is not a page.
+    File,
+    /// An address that opens on a click.
+    Web(String),
+    /// An address of another scheme: asked first.
+    Ask(String),
+    Never,
+    /// An address that does not parse.
+    Invalid,
+}
+
+/// `text` with the characters that would hide or reorder what it says written as their numbers.
+fn visible(text: &str) -> String {
+    let hides = |c: char| c.is_control() || matches!(c, '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hides(c) {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The question asked before an address of another scheme opens.
+#[derive(Debug)]
+pub(crate) struct Ask {
+    block: String,
+    url: String,
+    /// The block's text when it was asked.
+    text: String,
+    new: bool,
 }
 
 /// Why a link does not lead to a page to read.
@@ -226,6 +277,24 @@ pub(crate) fn picker_id() -> Id {
 }
 
 impl NotecraftApp {
+    /// Where the link to `dest` leads; none: nothing to follow (a heading, a path that names
+    /// nothing), or not yet known.
+    fn aim(&self, dest: &str) -> Option<Aim> {
+        match address(dest) {
+            Address::Open(url) => Some(Aim::Web(url)),
+            Address::Ask(url) => Some(Aim::Ask(url)),
+            Address::Never => Some(Aim::Never),
+            Address::Invalid => Some(Aim::Invalid),
+            Address::Local => match self.links.target(dest)? {
+                LinkTarget::Page { trashed: true, .. } => Some(Aim::Trashed),
+                LinkTarget::Page { id, title, .. } => Some(Aim::Page { id: id.clone(), title: title.clone() }),
+                LinkTarget::Broken => Some(Aim::Broken),
+                LinkTarget::File => Some(Aim::File),
+                LinkTarget::Other => None,
+            },
+        }
+    }
+
     /// Reads what the open page's links point at and who links to it, when either may differ.
     pub(crate) fn sync_links(&mut self) {
         let Some(page) = self.page.as_ref() else { return };
@@ -253,8 +322,8 @@ impl NotecraftApp {
         }
         dests.sort();
         dests.dedup();
-        // Only a link to a Markdown file can name a page.
-        dests.retain(|d| d.to_ascii_lowercase().contains(".md"));
+        // An address is judged on its own; only a path can name a page or a file.
+        dests.retain(|d| address(d) == Address::Local);
         self.links.text_changed = false;
         if turned || self.links.stale {
             self.links.targets.clear();
@@ -300,11 +369,16 @@ impl NotecraftApp {
         // Without a caret (a read-only workspace) the links themselves take the keyboard's focus.
         let sense = if self.can_edit() { Sense::CLICK } else { Sense::CLICK | Sense::FOCUSABLE };
         for (k, (span, rects)) in spans.iter().zip(rects(galley, &spans)).enumerate() {
-            let (why, state) = match self.links.target(&span.dest) {
-                Some(LinkTarget::Page { trashed: false, title, .. }) => (format!("{}: {title}", tr("Opens the page")), None),
-                Some(LinkTarget::Page { trashed: true, .. }) => (tr("In trash").to_owned(), Some(Gone::Trashed)),
-                Some(LinkTarget::Broken) => (tr("Linked page not found").to_owned(), Some(Gone::Broken)),
-                _ => continue,
+            let (why, state) = match self.aim(&span.dest) {
+                Some(Aim::Page { title, .. }) => (format!("{}: {title}", tr("Opens the page")), None),
+                Some(Aim::Trashed) => (tr("In trash").to_owned(), Some(Gone::Trashed)),
+                Some(Aim::Broken) => (tr("Linked page not found").to_owned(), Some(Gone::Broken)),
+                Some(Aim::File) => (tr("A file of the workspace").to_owned(), None),
+                Some(Aim::Web(url)) => (format!("{}: {}", tr("Opens the address"), visible(&url)), None),
+                Some(Aim::Ask(url)) => (format!("{}: {}", tr("Asks before opening"), visible(&url)), None),
+                Some(Aim::Never) => (tr("This address is never opened.").to_owned(), None),
+                Some(Aim::Invalid) => (tr(INVALID).to_owned(), None),
+                None => continue,
             };
             for (i, rect) in rects.into_iter().enumerate() {
                 let rect = rect.translate(origin.to_vec2());
@@ -373,16 +447,71 @@ impl NotecraftApp {
         }
     }
 
-    pub(crate) fn follow(&mut self, n: usize, span: &Span) {
-        match self.links.target(&span.dest).cloned() {
-            Some(LinkTarget::Page { id, trashed: false, .. }) => {
+    pub(crate) fn follow(&mut self, ctx: &egui::Context, n: usize, span: &Span) {
+        match self.aim(&span.dest) {
+            Some(Aim::Page { id, .. }) => {
                 let _ = self.run_command(UI_OPEN_PAGE, &json!({ "page": id }));
             }
-            Some(LinkTarget::Page { trashed: true, .. }) => {
+            Some(Aim::Trashed) => {
                 let _ = self.run_command(UI_TRASH, &json!({}));
             }
-            Some(LinkTarget::Broken) => self.open_menu(n, span),
-            _ => {}
+            Some(Aim::Broken) => self.open_menu(n, span),
+            Some(Aim::File) => self.status = tr("Opening a file from a link is not available yet.").to_owned(),
+            Some(Aim::Web(url)) => self.hand_over(ctx, url),
+            Some(Aim::Ask(url)) => {
+                let Some((block, text)) = self.block_id(n).zip(self.block_text(n)) else { return };
+                self.editor.close_panels();
+                self.editor.ask = Some(Ask { block, url, text, new: true });
+                ctx.request_repaint();
+            }
+            Some(Aim::Never) => self.status = tr("This address is never opened.").to_owned(),
+            Some(Aim::Invalid) => self.status = tr(INVALID).to_owned(),
+            None => {}
+        }
+    }
+
+    /// Asks the system to open `url`, an address the engine parsed. Whether anything opens cannot
+    /// be known, so what was asked for is said.
+    fn hand_over(&mut self, ctx: &egui::Context, url: String) {
+        let said = tr("Asked the system to open this address; if nothing opens, copy it from the link menu");
+        self.status = format!("{said}: {}", visible(&url));
+        ctx.open_url(OpenUrl::new_tab(url));
+    }
+
+    /// The question before an address of another scheme opens, under its block: the whole address,
+    /// Cancel first.
+    pub(crate) fn ask_ui(&mut self, ui: &mut Ui, n: usize) {
+        let here = self.block_id(n);
+        let Some(mut ask) = self.editor.ask.take_if(|a| Some(&a.block) == here.as_ref()) else { return };
+        if (!ask.new && self.focus_left(ui)) || self.block_text(n).as_deref() != Some(ask.text.as_str()) {
+            return;
+        }
+        let escape = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let said = ui.label(tr("Open this address?"));
+        ui.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
+        ui.add(egui::Label::new(visible(&ask.url)).wrap());
+        let (mut open, mut cancel) = (false, escape);
+        ui.horizontal_wrapped(|ui| {
+            let resp = ui.button(tr("Cancel"));
+            if ask.new {
+                resp.request_focus();
+                resp.scroll_to_me(None);
+            }
+            cancel |= resp.clicked();
+            open = ui.button(tr("Open address")).clicked();
+        });
+        if ask.new {
+            ask.new = false;
+            ui.ctx().request_repaint();
+        }
+        if open {
+            self.hand_over(ui.ctx(), ask.url.clone());
+        }
+        if open || cancel {
+            self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
+        } else {
+            self.editor.ask = Some(ask);
         }
     }
 
@@ -427,11 +556,14 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
             return;
         }
-        let target = self.links.target(&menu.dest).cloned();
+        let aim = self.aim(&menu.dest);
         let editable = self.can_edit();
-        let (mut open, mut repoint, mut remove) = (false, false, false);
-        if target == Some(LinkTarget::Broken) {
-            ui.label(tr("Linked page not found"));
+        let (mut open, mut edit, mut copy, mut repoint, mut remove) = (false, false, false, false, false);
+        match aim {
+            Some(Aim::Broken) => drop(ui.label(tr("Linked page not found"))),
+            Some(Aim::Never) => drop(ui.label(tr("This address is never opened."))),
+            Some(Aim::Invalid) => drop(ui.label(tr(INVALID))),
+            _ => {}
         }
         ui.horizontal_wrapped(|ui| {
             let mut first = menu.new;
@@ -444,11 +576,16 @@ impl NotecraftApp {
                 }
                 resp.clicked()
             };
-            match &target {
-                Some(LinkTarget::Page { trashed: false, .. }) => open = button(ui, "Open page"),
-                Some(LinkTarget::Page { trashed: true, .. }) => open = button(ui, "Open trash"),
+            match &aim {
+                Some(Aim::Page { .. }) => open = button(ui, "Open page"),
+                Some(Aim::Trashed) => open = button(ui, "Open trash"),
+                Some(Aim::Web(_) | Aim::Ask(_)) => open = button(ui, "Open address"),
                 _ => {}
             }
+            if editable {
+                edit = button(ui, "Edit link");
+            }
+            copy = button(ui, "Copy address");
             if editable {
                 repoint = button(ui, "Link to another page…");
                 remove = button(ui, "Remove link");
@@ -460,7 +597,17 @@ impl NotecraftApp {
         }
         let span = Span { words: menu.at..menu.at, whole: menu.at..menu.at, said: String::new(), dest: menu.dest.clone() };
         if open {
-            self.follow(n, &span);
+            self.follow(ui.ctx(), n, &span);
+        } else if edit {
+            if self.select(n, menu.at, menu.at) {
+                self.open_link_field();
+                ui.ctx().request_repaint();
+            }
+        } else if copy {
+            ui.ctx().copy_text(menu.dest);
+            self.status = tr("Address copied.").to_owned();
+            self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
         } else if repoint {
             let purpose = Purpose::Repoint { at: menu.at };
             self.editor.picker = Some(Picker { block: menu.block, purpose, text: menu.text, list: PageList::default(), new: true });
@@ -597,8 +744,13 @@ impl NotecraftApp {
             Ok(_) => {
                 self.status.clear();
                 if !self.block_text(n).is_some_and(|now| self.only_a_link_replaced(was, &now, at, len)) {
-                    let _ = self.run_command("edit.undo", &json!({}));
-                    self.status = tr("A mention cannot be written here: the text was left as it was.").to_owned();
+                    // Taken back, not undone: redo must not bring back what was refused.
+                    let taken = self.session.take_back(&Actor::app());
+                    self.reload_page();
+                    self.status = match taken {
+                        Ok(()) => tr("A mention cannot be written here: the text was left as it was.").to_owned(),
+                        Err(e) => e.message,
+                    };
                 }
             }
             Err(e) => self.status = e.message,

@@ -1105,6 +1105,17 @@ pub fn links_in(text: &str, defs: &str) -> Vec<(Range<usize>, Link)> {
     scan(text, defs).map_or_else(Vec::new, |s| s.model.links.into_iter().map(|l| (l.whole, l.link)).collect())
 }
 
+/// The autolinks of a block's text (`<https://…>`, `<a@b.example>`): the bytes each takes,
+/// brackets included, and where it goes.
+pub fn autolinks_in(text: &str, defs: &str) -> Vec<(Range<usize>, String)> {
+    let Some(Scan { model, autolinks, .. }) = scan(text, defs) else { return Vec::new() };
+    let found = |a: Atom| {
+        let at = autolinks.binary_search_by_key(&a.at.start, |x| x.0).ok().filter(|_| a.opaque)?;
+        Some((a.at, autolinks.get(at)?.1.clone()))
+    };
+    model.atoms.into_iter().filter_map(found).collect()
+}
+
 /// The first link under the selection, or the one around the caret.
 pub fn link_at(text: &str, from: usize, to: usize) -> Option<Link> {
     link_at_in(text, "", from, to)

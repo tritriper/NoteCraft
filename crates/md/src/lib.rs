@@ -21,8 +21,8 @@ mod text;
 pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
 pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
 pub use inline::{
-    Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, links_in as inline_links, pieces,
-    reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
+    Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, autolinks_in, block_holds, in_code, link_at, link_at_in,
+    links_in as inline_links, pieces, reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
 };
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};

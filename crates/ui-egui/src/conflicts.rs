@@ -63,7 +63,7 @@ impl NotecraftApp {
         self.conflicts = list
             .into_iter()
             .flatten()
-            .map(|c| Conflict { item: text(c, "item").to_owned(), path: text(c, "path").to_owned(), duplicate: text(c, "reason") == "duplicate_id" })
+            .map(|c| Conflict { item: text(c, "item").to_owned(), path: text(c, "path").to_owned(), duplicate: text(c, "reason") == "duplicateId" })
             .collect();
         self.tree.conflicted = self.conflicts.iter().map(|c| c.item.clone()).collect();
     }

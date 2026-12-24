@@ -21,7 +21,7 @@ craft-control = { workspace = true }
 # The black and white emoji font in the suite's egui (owner's choice, spec D-63); never `system_fonts`,
 # so that a page looks the same on every machine.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
-eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11"] }
+eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links"] }
 serde_json = { workspace = true }
 
 # The folder watcher (ADR 0019). Here and not in `store`: nothing below L5 may reach `mio`
