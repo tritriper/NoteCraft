@@ -193,13 +193,13 @@ fn at_l1_14_d_mod_b_at_a_caret_makes_the_word_typed_next_bold() {
 #[test]
 fn a_mark_chosen_on_the_empty_line_marks_the_first_text_typed_there() {
     // An empty line to start a paragraph on follows a block shown as source.
-    let mut p = Page::new("in-newline", "> quote\n");
+    let mut p = Page::new("in-newline", "<div>x</div>\n");
     p.click(1);
     press(&mut p.h, COMMAND, Key::B);
     p.h.get_by_label("Next typed text: bold");
-    assert_eq!(p.body(), "> quote\n");
+    assert_eq!(p.body(), "<div>x</div>\n");
     p.type_text("new");
-    assert_eq!(p.body(), "> quote\n\n**new**\n");
+    assert_eq!(p.body(), "<div>x</div>\n\n**new**\n");
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! by default counts only with U+FE0F (or a skin tone); [`as_icon`] adds it to a lone one.
 
 /// The most characters an icon may have (the longest sequence in use has about ten).
-pub(crate) const MAX_CHARS: usize = 32;
+pub const MAX_CHARS: usize = 32;
 
 const ZWJ: char = '\u{200D}';
 const VS16: char = '\u{FE0F}';
@@ -332,7 +332,7 @@ fn is_element(chars: &[char]) -> bool {
 }
 
 /// Whether `text` is exactly one emoji.
-pub(crate) fn is_single_emoji(text: &str) -> bool {
+pub fn is_single_emoji(text: &str) -> bool {
     // Bounded before anything is collected: a hostile string costs at most `MAX_CHARS` steps.
     let chars: Vec<char> = text.chars().take(MAX_CHARS + 1).collect();
     if chars.len() > MAX_CHARS {
@@ -350,7 +350,7 @@ pub(crate) fn is_single_emoji(text: &str) -> bool {
 /// The icon `text` stands for: one emoji as it is, or a lone symbol that can show as text or as
 /// an emoji with the emoji selector added (file-format §4.1). `None` for anything else; a digit,
 /// `#` or `*` alone is not an emoji.
-pub(crate) fn as_icon(text: &str) -> Option<String> {
+pub fn as_icon(text: &str) -> Option<String> {
     if is_single_emoji(text) {
         return Some(text.to_string());
     }

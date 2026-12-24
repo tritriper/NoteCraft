@@ -442,6 +442,25 @@ fn at_l1_09_e_link_list_gives_broken_and_trashed_links_with_their_page_block_and
     assert_eq!(w.target(&a, "data.csv"), LinkTarget::File);
 }
 
+/// A link in a container is in the block a reader finds it in, not in the outer one.
+#[test]
+fn link_list_names_the_block_inside_a_container() {
+    let mut w = W::new();
+    let a = w.page("A", "x");
+    w.set_body(&a, &IN_CONTAINERS.replace("(T)", "[r]").replacen("[r]", "(gone.md)", 1).replace("end [B][r]", "end [B][r]\n\n[r]: gone.md"));
+    let blocks = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks" }))["blocks"].as_array().unwrap().clone();
+    let (links, ..) = listed(&mut w, json!({ "page": a.id }));
+    let words: Vec<&str> = links
+        .iter()
+        .map(|l| blocks.iter().find(|b| b["block"] == l["block"]).unwrap_or_else(|| panic!("{l}"))["markdown"].as_str().unwrap())
+        .collect();
+    let wanted = ["orchid", "tulip", "peony", "dahlia", "crocus", "iris", "end"];
+    assert_eq!(words.len(), wanted.len(), "{words:?}");
+    for (text, word) in words.iter().zip(wanted) {
+        assert!(text.contains(word), "{word}: {text:?}");
+    }
+}
+
 #[test]
 fn link_list_is_paged_and_refuses_what_it_cannot_answer() {
     let mut w = W::new();
@@ -504,6 +523,43 @@ fn link_list_keeps_the_block_ids_given_before_and_gives_ids_that_work() {
     }
 }
 
+/// A page with a link to `target`, its words and a heading inside each kind of container, `T`
+/// standing for the target's path.
+const IN_CONTAINERS: &str = "## Top\n\n> ---\n>\n> in a quote [B](T) orchid\n>\n> ## inner one\n\n> [!TIP]\n> in a callout [B](T) tulip\n\n<details>\n<summary>in a title [B](T) peony</summary>\n\nin a toggle [B](T) dahlia\n\n## inner two\n\n```text\nlet lily: Vec<String>;\n```\n\n</details>\n\n> <details>\n> <summary>[B](T) crocus</summary>\n>\n> - item\n>\n>   under an item [B](T) iris\n>\n> </details>\n\n---\n\n## Last\n\nend [B](T)\n";
+
+#[test]
+fn links_in_each_kind_of_container_are_backlinks_and_follow_a_move_and_a_rename() {
+    for eol in ["\n", "\r\n"] {
+        let mut w = W::new();
+        let b = w.page("B", "x");
+        let a = w.page("A", "x");
+        let body = IN_CONTAINERS.replace("(T)", &format!("({})", to(&b))).replace('\n', eol);
+        w.set_body(&a, &body);
+        assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
+        let moved_to = w.page("Folder", "x");
+        let r = run(&mut w.s, "page.move", json!({ "page": b.id, "parent": moved_to.id }));
+        let new = r["path"].as_str().unwrap().strip_prefix("pages/").unwrap().to_string();
+        assert_eq!(w.body(&a), body.replace(to(&b), &new), "{eol:?}");
+        assert!(r.get("notices").is_none(), "{r}");
+        run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Bee" }));
+        let renamed = body.replace(to(&b), &new).replace("[B](", "[Bee](");
+        assert_eq!(w.body(&a), renamed, "{eol:?}");
+        assert_eq!(w.sources(&b), std::slice::from_ref(&a.id));
+    }
+}
+
+/// A link reached only through a title, and only through a quote after a divider, still counts.
+#[test]
+fn a_single_link_in_a_title_or_after_a_rule_in_a_quote_is_a_backlink() {
+    for body in ["<details>\n<summary>[B](T)</summary>\n\n</details>\n", "> ---\n>\n> [B](T)\n\n---\n", "---\n[B](T)\n---\n"] {
+        let mut w = W::new();
+        let b = w.page("B", "x");
+        let a = w.page("A", "x");
+        w.set_body(&a, &body.replace("(T)", &format!("({})", to(&b))));
+        assert_eq!(w.sources(&b), std::slice::from_ref(&a.id), "{body:?}");
+    }
+}
+
 #[test]
 fn link_list_says_every_truncation() {
     let mut w = W::new();
@@ -521,4 +577,30 @@ fn link_list_says_every_truncation() {
     let named = notices.iter().filter(|n| n["code"] == "links_not_listed").count();
     let cut = notices.iter().find(|n| n["code"] == "notices_truncated").unwrap_or_else(|| panic!("{notices:?}"));
     assert_eq!(named + cut["count"].as_u64().unwrap() as usize, 23);
+}
+
+#[test]
+fn search_outline_and_section_replace_see_the_text_in_each_kind_of_container() {
+    let mut w = W::new();
+    let a = w.page("A", "x");
+    let body = IN_CONTAINERS.replace("](T)", "](t.md)");
+    w.set_body(&a, &body);
+    for word in ["orchid", "tulip", "peony", "dahlia", "crocus", "iris", "String", "lily"] {
+        let found = run(&mut w.s, "search.query", json!({ "text": word }));
+        assert_eq!(found["results"].as_array().unwrap().len(), 1, "{word}: {found}");
+    }
+    // Only top-level headings are sections; those inside containers are not.
+    let outline = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "outline" }));
+    let headings: Vec<&str> = outline["headings"].as_array().unwrap().iter().map(|h| h["text"].as_str().unwrap()).collect();
+    assert_eq!(headings, ["Top", "Last"]);
+    let blocks = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks", "section": "Top" }));
+    let section = blocks["blocks"].as_array().unwrap();
+    for word in ["orchid", "tulip", "peony", "dahlia", "lily", "crocus", "iris"] {
+        assert!(section.iter().any(|b| b["markdown"].as_str().is_some_and(|t| t.contains(word))), "{word}: {section:?}");
+    }
+    assert!(!section.iter().any(|b| b["markdown"].as_str().is_some_and(|t| t.starts_with("end"))));
+    let rev = outline["rev"].clone();
+    let done = run(&mut w.s, "section.replace", json!({ "page": a.id, "heading": "Top", "markdown": "## Top\n\nnew", "expectedRev": rev }));
+    assert_eq!(done["replacedBlocks"].as_u64(), Some(section.len() as u64), "{done}");
+    assert_eq!(w.body(&a), "## Top\n\nnew\n\n## Last\n\nend [B](t.md)\n");
 }

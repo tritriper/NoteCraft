@@ -47,6 +47,9 @@ egui = { version = "0.37", default-features = false }
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
 
+# external (ui-egui, desktop only: the folder watcher, ADR 0019)
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
+
 # external (md: Markdown block spans)
 pulldown-cmark = { version = "0.13", default-features = false }
 

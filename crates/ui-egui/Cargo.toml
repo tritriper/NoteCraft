@@ -24,5 +24,10 @@ egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "wayland", "x11", "links"] }
 serde_json = { workspace = true }
 
+# The folder watcher (ADR 0019). Here and not in `store`: nothing below L5 may reach `mio`
+# (`cargo xtask layers`), and only the window watches.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+notify = { workspace = true }
+
 [dev-dependencies]
 egui_kittest = { workspace = true }

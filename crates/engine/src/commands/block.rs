@@ -7,29 +7,29 @@
 //! block table by page version and are never written.
 
 use notecraft_md::frontmatter;
+use notecraft_md::links::text_links;
 use notecraft_md::{
-    BlockKind, Changed, Document, ListItem, ListKind, MAX_LIST_DEPTH, Marks, Origin, Slot, TextBlock, TextError, TextKind, block_holds,
-    reference_definitions, render_text, rewrite_list, runs_in, same_reading, set_link_in, toggle_mark_in,
+    CalloutKind, Changed, Code, Document, ListKind, Marks, TextBlock, TextError, TextKind, Wrap, block_holds, reference_definitions, runs_in,
+    set_link_in, toggle_mark_in,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
-use std::ops::Range;
 
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
+use super::page_blocks::{At, Content, DEPTH_MAX, Node, Open, contents, normalize, opening_emoji};
 use super::section::{HEADING_MAX, find, sections};
-use super::tree::FILE_MAX;
+use super::tree::{FILE_MAX, LINKS_MAX};
 use crate::address::refused_scheme;
 use crate::blocks::{Armed, PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
-use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
-use crate::pages::{Adopted, IdRef, Page, Tree, scan};
+use crate::pages::{Adopted, Page, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
+use notecraft_model::emoji;
 
 /// Markdown of one block, in bytes (commands.md §1.0: any string).
 const MARKDOWN_MAX: usize = 1 << 20;
@@ -58,9 +58,14 @@ static PAGE_GET_FIELDS: [Field; 4] = [
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
     Field { name: "checked", kind: Kind::Bool, required: false, description: "to-do state" },
-    Field { name: "language", kind: Kind::String { max_len: 64 }, required: false, description: "code language (a later story)" },
-    Field { name: "kind", kind: Kind::String { max_len: 64 }, required: false, description: "callout kind (a later story)" },
-    Field { name: "icon", kind: Kind::String { max_len: 32 }, required: false, description: "callout icon (a later story)" },
+    Field { name: "language", kind: Kind::String { max_len: 64 }, required: false, description: "code language; empty for none" },
+    Field {
+        name: "kind",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "callout kind: note, tip, important, warning or caution",
+    },
+    Field { name: "icon", kind: Kind::String { max_len: 32 }, required: false, description: "callout emoji; empty for none" },
     Field { name: "caption", kind: Kind::String { max_len: 1000 }, required: false, description: "image caption (a later story)" },
 ];
 static INSERT_FIELDS: [Field; 7] = [
@@ -69,12 +74,22 @@ static INSERT_FIELDS: [Field; 7] = [
         name: "type",
         kind: Kind::String { max_len: 32 },
         required: true,
-        description: "paragraph, heading, bulleted, numbered or todo (other types come in later stories)",
+        description: "paragraph, heading, bulleted, numbered, todo, quote, callout, code, divider or toggle",
     },
     Field { name: "after", kind: Kind::Id, required: false, description: "the block to insert after; absent: at the end" },
-    Field { name: "parent", kind: Kind::Id, required: false, description: "the list item to nest a new list item under" },
-    Field { name: "markdown", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: false, description: "the inline Markdown text" },
-    Field { name: "props", kind: Kind::Object(&PROPS_FIELDS), required: false, description: "level for a heading, checked for a to-do" },
+    Field { name: "parent", kind: Kind::Id, required: false, description: "the list item, quote, callout or toggle to put the block under" },
+    Field {
+        name: "markdown",
+        kind: Kind::Text { max_bytes: MARKDOWN_MAX },
+        required: false,
+        description: "the inline Markdown text; the code for a code block, the title for a toggle",
+    },
+    Field {
+        name: "props",
+        kind: Kind::Object(&PROPS_FIELDS),
+        required: false,
+        description: "level (heading), checked (to-do), language (code), kind and icon (callout)",
+    },
     Field {
         name: "expectedRev",
         kind: Kind::String { max_len: 64 },
@@ -96,7 +111,12 @@ static SET_TEXT_FIELDS: [Field; 4] = [
 static TURN_FIELDS: [Field; 5] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
-    Field { name: "type", kind: Kind::String { max_len: 32 }, required: true, description: "paragraph, heading, bulleted, numbered or todo" },
+    Field {
+        name: "type",
+        kind: Kind::String { max_len: 32 },
+        required: true,
+        description: "paragraph, heading, bulleted, numbered, todo, quote, callout, code or toggle",
+    },
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
     Field {
         name: "expectedRev",
@@ -108,6 +128,17 @@ static TURN_FIELDS: [Field; 5] = [
 static BLOCK_FIELDS: [Field; 3] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
+static SET_PROPS_FIELDS: [Field; 4] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
+    Field { name: "props", kind: Kind::Object(&PROPS_FIELDS), required: true, description: "the properties to change" },
     Field {
         name: "expectedRev",
         kind: Kind::String { max_len: 64 },
@@ -167,485 +198,9 @@ fn no_caret(id: &str) -> CmdError {
     CmdError::disabled(id, "no_caret")
 }
 
-// ---- reading a page ----
-
-/// What a block of the page holds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Content {
-    Text(TextBlock),
-    /// One item of a list (US-L1-04): each item is a block, nested by its depth.
-    Item(ListItem),
-    /// Kept as written; the text without its final line ending.
-    Raw(String),
-}
-
-/// One block of the page as the commands see it.
-#[derive(Debug, Clone)]
-struct Node {
-    id: Id,
-    /// The document block it was read from, while it can still be written from there.
-    /// For a new list item, the list it was made in.
-    from: Option<usize>,
-    /// For a list item as it was read: (document block, item of its list).
-    origin: Origin,
-    content: Content,
-}
-
-impl Node {
-    fn item(&self) -> Option<&ListItem> {
-        match &self.content {
-            Content::Item(i) => Some(i),
-            _ => None,
-        }
-    }
-
-    fn depth(&self) -> u8 {
-        self.item().map_or(0, |i| i.depth)
-    }
-
-    fn text(&self) -> Option<&str> {
-        match &self.content {
-            Content::Text(t) => Some(&t.text),
-            Content::Item(i) => Some(&i.text),
-            Content::Raw(_) => None,
-        }
-    }
-
-    fn set_text(&mut self, text: String) {
-        match &mut self.content {
-            Content::Text(t) => t.text = text,
-            Content::Item(i) => i.text = text,
-            Content::Raw(_) => {}
-        }
-    }
-
-    /// The block becomes a text block of `kind` holding `text`.
-    fn make_text(&mut self, kind: TextKind, text: String) {
-        if !matches!(self.content, Content::Text(_)) {
-            (self.from, self.origin) = (None, None);
-        }
-        self.content = Content::Text(TextBlock { kind, text });
-    }
-
-    /// The block becomes a list item of `kind`; an item keeps its depth.
-    fn make_item(&mut self, kind: ListKind, text: String) {
-        let depth = self.depth();
-        if !matches!(self.content, Content::Item(_)) {
-            (self.from, self.origin) = (None, None);
-        }
-        self.content = Content::Item(ListItem { depth, kind, text });
-    }
-}
-
-/// The blocks of a document after its front matter: every item of a list the model holds is a
-/// block of its own; each with the document block it stands in.
-fn contents(doc: &Document) -> Vec<(usize, Content)> {
-    let off = usize::from(doc.kind(0) == Some(BlockKind::FrontMatter));
-    let mut out = Vec::new();
-    for pos in off..doc.len() {
-        if let Some(items) = doc.list_items(pos) {
-            out.extend(items.into_iter().map(|i| (pos, Content::Item(i))));
-        } else if let Some(text) = doc.text_block(pos) {
-            out.push((pos, Content::Text(text)));
-        } else {
-            let raw = doc.block_text(pos).unwrap_or("").trim_end_matches(['\r', '\n']);
-            out.push((pos, Content::Raw(raw.to_string())));
-        }
-    }
-    out
-}
-
-/// The same block without indentation (SPEC "Delete blocks"), indented code as fenced code, in
-/// the line endings it has. `None` when it is not indented, or when no form without the
-/// indentation says what the source says: there is then no other form to give it.
-fn normal_form(kind: BlockKind, source: &str) -> Option<String> {
-    let eol = if source.contains("\r\n") {
-        "\r\n"
-    } else if source.contains('\r') && !source.contains('\n') {
-        "\r"
-    } else {
-        "\n"
-    };
-    let unix = source.replace("\r\n", "\n").replace('\r', "\n");
-    let source = unix.trim_end_matches('\n');
-    let lines = || source.split('\n');
-    let columns = indentation(source).1;
-    if columns == 0 {
-        return None;
-    }
-    let join = |lines: Vec<String>| lines.join("\n");
-    let mut forms: Vec<String> = Vec::with_capacity(2);
-    if kind == BlockKind::Code && columns >= 4 {
-        let text = join(lines().map(|l| dedent(l, 4)).collect());
-        // A fence longer than any run of backticks in the code.
-        let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-        let fence = "`".repeat(longest.max(2) + 1);
-        forms.push(format!("{fence}\n{text}\n{fence}"));
-    } else if matches!(kind, BlockKind::Paragraph | BlockKind::Heading) {
-        // No line of a paragraph keeps any; one that would then start something else is escaped.
-        let plain = join(lines().map(|l| l.trim_start_matches([' ', '\t']).to_string()).collect());
-        let escaped = Document::parse(source).text_block(0).and_then(|b| {
-            let text = join(b.text.split('\n').map(|l| l.trim_start_matches([' ', '\t']).to_string()).collect());
-            render_text(b.kind, &text).ok()
-        });
-        forms.push(plain);
-        forms.extend(escaped.map(|(written, _)| written));
-    } else {
-        // As a viewer takes a container's indentation off (what follows it stays as it is), else
-        // with what is left of each line's own written as spaces.
-        forms.push(join(lines().map(|l| dedent(l, columns)).collect()));
-        forms.push(join(
-            lines()
-                .map(|l| {
-                    let (bytes, width) = indentation(l);
-                    format!("{}{}", " ".repeat(width.saturating_sub(columns)), l.get(bytes..).unwrap_or(""))
-                })
-                .collect(),
-        ));
-    }
-    forms.into_iter().find(|f| same_reading(source, f)).map(|f| f.replace('\n', eol))
-}
-
-/// The leading spaces and tabs of `line`: how many bytes, and how many columns (a tab goes to the
-/// next multiple of 4).
-fn indentation(line: &str) -> (usize, usize) {
-    line.chars().take_while(|c| matches!(c, ' ' | '\t')).fold((0, 0), |(bytes, at), c| (bytes + 1, if c == '\t' { at + 4 - at % 4 } else { at + 1 }))
-}
-
-/// `line` without up to `columns` columns of leading spaces and tabs; a tab that goes past them
-/// leaves the columns past them as spaces.
-fn dedent(line: &str, columns: usize) -> String {
-    let mut column = 0;
-    for (at, c) in line.char_indices() {
-        if column >= columns || !matches!(c, ' ' | '\t') {
-            return format!("{}{}", " ".repeat(column.saturating_sub(columns)), line.get(at..).unwrap_or(""));
-        }
-        column += if c == '\t' { 4 - column % 4 } else { 1 };
-    }
-    " ".repeat(column.saturating_sub(columns))
-}
-
-/// Blocks as they are compared after a change, each with the place of its (first) block. Line
-/// endings do not count. Link reference definitions that became neighbours read as one block and
-/// mean what they did, so a run of them counts as one, however they are indented.
-fn compared(blocks: impl Iterator<Item = Content>) -> Vec<(usize, Content)> {
-    let definitions = |raw: &str| raw.starts_with('[') && !raw.starts_with("[^");
-    let unix = |s: &mut String| {
-        if s.contains('\r') {
-            *s = s.replace("\r\n", "\n").replace('\r', "\n");
-        }
-    };
-    let mut out: Vec<(usize, Content)> = Vec::new();
-    for (at, mut block) in blocks.enumerate() {
-        match &mut block {
-            Content::Text(t) => unix(&mut t.text),
-            Content::Item(i) => unix(&mut i.text),
-            Content::Raw(raw) => {
-                unix(raw);
-                // Four columns in, it is code that starts with a bracket.
-                if indentation(raw).1 < 4 && definitions(raw.trim_start()) {
-                    *raw = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
-                    if let Some((_, Content::Raw(before))) = out.last_mut()
-                        && definitions(before)
-                    {
-                        before.push('\n');
-                        before.push_str(raw);
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push((at, block));
-    }
-    out
-}
-
-/// How many blocks after a deletion may be rewritten to keep them what they were.
-const NEXT_BLOCKS: usize = 4;
-
-/// Gives every item a depth at most one under the item before it, keeping who is under whom: an
-/// item whose parent is gone, or is no longer a list item, moves out.
-fn normalize(nodes: &mut [Node]) {
-    // The depths, as they were, of the open ancestors.
-    let mut above: Vec<u8> = Vec::new();
-    for node in nodes {
-        match &mut node.content {
-            Content::Item(item) => {
-                while above.last().is_some_and(|d| *d >= item.depth) {
-                    above.pop();
-                }
-                let old = item.depth;
-                item.depth = u8::try_from(above.len()).unwrap_or(MAX_LIST_DEPTH);
-                above.push(old);
-            }
-            _ => above.clear(),
-        }
-    }
-}
-
-/// Consecutive items written as one list of the document.
-struct Chunk {
-    /// The first and last lists as read that it takes items from.
-    origin: Option<usize>,
-    last: Option<usize>,
-    numbered: bool,
-    items: Vec<(ListItem, Origin)>,
-}
-
-enum Piece {
-    Slot(Slot),
-    List(Chunk),
-}
-
-/// A page's file read for block commands: the text, the parsed document and its blocks.
-pub(super) struct Open {
-    pub page: Page,
-    pub text: String,
-    doc: Document,
-    nodes: Vec<Node>,
-    /// Whether the page had a list item when it was read.
-    had_items: bool,
-    /// Where the command took blocks away: the place of the first block after the gap, which may
-    /// have to change its form.
-    removed_at: Option<usize>,
-    /// The blocks as read that are written without their indentation (see [`normal_form`]), with
-    /// that source.
-    plain: HashMap<usize, String>,
-}
-
-impl Open {
-    fn node(&self, i: usize) -> Option<&Node> {
-        self.nodes.get(i)
-    }
-
-    fn find(&self, p: &Map<String, Value>, field: &str) -> Result<usize, CmdError> {
-        let gone = |what: String| CmdError::new(ErrorCode::NotFound, what).with_detail("field", field);
-        match required_id(p, field)? {
-            IdRef::Full(id) => self.nodes.iter().position(|x| x.id == id).ok_or_else(|| gone(format!("no block {id} on this page (block ids last for one session and one version of the page; a change made outside, or a very old version, gives new ids: read the page again with page.get)"))),
-            IdRef::Short(s) => {
-                let found: Vec<usize> = self.nodes.iter().enumerate().filter(|(_, n)| n.id.ends_with_short(&s)).map(|(i, _)| i).collect();
-                match found.as_slice() {
-                    [one] => Ok(*one),
-                    [] => Err(gone(format!("no block ending in {s} on this page"))),
-                    _ => Err(invalid(field, "several blocks end like that; give more of the id")),
-                }
-            }
-        }
-    }
-
-    /// Whether block `i`, as it was read, starts inside `range` of the file; an item counts with
-    /// its list.
-    pub fn starts_in(&self, i: usize, range: &Range<usize>) -> bool {
-        self.node(i).and_then(|n| self.doc.blocks().get(n.from?)).is_some_and(|b| range.contains(&b.span.start))
-    }
-
-    /// How many blocks of the page as read start inside `range` of the file.
-    pub fn count_in(&self, range: &Range<usize>) -> usize {
-        (0..self.nodes.len()).filter(|i| self.starts_in(*i, range)).count()
-    }
-
-    /// The position after block `i` and everything nested under it.
-    fn subtree_end(&self, i: usize) -> usize {
-        let Some(depth) = self.node(i).and_then(Node::item).map(|n| n.depth) else { return i + 1 };
-        let under = self.nodes.iter().skip(i + 1).take_while(|n| n.item().is_some_and(|x| x.depth > depth)).count();
-        i + 1 + under
-    }
-
-    /// Whether the item at `i` has an earlier item of the same list at the same depth.
-    fn has_previous_sibling(&self, i: usize) -> bool {
-        let depth = self.node(i).map_or(0, Node::depth);
-        self.nodes
-            .iter()
-            .take(i)
-            .rev()
-            .map(Node::item)
-            .take_while(|n| n.is_some_and(|x| x.depth >= depth))
-            .any(|n| n.is_some_and(|x| x.depth == depth))
-    }
-
-    /// The file body with the blocks as they are now. Unchanged blocks keep their bytes; a
-    /// changed list is written over its own source.
-    fn render(&self, field: &str) -> Result<String, CmdError> {
-        let mut doc = self.plain_doc();
-        let original: HashMap<usize, Vec<ListItem>> = (0..doc.len()).filter_map(|p| Some((p, doc.list_items(p)?))).collect();
-        let mut pieces: Vec<Piece> = Vec::with_capacity(self.nodes.len() + 1);
-        if doc.kind(0) == Some(BlockKind::FrontMatter) {
-            pieces.push(Piece::Slot(Slot::Keep(0)));
-        }
-        for node in &self.nodes {
-            match &node.content {
-                Content::Raw(_) => pieces.extend(node.from.map(|p| Piece::Slot(Slot::Keep(p)))),
-                Content::Text(block) => {
-                    let slot = match node.from.filter(|p| doc.text_block(*p).as_ref() == Some(block)) {
-                        Some(p) => Slot::Keep(p),
-                        None => {
-                            let (source, _) = render_text(block.kind, &block.text).map_err(|e| text_error(e, field))?;
-                            let kind = match block.kind {
-                                TextKind::Paragraph => BlockKind::Paragraph,
-                                TextKind::Heading(_) => BlockKind::Heading,
-                            };
-                            Slot::Write { from: node.from, kind, source }
-                        }
-                    };
-                    pieces.push(Piece::Slot(slot));
-                }
-                Content::Item(item) => {
-                    let numbered = item.kind == ListKind::Numbered;
-                    match pieces.last_mut() {
-                        Some(Piece::List(c))
-                            if item.depth > 0 || (c.numbered == numbered && (node.from.is_none() || c.origin.is_none() || node.from == c.origin)) =>
-                        {
-                            c.origin = c.origin.or(node.from);
-                            c.last = node.from.or(c.last);
-                            c.items.push((item.clone(), node.origin));
-                        }
-                        _ => {
-                            pieces.push(Piece::List(Chunk { origin: node.from, last: node.from, numbered, items: vec![(item.clone(), node.origin)] }))
-                        }
-                    }
-                }
-            }
-        }
-        // Whether the chunk is one list as read, so its bytes stay.
-        let unchanged = |c: &Chunk| {
-            let Some((p, items)) = c.origin.and_then(|p| Some((p, original.get(&p)?))) else { return false };
-            items.len() == c.items.len() && c.items.iter().zip(items).enumerate().all(|(i, (x, was))| x.0 == *was && x.1 == Some((p, i)))
-        };
-        // Lists that a change brought together and that would read as one (same marker) are
-        // written as one, so numbers run on. Lists that were neighbours as read stay apart.
-        let join = |a: &Chunk, b: &Chunk| {
-            let apart_as_read = a.last.zip(b.origin).is_some_and(|(p, q)| p + 1 == q);
-            let symbol = |p: Option<usize>| p.and_then(|p| self.doc.list_symbol(p));
-            let alike = symbol(a.last).zip(symbol(b.origin)).is_none_or(|(x, y)| x == y);
-            a.numbered == b.numbered && alike && !apart_as_read
-        };
-        let mut merged: Vec<Piece> = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            match (merged.last_mut(), piece) {
-                (Some(Piece::List(a)), Piece::List(b)) if join(a, &b) => {
-                    a.items.extend(b.items);
-                    a.origin = a.origin.or(b.origin);
-                    a.last = b.last.or(a.last);
-                }
-                (_, piece) => merged.push(piece),
-            }
-        }
-        let mut slots = Vec::with_capacity(merged.len());
-        for piece in merged {
-            slots.push(match piece {
-                Piece::Slot(s) => s,
-                Piece::List(c) => match c.origin.filter(|_| unchanged(&c)) {
-                    Some(p) => Slot::Keep(p),
-                    None => {
-                        let source = self.list_source(&doc, &c).map_err(|e| text_error(e, field))?;
-                        Slot::Write { from: c.origin, kind: BlockKind::List, source }
-                    }
-                },
-            });
-        }
-        if !doc.arrange(slots) {
-            return Err(text_error(TextError::Unrepresentable, field));
-        }
-        let body = doc.write();
-        // Around lists, and where a block went away, what stands next to a block can change what
-        // it is: read the result back.
-        let lists = self.had_items || self.nodes.iter().any(|n| n.item().is_some());
-        if (lists || self.removed_at.is_some()) && body != self.text {
-            let read = compared(contents(&Document::parse(&body)).into_iter().map(|(_, c)| c));
-            let want = compared(self.nodes.iter().map(|n| n.content.clone()));
-            if !read.iter().map(|(_, c)| c).eq(want.iter().map(|(_, c)| c)) {
-                let same = read.iter().zip(&want).take_while(|(a, b)| a.1 == b.1).count();
-                let at = want.get(same).map_or(self.nodes.len(), |w| w.0);
-                return Err(invalid(field, &self.in_the_way(at)).with_detail("reason", "unrepresentable"));
-            }
-        }
-        Ok(body)
-    }
-
-    /// The document with the blocks that are written plainly in that form.
-    fn plain_doc(&self) -> Document {
-        let mut doc = self.doc.clone();
-        for (p, source) in &self.plain {
-            doc.replace_block(*p, source);
-        }
-        doc
-    }
-
-    /// After a deletion that changes how a later block reads: writes the next block after the gap
-    /// that is still indented in its normal form. Only the blocks next to the gap are tried;
-    /// `false` when none of them is left to try.
-    fn write_next_plain(&mut self) -> bool {
-        let Some(at) = self.removed_at else { return false };
-        // A list that goes on around the gap is not the next block.
-        let before = at.checked_sub(1).and_then(|i| self.node(i)).and_then(|n| n.from);
-        let mut next: Vec<usize> = Vec::new();
-        for p in self.nodes.iter().skip(at).filter_map(|n| n.from) {
-            if Some(p) != before && !next.contains(&p) {
-                next.push(p);
-                if next.len() == NEXT_BLOCKS {
-                    break;
-                }
-            }
-        }
-        // One that has no other form is passed over: the rest of a list whose first item went away.
-        let form = |p: usize| self.doc.kind(p).zip(self.doc.block_text(p)).and_then(|(kind, s)| normal_form(kind, s));
-        let Some((p, source)) = next.into_iter().filter(|p| !self.plain.contains_key(p)).find_map(|p| Some((p, form(p)?))) else {
-            return false;
-        };
-        self.plain.insert(p, source);
-        let doc = self.plain_doc();
-        for node in self.nodes.iter_mut().filter(|n| n.from == Some(p)) {
-            match &mut node.content {
-                Content::Raw(raw) => *raw = doc.block_text(p).unwrap_or("").trim_end_matches(['\r', '\n']).to_string(),
-                Content::Text(text) => {
-                    if let Some(read) = doc.text_block(p) {
-                        *text = read;
-                    }
-                }
-                Content::Item(_) => {}
-            }
-        }
-        true
-    }
-
-    fn list_source(&self, doc: &Document, chunk: &Chunk) -> Result<String, TextError> {
-        // The lists as read that the items come from, and each item's place in them.
-        let mut lists: Vec<usize> = Vec::new();
-        let mut items = chunk.items.clone();
-        for (_, origin) in &mut items {
-            if let Some((pos, _)) = origin {
-                let n = lists.iter().position(|p| p == pos).unwrap_or_else(|| {
-                    lists.push(*pos);
-                    lists.len() - 1
-                });
-                *pos = n;
-            }
-        }
-        // A list made of new items only still follows the list it was made in.
-        lists.extend(chunk.origin.filter(|_| lists.is_empty()));
-        let sources: Vec<&str> = lists.iter().filter_map(|p| doc.block_text(*p)).collect();
-        rewrite_list(&sources, &items)
-    }
-
-    /// Why the blocks cannot be written, naming the block kept as written near block `at`.
-    fn in_the_way(&self, at: usize) -> String {
-        let near = (at.saturating_sub(1)..=at + 1).filter_map(|i| self.node(i)).find_map(|n| match &n.content {
-            Content::Raw(text) => Some((self.doc.kind(n.from?)?, text)),
-            _ => None,
-        });
-        let what = match near {
-            Some((BlockKind::Code, t)) if !t.starts_with("```") && !t.starts_with("~~~") => "the indented code",
-            Some((BlockKind::Code, _)) => "the code block",
-            Some(_) => "the block kept as written",
-            None => "the text",
-        };
-        format!("this cannot be done here: {what} next to it would then be read differently; nothing was changed. Move or delete that block first")
-    }
-}
-
-fn text_error(e: TextError, field: &str) -> CmdError {
+pub(super) fn text_error(e: TextError, field: &str) -> CmdError {
     let message = match e {
-        TextError::LineBreak => "a heading is one line",
+        TextError::LineBreak => "a heading or a title is one line",
         TextError::BlankLine => "a blank line would split this block in two; make a new block instead",
         TextError::ReservedForm => "this text has the form the file keeps for an image, an attachment or an embedded view; it is not text",
         TextError::Unrepresentable => "this text cannot be written as a block: it would read back as something else",
@@ -691,21 +246,69 @@ pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize], listed: us
     let doc = Document::parse(text);
     let blocks = contents(&doc);
     let ids = block_ids_of(ctx, path, &bytes, blocks.len(), Some(listed))?;
+    let links = Links::of(text, &doc, &blocks);
     let found = offsets.iter().map(|at| {
         let at = head + at;
         let pos = doc.blocks().partition_point(|b| b.span.start <= at).checked_sub(1)?;
-        let first = blocks.partition_point(|(p, _)| *p < pos);
-        let within = match doc.item_starts(pos) {
-            Some(starts) => {
-                let from = doc.blocks().get(pos)?.span.start;
-                starts.partition_point(|s| from + s <= at).saturating_sub(1)
-            }
-            None => 0,
-        };
-        let at = first + within;
-        blocks.get(at).filter(|(p, _)| *p == pos).and_then(|_| ids.get(at)).map(Id::to_string)
+        ids.get(links.block_at(pos, at)?).map(Id::to_string)
     });
     Ok((found.collect(), ids.len()))
+}
+
+/// Which block each link of a page is in.
+struct Links<'a> {
+    doc: &'a Document,
+    nodes: &'a [Node],
+    /// Where the links of the file begin, in order.
+    at: Vec<usize>,
+    definitions: String,
+}
+
+impl<'a> Links<'a> {
+    fn of(text: &str, doc: &'a Document, nodes: &'a [Node]) -> Self {
+        let nested = nodes.iter().any(|n| n.depth > 0 && !n.content.is_item());
+        // Only blocks in blocks need the links to be counted.
+        let links = if nested { text_links(text, LINKS_MAX).unwrap_or_default() } else { Vec::new() };
+        let mut at: Vec<usize> = links.into_iter().map(|l| l.at).collect();
+        at.sort_unstable();
+        let definitions = if nested { reference_definitions(frontmatter::split_front_matter(text).1) } else { String::new() };
+        Links { doc, nodes, at, definitions }
+    }
+
+    /// The place in `nodes` of the block that holds the link at byte `at` of the file, which is in
+    /// block `pos` of the document. In a container the links before it are counted; where the
+    /// count does not come out right, it is the container.
+    fn block_at(&self, pos: usize, at: usize) -> Option<usize> {
+        let span = self.doc.blocks().get(pos)?.span.clone();
+        let starts = self.doc.item_starts(pos);
+        let item = starts.as_ref().map(|s| s.partition_point(|s| span.start + s <= at).saturating_sub(1));
+        let head = |n: &Node| n.at.filter(|a| a.scope.is_none()).map(|a| (a.pos, a.item));
+        let first = self.nodes.iter().position(|n| head(n) == Some((pos, item)))?;
+        let count = 1 + self.nodes.iter().skip(first + 1).take_while(|n| head(n).is_none()).count();
+        if count == 1 {
+            return Some(first);
+        }
+        // The bytes of this block or item.
+        let begin = item.and_then(|i| starts.as_ref()?.get(i)).map_or(span.start, |s| span.start + s);
+        let end = item.and_then(|i| starts.as_ref()?.get(i + 1)).map_or(span.end, |s| span.start + s);
+        let place = |b: usize| self.at.partition_point(|l| *l < b);
+        let mut owners = Vec::new();
+        for (n, node) in self.nodes.iter().enumerate().skip(first).take(count) {
+            let words = match &node.content {
+                Content::Raw(source) => source.as_str(),
+                Content::Code(_) => "",
+                _ => node.text().unwrap_or(""),
+            };
+            if words.contains('[') {
+                let held = text_links(&format!("{words}\n\n{}", self.definitions), LINKS_MAX).unwrap_or_default();
+                owners.extend(held.iter().filter(|l| l.at < words.len()).map(|_| n));
+            }
+        }
+        if owners.len() != place(end) - place(begin) {
+            return Some(first);
+        }
+        owners.get(place(at) - place(begin)).copied().or(Some(first))
+    }
 }
 
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
@@ -714,21 +317,12 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
         return Err(unreadable(&page));
     }
     let doc = Document::parse(&text);
-    let blocks = contents(&doc);
-    let ids = block_ids_of(ctx, &page.path, &bytes, blocks.len(), None)?;
-    // The place of each item in its list.
-    let mut list = (usize::MAX, 0);
-    let nodes: Vec<Node> = blocks
-        .into_iter()
-        .zip(ids)
-        .map(|((pos, content), id)| {
-            list = if list.0 == pos { (pos, list.1 + 1) } else { (pos, 0) };
-            let origin = matches!(content, Content::Item(_)).then_some(list);
-            Node { id, from: Some(pos), origin, content }
-        })
-        .collect();
-    let had_items = nodes.iter().any(|n| n.item().is_some());
-    Ok(Open { page, text, doc, nodes, had_items, removed_at: None, plain: HashMap::new() })
+    let mut nodes = contents(&doc);
+    let ids = block_ids_of(ctx, &page.path, &bytes, nodes.len(), None)?;
+    for (node, id) in nodes.iter_mut().zip(ids) {
+        node.id = id;
+    }
+    Ok(Open::new(page, text, doc, nodes))
 }
 
 pub(super) fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
@@ -873,39 +467,53 @@ fn type_name(kind: ListKind) -> &'static str {
         ListKind::Bulleted => "bulleted",
         ListKind::Numbered => "numbered",
         ListKind::Todo(_) => "todo",
+        ListKind::Block => "raw",
     }
 }
 
-/// The blocks of a page as `page.get` gives them; a nested list item names its parent.
+/// The blocks of a page as `page.get` gives them; a block under another names its parent.
 fn blocks_json(open: &Open) -> Vec<Value> {
-    // The ids of the items above the current one, one per depth.
-    let mut above: Vec<Id> = Vec::new();
+    // The blocks that may hold the current one.
+    let mut above: Vec<(u8, Id)> = Vec::new();
     open.nodes
         .iter()
         .map(|n| {
             let id = n.id.to_string();
-            let depth = usize::from(n.depth());
-            above.truncate(if n.item().is_some() { depth } else { 0 });
-            match &n.content {
+            while above.last().is_some_and(|a| a.0 >= n.depth) {
+                above.pop();
+            }
+            let mut out = match &n.content {
                 Content::Text(TextBlock { kind: TextKind::Paragraph, text }) => json!({ "block": id, "type": "paragraph", "markdown": text }),
                 Content::Text(TextBlock { kind: TextKind::Heading(level), text }) => {
                     json!({ "block": id, "type": "heading", "level": level, "markdown": text })
                 }
                 Content::Raw(text) => json!({ "block": id, "type": "raw", "markdown": text }),
-                Content::Item(item) => {
-                    let mut out = json!({ "block": id, "type": type_name(item.kind), "markdown": item.text });
-                    if let Some(o) = out.as_object_mut() {
-                        if let ListKind::Todo(checked) = item.kind {
-                            o.insert("checked".to_string(), json!(checked));
-                        }
-                        if let Some(parent) = above.last() {
-                            o.insert("parent".to_string(), json!(parent.to_string()));
-                        }
+                Content::Item { kind, text } => {
+                    let mut out = json!({ "block": id, "type": type_name(*kind), "markdown": text });
+                    if let (ListKind::Todo(checked), Some(o)) = (kind, out.as_object_mut()) {
+                        o.insert("checked".to_string(), json!(checked));
                     }
-                    above.push(n.id);
                     out
                 }
+                Content::Box { wrap: Wrap::Quote, text } => json!({ "block": id, "type": "quote", "markdown": text }),
+                Content::Box { wrap: Wrap::Callout { kind }, text } => {
+                    let mut out = json!({ "block": id, "type": "callout", "kind": kind.name(), "markdown": text });
+                    if let (Some((icon, _)), Some(o)) = (opening_emoji(text), out.as_object_mut()) {
+                        o.insert("icon".to_string(), json!(icon));
+                    }
+                    out
+                }
+                Content::Box { wrap: Wrap::Toggle { .. }, text } => json!({ "block": id, "type": "toggle", "markdown": text }),
+                Content::Code(code) => json!({ "block": id, "type": "code", "language": code.language, "markdown": code.code }),
+                Content::Divider => json!({ "block": id, "type": "divider" }),
+            };
+            if let (Some(parent), Some(o)) = (above.last(), out.as_object_mut()) {
+                o.insert("parent".to_string(), json!(parent.1.to_string()));
             }
+            if matches!(n.content, Content::Item { .. } | Content::Box { .. }) {
+                above.push((n.depth, n.id));
+            }
+            out
         })
         .collect()
 }
@@ -966,7 +574,8 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             o.insert("headings".to_string(), Value::Array(list));
         }
         Some("blocks") => {
-            let inside = |i: usize| part.as_ref().is_none_or(|r| open.starts_in(i, r));
+            let within = part.as_ref().map(|r| open.inside(r));
+            let inside = |i: usize| within.as_ref().is_none_or(|w| w.get(i) == Some(&true));
             let list: Vec<Value> = blocks_json(&open).into_iter().enumerate().filter(|(i, _)| inside(*i)).map(|(_, b)| b).collect();
             o.insert("blocks".to_string(), Value::Array(list));
         }
@@ -984,14 +593,9 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 // ---- block.* ----
 
 fn unsupported_type(ty: &str) -> CmdError {
-    let known = ["quote", "callout", "code", "divider", "toggle", "image", "file", "table", "embed", "view"];
+    let known = ["image", "file", "table", "embed", "view"];
     if known.contains(&ty) {
-        invalid(
-            "type",
-            &format!("the {ty} block type comes in a later story; only paragraph, heading, bulleted, numbered and todo are available now"),
-        )
-        .with_detail("reason", "unsupported")
-        .with_detail("type", ty)
+        invalid("type", &format!("the {ty} block type comes in a later story")).with_detail("reason", "unsupported").with_detail("type", ty)
     } else {
         invalid("type", &format!("unknown block type {ty:?}")).with_detail("reason", "unknown_type")
     }
@@ -1010,6 +614,27 @@ fn level_of(level: Option<u64>, field: &str) -> Result<u8, CmdError> {
 enum Type {
     Text(TextKind),
     Item(ListKind),
+    Quote,
+    Callout,
+    Code,
+    Divider,
+    Toggle,
+}
+
+impl Type {
+    /// An empty block of this type.
+    fn content(self, text: String) -> Content {
+        let boxed = |wrap, text| Content::Box { wrap, text };
+        match self {
+            Type::Text(kind) => Content::Text(TextBlock { kind, text }),
+            Type::Item(kind) => Content::Item { kind, text },
+            Type::Quote => boxed(Wrap::Quote, text),
+            Type::Callout => boxed(Wrap::Callout { kind: CalloutKind::Note }, text),
+            Type::Toggle => boxed(Wrap::Toggle { title: text.clone() }, text),
+            Type::Code => Content::Code(Code { language: String::new(), code: text }),
+            Type::Divider => Content::Divider,
+        }
+    }
 }
 
 fn kind_param(ty: &str, level: Option<u64>, field: &str) -> Result<Type, CmdError> {
@@ -1019,6 +644,11 @@ fn kind_param(ty: &str, level: Option<u64>, field: &str) -> Result<Type, CmdErro
         "bulleted" => Type::Item(ListKind::Bulleted),
         "numbered" => Type::Item(ListKind::Numbered),
         "todo" => Type::Item(ListKind::Todo(false)),
+        "quote" => Type::Quote,
+        "callout" => Type::Callout,
+        "code" => Type::Code,
+        "divider" => Type::Divider,
+        "toggle" => Type::Toggle,
         other => return Err(unsupported_type(other)),
     };
     if level.is_some() {
@@ -1027,87 +657,243 @@ fn kind_param(ty: &str, level: Option<u64>, field: &str) -> Result<Type, CmdErro
     Ok(kind)
 }
 
+/// The properties a block of this content has.
+fn prop_names(content: &Content) -> &'static [&'static str] {
+    match content {
+        Content::Text(TextBlock { kind: TextKind::Heading(_), .. }) => &["level"],
+        Content::Item { kind: ListKind::Todo(_), .. } => &["checked"],
+        Content::Code(_) => &["language"],
+        Content::Box { wrap: Wrap::Callout { .. }, .. } => &["kind", "icon"],
+        _ => &[],
+    }
+}
+
+fn check_names(content: &Content, props: Option<&Map<String, Value>>) -> Result<(), CmdError> {
+    let known = prop_names(content);
+    match props.and_then(|o| o.keys().find(|k| !known.contains(&k.as_str()))) {
+        Some(k) => Err(invalid(&format!("props.{k}"), "this property does not apply to this block type").with_detail("reason", "unsupported")),
+        None => Ok(()),
+    }
+}
+
+/// Sets the properties of `props`, all of them known to the block.
+fn apply_props(content: &mut Content, props: &Map<String, Value>) -> Result<(), CmdError> {
+    let text = |name: &str| props.get(name).and_then(Value::as_str);
+    match content {
+        Content::Text(TextBlock { kind, .. }) => {
+            if let Some(level) = props.get("level").and_then(Value::as_u64) {
+                *kind = TextKind::Heading(level_of(Some(level), "props.level")?);
+            }
+        }
+        Content::Item { kind: ListKind::Todo(state), .. } => {
+            if let Some(checked) = props.get("checked").and_then(Value::as_bool) {
+                *state = checked;
+            }
+        }
+        Content::Code(code) => {
+            if let Some(language) = text("language") {
+                let language = language.trim();
+                if language.contains(|c: char| c.is_control() || c == '`') {
+                    return Err(invalid("props.language", "a language has no backticks or line breaks"));
+                }
+                code.language = language.to_string();
+            }
+        }
+        Content::Box { wrap: Wrap::Callout { kind }, text: held } => {
+            if let Some(name) = text("kind") {
+                *kind =
+                    CalloutKind::from_name(name).ok_or_else(|| invalid("props.kind", "a callout is a note, tip, important, warning or caution"))?;
+            }
+            if let Some(wanted) = text("icon") {
+                let rest = opening_emoji(held).map_or(held.as_str(), |found| found.1);
+                *held = if wanted.is_empty() {
+                    rest.trim_start_matches('\n').to_string()
+                } else {
+                    let icon = emoji::as_icon(wanted).ok_or_else(|| invalid("props.icon", "an icon is one emoji"))?;
+                    format!("{icon} {rest}")
+                };
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The deepest a block of `content` can be put.
+fn depth_limit(content: &Content) -> u8 {
+    if matches!(content, Content::Box { .. }) { DEPTH_MAX - 2 } else { DEPTH_MAX - 1 }
+}
+
+fn too_deep(field: &str) -> CmdError {
+    invalid(field, "blocks cannot nest deeper than 32 levels").with_detail("reason", "too_deep")
+}
+
 fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let ty = p.get("type").and_then(Value::as_str).unwrap_or("");
     let props = p.get("props").and_then(Value::as_object);
-    let known = match ty {
-        "heading" => "level",
-        "todo" => "checked",
-        _ => "",
-    };
-    if let Some(k) = props.and_then(|o| o.keys().find(|k| *k != known)) {
-        return Err(invalid(&format!("props.{k}"), "this property does not apply to this block type").with_detail("reason", "unsupported"));
+    let level = props.and_then(|o| o.get("level")).and_then(Value::as_u64);
+    let kind = kind_param(ty, level.filter(|_| ty == "heading"), "props.level")?;
+    let text = normal(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
+    if kind == Type::Divider && !text.is_empty() {
+        return Err(invalid("markdown", "a divider has no text"));
     }
-    let mut kind = kind_param(ty, props.and_then(|o| o.get("level")).and_then(Value::as_u64), "props.level")?;
-    if let Type::Item(ListKind::Todo(checked)) = &mut kind {
-        *checked = props.and_then(|o| o.get("checked")).and_then(Value::as_bool).unwrap_or(false);
-    }
-    if p.contains_key("parent") && !matches!(kind, Type::Item(_)) {
-        return Err(invalid("parent", "only list items nest under a block for now").with_detail("reason", "unsupported"));
+    let mut content = kind.content(text);
+    check_names(&content, props)?;
+    if let Some(props) = props {
+        apply_props(&mut content, props)?;
     }
     let mut open = open_param(ctx, p, true)?;
     let parent = match p.get("parent") {
         Some(_) => {
             let at = open.find(p, "parent")?;
-            let depth = open.node(at).and_then(Node::item).map(|i| i.depth).ok_or_else(|| invalid("parent", "this block holds no children"))?;
-            if depth + 1 >= MAX_LIST_DEPTH {
-                return Err(invalid("parent", "blocks cannot nest deeper than 32 levels").with_detail("reason", "too_deep"));
+            let (holds, depth) = open.node(at).map_or((false, 0), |n| (n.content.holds(&content), n.depth.saturating_add(1)));
+            if !holds {
+                return Err(invalid("parent", "this block holds no children of that type"));
             }
-            Some((at, depth + 1))
+            if depth > depth_limit(&content) {
+                return Err(too_deep("parent"));
+            }
+            Some((at, depth))
         }
         None => None,
     };
     let (at, depth) = match (p.get("after"), parent) {
         (Some(_), parent) => {
-            let after = open.find(p, "after")?;
-            let depth = open.node(after).map_or(0, Node::depth);
+            let mut after = open.find(p, "after")?;
             if let Some((at, child)) = parent
-                && !(after > at && after < open.subtree_end(at) && depth == child)
+                && !(after > at && after < open.subtree_end(at) && open.node(after).is_some_and(|n| n.depth == child))
             {
                 return Err(invalid("after", "this block is not a child of the parent given"));
             }
-            // A block that is not a list item ends the list: it goes after the whole item,
-            // so the items that follow stay nested.
-            let top = match kind {
-                Type::Text(_) => (0..=after).rev().find(|i| open.node(*i).is_some_and(|n| n.depth() == 0)).unwrap_or(after),
-                Type::Item(_) => after,
-            };
-            (open.subtree_end(top), depth)
+            // A block that is not a list item ends the list: it goes after the whole item, so the
+            // items that follow stay nested.
+            while parent.is_none()
+                && !content.is_item()
+                && open.node(after).is_some_and(|n| n.content.is_item())
+                && let Some(up) = open.parent(after).filter(|u| open.node(*u).is_some_and(|n| n.content.is_item()))
+            {
+                after = up;
+            }
+            (open.subtree_end(after), open.node(after).map_or(0, |n| n.depth))
         }
         (None, Some((at, depth))) => (open.subtree_end(at), depth),
         (None, None) => (open.nodes.len(), 0),
     };
-    let text = normal(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
-    let content = match kind {
-        Type::Text(kind) => Content::Text(TextBlock { kind, text }),
-        Type::Item(kind) => Content::Item(ListItem { depth, kind, text }),
-    };
     let id = ctx.new_id()?;
+    let mut node = Node::new(id, depth, content);
     // A new item follows the list it is put in.
-    let from = match &content {
-        Content::Item(new) => {
-            let near = at.checked_sub(1).and_then(|i| open.node(i));
-            near.filter(|n| n.item().is_some_and(|x| x.depth > 0 || (x.kind == ListKind::Numbered) == (new.kind == ListKind::Numbered)))
-                .and_then(|n| n.from)
-        }
-        _ => None,
-    };
-    open.nodes.insert(at.min(open.nodes.len()), Node { id, from, origin: None, content });
+    if let Content::Item { kind, .. } = &node.content {
+        let numbered = *kind == ListKind::Numbered;
+        let near = at.checked_sub(1).and_then(|i| open.node(i));
+        node.at = near
+            .filter(|n| match &n.content {
+                Content::Item { kind, .. } => n.depth > 0 || (*kind == ListKind::Numbered) == numbered,
+                _ => false,
+            })
+            .and_then(|n| n.at)
+            .map(|a| At { item: None, ..a });
+    }
+    open.nodes.insert(at.min(open.nodes.len()), node);
     let rev = stage(ctx, &mut open, "markdown")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
+}
+
+fn no_text() -> CmdError {
+    invalid("block", "this block has no text (it is kept as it is)").with_detail("reason", "no_text")
 }
 
 fn set_text(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
     let text = normal(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
-    let node = open
-        .nodes
-        .get_mut(i)
-        .filter(|n| n.text().is_some())
-        .ok_or_else(|| invalid("block", "this block has no text (it is kept as it is)").with_detail("reason", "no_text"))?;
+    let node = open.nodes.get_mut(i).filter(|n| n.text().is_some()).ok_or_else(no_text)?;
     node.set_text(text);
     Ok(json!({ "rev": stage(ctx, &mut open, "markdown")? }))
+}
+
+/// The text of a code block as inline Markdown that shows the same characters: marks are escaped,
+/// lines end in hard breaks, and each run of blank lines starts another paragraph.
+fn literal_markdown(code: &str) -> Vec<String> {
+    let mut groups: Vec<Vec<String>> = vec![Vec::new()];
+    for line in code.split('\n') {
+        if line.trim().is_empty() {
+            if groups.last().is_some_and(|g| !g.is_empty()) {
+                groups.push(Vec::new());
+            }
+            continue;
+        }
+        let lead = line.len() - line.trim_start_matches([' ', '\t']).len();
+        // What would start a block is escaped by the writer of the block itself.
+        let bullet = line.get(lead..).is_some_and(|r| r == "*" || r.starts_with("* "));
+        let mut out = String::with_capacity(line.len());
+        for (at, c) in line.char_indices() {
+            match c {
+                '<' => out.push_str("&lt;"),
+                '*' if bullet && at == lead => out.push(c),
+                '\\' | '`' | '*' | '_' | '[' | ']' | '&' | '~' => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                c => out.push(c),
+            }
+        }
+        if let Some(group) = groups.last_mut() {
+            group.push(out);
+        }
+    }
+    let mut out: Vec<String> = groups.into_iter().filter(|g| !g.is_empty()).map(|g| g.join("\\\n")).collect();
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn one_line(text: &str) -> String {
+    text.replace("\\\n", " ").replace('\n', " ")
+}
+
+/// Turns block `i` into `kind`, keeping its text. The blocks it cannot hold move out after it.
+fn convert(ctx: &Ctx<'_>, open: &mut Open, i: usize, kind: Type) -> Result<(), CmdError> {
+    let incompatible = || invalid("block", "this block cannot be turned into that type (it is kept as it is)").with_detail("reason", "incompatible");
+    let node = open.node(i).ok_or_else(incompatible)?;
+    let text = node.text().ok_or_else(incompatible)?.to_string();
+    let (was, depth) = (node.content.clone(), node.depth);
+    if kind == Type::Divider {
+        return Err(incompatible());
+    }
+    // Code, and the same kind of container, stay as they are.
+    if matches!((&was, kind), (Content::Code(_), Type::Code) | (Content::Box { wrap: Wrap::Quote, .. }, Type::Quote))
+        || matches!((&was, kind), (Content::Box { wrap: Wrap::Callout { .. }, .. }, Type::Callout))
+        || matches!((&was, kind), (Content::Box { wrap: Wrap::Toggle { .. }, .. }, Type::Toggle))
+    {
+        return Ok(());
+    }
+    let mut groups = match &was {
+        Content::Code(code) => literal_markdown(&code.code),
+        _ => vec![text],
+    };
+    if matches!(kind, Type::Toggle) || matches!((&was, kind), (Content::Code(_), Type::Text(TextKind::Heading(_)))) {
+        groups = vec![one_line(&groups.join(" "))];
+    }
+    let mut groups = groups.into_iter();
+    let first = groups.next().unwrap_or_default();
+    let mut content = kind.content(first);
+    // A to-do stays ticked.
+    if let (Content::Item { kind: old @ ListKind::Todo(_), .. }, Content::Item { kind: new @ ListKind::Todo(_), .. }) = (&was, &mut content) {
+        *new = *old;
+    }
+    // An item that stops being one leaves its list.
+    let depth = if was.is_item() && !matches!(content, Content::Item { .. } | Content::Box { .. }) { open.list_base(i) } else { depth };
+    let under = if content.holds(&Content::paragraph(String::new())) { depth.saturating_add(1) } else { depth };
+    let more: Vec<Node> = groups.map(|t| Ok(Node::new(ctx.new_id()?, under, Content::paragraph(t)))).collect::<Result<_, CmdError>>()?;
+    let end = if under == depth { open.subtree_end(i) } else { i + 1 };
+    if let Some(node) = open.nodes.get_mut(i) {
+        node.make(content);
+        node.depth = depth;
+    }
+    let end = end.min(open.nodes.len());
+    open.nodes.splice(end..end, more);
+    Ok(())
 }
 
 fn turn_into(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -1115,18 +901,33 @@ fn turn_into(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let kind = kind_param(ty, p.get("level").and_then(Value::as_u64), "level")?;
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
-    let incompatible = || invalid("block", "this block cannot be turned into text (it is kept as it is)").with_detail("reason", "incompatible");
-    let node = open.nodes.get_mut(i).ok_or_else(incompatible)?;
-    let text = node.text().ok_or_else(incompatible)?.to_string();
-    match kind {
-        Type::Text(kind) => node.make_text(kind, text),
-        Type::Item(kind) => {
-            // A to-do stays ticked.
-            let keep = node.item().map(|i| i.kind).filter(|k| matches!((k, kind), (ListKind::Todo(_), ListKind::Todo(_))));
-            node.make_item(keep.unwrap_or(kind), text);
+    convert(ctx, &mut open, i, kind)?;
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+}
+
+fn set_props(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let props = p.get("props").and_then(Value::as_object).ok_or_else(|| invalid("props", "required"))?;
+    let mut open = open_param(ctx, p, true)?;
+    let i = open.find(p, "block")?;
+    let node = open.nodes.get_mut(i).ok_or_else(CmdError::internal)?;
+    check_names(&node.content, Some(props))?;
+    let was = node.text().map(str::to_string);
+    apply_props(&mut node.content, props)?;
+    let (page, block, is) = (open.page.id, node.id, node.text().map(str::to_string));
+    let rev = stage(ctx, &mut open, "props")?;
+    // A callout's emoji is written before its text: a caret in the text stays where it is in it.
+    if let (Some(was), Some(is)) = (was, is)
+        && was != is
+    {
+        let kept = was.chars().rev().zip(is.chars().rev()).take_while(|(a, b)| a == b).count();
+        let (old, new) = (was.chars().count() - kept, is.chars().count() - kept);
+        if let Some(s) = ctx.session().edit_state().borrow_mut().selection.as_mut().filter(|s| s.page == page && s.block == block) {
+            for at in [&mut s.from, &mut s.to] {
+                *at = if *at >= old { *at - old + new } else { (*at).min(new) };
+            }
         }
     }
-    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+    Ok(json!({ "rev": rev }))
 }
 
 fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -1138,13 +939,30 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
-/// Moves the item at `i` and what is under it one level in (`deeper`) or out.
-fn shift(open: &mut Open, i: usize, deeper: bool) {
+/// Moves the block at `i` and what is under it one level in.
+fn deepen(open: &mut Open, i: usize) {
     let end = open.subtree_end(i);
     for node in open.nodes.iter_mut().take(end).skip(i) {
-        if let Content::Item(item) = &mut node.content {
-            item.depth = if deeper { item.depth.saturating_add(1) } else { item.depth.saturating_sub(1) };
-        }
+        node.depth = node.depth.saturating_add(1);
+    }
+}
+
+/// Moves the block at `i` and what is under it out of the block they are under. An item under an
+/// item stays where it is (the items after it become its own); any other block goes after the
+/// whole of its parent.
+fn lift(open: &mut Open, i: usize) {
+    let Some(p) = open.parent(i) else { return };
+    let (end, parent_end) = (open.subtree_end(i), open.subtree_end(p));
+    let by = match (open.node(i), open.node(p)) {
+        (Some(n), Some(up)) => n.depth.saturating_sub(up.depth),
+        _ => return,
+    };
+    let items = open.node(i).is_some_and(|n| n.content.is_item()) && open.node(p).is_some_and(|n| n.content.is_item());
+    for node in open.nodes.iter_mut().take(end).skip(i) {
+        node.depth = node.depth.saturating_sub(by);
+    }
+    if !items && let Some(range) = open.nodes.get_mut(i..parent_end) {
+        range.rotate_left(end - i);
     }
 }
 
@@ -1152,27 +970,30 @@ fn indent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let no = |reason: &str| CmdError::disabled("block.indent", reason);
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
-    if open.node(i).and_then(Node::item).is_none() {
-        return Err(no("only_list_items_nest_for_now"));
+    let content = open.node(i).map(|n| n.content.clone()).ok_or_else(CmdError::internal)?;
+    if !content.is_item() && !content.is_paragraph() {
+        return Err(no("only_list_items_and_paragraphs_nest"));
     }
-    if !open.has_previous_sibling(i) {
-        return Err(no("no_previous_sibling"));
+    let previous = open.previous_sibling(i).and_then(|p| open.node(p)).ok_or_else(|| no("no_previous_sibling"))?;
+    if !previous.content.holds(&content) {
+        return Err(no("previous_block_holds_no_children"));
     }
-    let deepest = open.nodes.iter().take(open.subtree_end(i)).skip(i).map(Node::depth).max().unwrap_or(0);
-    if deepest + 1 >= MAX_LIST_DEPTH {
+    // Every block under this one goes one deeper too.
+    let too_deep = open.nodes.iter().take(open.subtree_end(i)).skip(i).any(|n| n.depth >= depth_limit(&n.content));
+    if too_deep {
         return Err(no("too_deep"));
     }
-    shift(&mut open, i, true);
+    deepen(&mut open, i);
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
 fn outdent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
-    if open.node(i).map_or(0, Node::depth) == 0 {
+    if open.parent(i).is_none() {
         return Err(CmdError::disabled("block.outdent", "already_at_top_level"));
     }
-    shift(&mut open, i, false);
+    lift(&mut open, i);
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
@@ -1181,7 +1002,7 @@ fn set_checked(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut open = open_param(ctx, p, true)?;
     let i = open.find(p, "block")?;
     match open.nodes.get_mut(i).map(|n| &mut n.content) {
-        Some(Content::Item(ListItem { kind: ListKind::Todo(state), .. })) => *state = checked,
+        Some(Content::Item { kind: ListKind::Todo(state), .. }) => *state = checked,
         _ => return Err(invalid("block", "this block is not a to-do").with_detail("reason", "not_a_todo")),
     }
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
@@ -1272,6 +1093,7 @@ fn shortcut(before: &[char]) -> Option<(Type, &'static str)> {
         "-" | "*" => (Type::Item(ListKind::Bulleted), "bulleted"),
         "1." => (Type::Item(ListKind::Numbered), "numbered"),
         "[]" | "[ ]" => (Type::Item(ListKind::Todo(false)), "todo"),
+        ">" => (Type::Quote, "quote"),
         _ => return None,
     })
 }
@@ -1314,21 +1136,18 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let new_text = collect(&new_chars);
     let caret_at = c.from + ins.len();
     // A Markdown shortcut: a block mark at the start of a paragraph, then a space.
-    let paragraph = matches!(c.content, Content::Text(TextBlock { kind: TextKind::Paragraph, .. }));
-    let mark = if paragraph && typed == " " && c.from == c.to { shortcut(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
+    let mark = if c.content.is_paragraph() && typed == " " && c.from == c.to { shortcut(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
     c.node()?.set_text(new_text);
-    let convert = |node: &mut Node, kind: Type| {
-        let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
-        match kind {
-            Type::Text(kind) => node.make_text(kind, rest),
-            Type::Item(kind) => node.make_item(kind, rest),
-        }
-    };
+    let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
     // A mark whose block cannot be written here stays the text that was typed.
     let mark = mark.filter(|(kind, _)| {
+        let holder = c.open.parent(c.i).and_then(|p| c.open.node(p));
+        if holder.is_some_and(|h| !h.content.holds(&kind.content(String::new()))) {
+            return false;
+        }
         let typed = c.open.nodes.clone();
         if let Some(node) = c.open.nodes.get_mut(c.i) {
-            convert(node, *kind);
+            node.make(kind.content(rest.clone()));
         }
         normalize(&mut c.open.nodes);
         let written = c.open.render("text").is_ok();
@@ -1341,7 +1160,7 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let mid = final_text(ctx, &c.open, body)?;
         ctx.set_mid(&c.open.page.path, mid.as_bytes());
         ctx.session().block_ids().borrow_mut().put(&c.open.page.path, &digest(mid.as_bytes()), ids(&c.open));
-        convert(c.node()?, kind);
+        c.node()?.make(kind.content(rest));
         set_selection(ctx, page, c.block, 0, 0);
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")?, "converted": name }));
@@ -1409,14 +1228,24 @@ fn text_kind(content: &Content) -> TextKind {
     }
 }
 
-fn unchanged(ctx: &mut Ctx<'_>, c: &mut Caret) -> CmdResult {
-    let rev = stage(ctx, &mut c.open, "text")?;
-    Ok(json!({ "rev": rev, "changed": false }))
+/// Nothing to change: nothing is written.
+fn unchanged(c: &Caret) -> CmdResult {
+    Ok(json!({ "rev": rev_of(c.open.text.as_bytes()), "changed": false }))
 }
 
-/// `text` as it joins a block: a heading is one line.
+/// `text` as it joins a block: a heading and a toggle title are one line.
 fn join_text(into: &Content, text: &str) -> String {
-    if matches!(into, Content::Text(TextBlock { kind: TextKind::Heading(_), .. })) { text.replace('\n', " ") } else { text.to_string() }
+    let single = matches!(into, Content::Text(TextBlock { kind: TextKind::Heading(_), .. }) | Content::Box { wrap: Wrap::Toggle { .. }, .. });
+    if single { one_line(text) } else { text.to_string() }
+}
+
+/// Removes block `i` alone (what is under it moves out) and says so.
+fn drop_block(ctx: &mut Ctx<'_>, c: &mut Caret, i: usize) -> CmdResult {
+    if i < c.open.nodes.len() {
+        c.open.nodes.remove(i);
+        c.open.removed_at = Some(i);
+    }
+    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
 }
 
 fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -1442,38 +1271,67 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
     }
     if backward {
-        // At the start of the block: a heading or list item becomes a paragraph.
-        if !matches!(c.content, Content::Text(TextBlock { kind: TextKind::Paragraph, .. })) {
-            c.node()?.make_text(TextKind::Paragraph, own);
+        // At the start of the block: any other block becomes a paragraph.
+        if !c.content.is_paragraph() {
+            convert(ctx, &mut c.open, c.i, Type::Text(TextKind::Paragraph))?;
             set_selection(ctx, page, c.block, 0, 0);
             return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
         }
-        let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(ctx, &mut c) };
-        let Some(prev) = c.open.nodes.get_mut(prev_i) else { return unchanged(ctx, &mut c) };
-        let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(ctx, &mut c) };
-        if prev_text.is_empty() {
-            c.open.nodes.remove(prev_i);
-            c.open.removed_at = Some(prev_i);
-            return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
+        let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(&c) };
+        let Some(prev) = c.open.node(prev_i) else { return unchanged(&c) };
+        if prev.content == Content::Divider {
+            set_selection(ctx, page, c.block, 0, 0);
+            return drop_block(ctx, &mut c, prev_i);
+        }
+        let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(&c) };
+        let childless = c.open.subtree_end(prev_i) == c.i;
+        if prev_text.is_empty() && childless {
+            return drop_block(ctx, &mut c, prev_i);
+        }
+        let at = count(&prev_text);
+        // Text does not become code: the caret goes to the end of the code.
+        if matches!(prev.content, Content::Code(_)) {
+            let block = prev.id;
+            set_selection(ctx, page, block, at, at);
+            if own.is_empty() {
+                let i = c.i;
+                return drop_block(ctx, &mut c, i);
+            }
+            return unchanged(&c);
         }
         let merged = format!("{prev_text}{}", join_text(&prev.content, &own));
         let prev_block = prev.id;
-        prev.set_text(merged);
-        c.open.nodes.remove(c.i);
-        c.open.removed_at = Some(c.i);
-        let at = count(&prev_text);
+        if let Some(prev) = c.open.nodes.get_mut(prev_i) {
+            prev.set_text(merged);
+        }
         set_selection(ctx, page, prev_block, at, at);
-        return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
+        let i = c.i;
+        return drop_block(ctx, &mut c, i);
     }
-    // At the end of the block: the next text block joins this one.
+    // At the end of the block: the next text joins this one.
     let next_i = c.i + 1;
-    let Some(next) = c.open.node(next_i).and_then(Node::text) else { return unchanged(ctx, &mut c) };
+    let Some(next) = c.open.node(next_i) else { return unchanged(&c) };
+    if next.content == Content::Divider {
+        set_selection(ctx, page, c.block, len, len);
+        return drop_block(ctx, &mut c, next_i);
+    }
+    let joins = matches!(next.content, Content::Text(_) | Content::Item { .. });
+    let Some(next) = next.text().filter(|t| joins && (t.is_empty() || !matches!(c.content, Content::Code(_)))) else {
+        return unchanged(&c);
+    };
     let merged = format!("{own}{}", join_text(&c.content, next));
     c.node()?.set_text(merged);
-    c.open.nodes.remove(next_i);
-    c.open.removed_at = Some(next_i);
     set_selection(ctx, page, c.block, len, len);
-    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
+    drop_block(ctx, &mut c, next_i)
+}
+
+/// What Enter at the end of a paragraph typed as a block mark makes: a code block or a divider.
+fn enter_shortcut(text: &str) -> Option<(Content, &'static str)> {
+    if text == "---" {
+        return Some((Content::Divider, "divider"));
+    }
+    let language = text.strip_prefix("```")?.trim();
+    (!language.contains(['`', '\n'])).then(|| (Content::Code(Code { language: language.to_string(), code: String::new() }), "code"))
 }
 
 fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
@@ -1481,49 +1339,172 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let page = c.open.page.id;
     let left = collect(c.chars.get(..c.from).unwrap_or(&[]));
     let right = collect(c.chars.get(c.to..).unwrap_or(&[]));
-    let item = match &c.content {
-        Content::Item(i) => Some(i.clone()),
-        _ => None,
-    };
-    // Enter in an empty item: one level out; at the top level the list ends with a paragraph.
-    if let Some(empty) = item.as_ref().filter(|i| i.text.is_empty()) {
-        if empty.depth > 0 {
-            shift(&mut c.open, c.i, false);
+    // Enter in code is a line break.
+    if matches!(c.content, Content::Code(_)) {
+        let at = c.from + 1;
+        c.node()?.set_text(format!("{left}\n{right}"));
+        set_selection(ctx, page, c.block, at, at);
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
+    }
+    let depth = c.open.node(c.i).map_or(0, |n| n.depth);
+    // Enter in an empty last paragraph of a quote, callout or toggle: it goes after the container.
+    let holder = c.open.parent(c.i).filter(|p| c.open.node(*p).is_some_and(|n| matches!(n.content, Content::Box { .. })));
+    if let Some(holder) = holder.filter(|_| c.content.is_paragraph() && c.chars.is_empty())
+        && c.i + 1 == c.open.subtree_end(holder)
+    {
+        lift(&mut c.open, c.i);
+        set_selection(ctx, page, c.block, 0, 0);
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
+    }
+    // Enter in an empty item: one level out; at the top of its list it becomes a paragraph.
+    if c.content.is_item() && c.chars.is_empty() {
+        if c.open.parent(c.i).and_then(|p| c.open.node(p)).is_some_and(|n| n.content.is_item()) {
+            lift(&mut c.open, c.i);
         } else {
-            c.node()?.make_text(TextKind::Paragraph, String::new());
+            c.node()?.make(Content::paragraph(String::new()));
         }
         set_selection(ctx, page, c.block, 0, 0);
         let rev = stage(ctx, &mut c.open, "text")?;
         return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
     }
     let id = ctx.new_id()?;
-    let from = item.as_ref().and_then(|_| c.open.node(c.i)?.from);
-    let (at, content) = match item {
-        Some(item) => {
+    // Before the text of a quote, callout or toggle: an empty paragraph goes before it, so that the
+    // text does not move past what the block holds.
+    if matches!(c.content, Content::Box { .. }) && c.from == 0 && c.to == 0 && !c.chars.is_empty() {
+        c.open.nodes.insert(c.i, Node::new(id, depth, Content::paragraph(String::new())));
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": id.to_string(), "rev": rev }));
+    }
+    if c.content.is_paragraph()
+        && c.from == c.chars.len()
+        && let Some((content, name)) = enter_shortcut(&left)
+    {
+        let divider = content == Content::Divider;
+        c.node()?.make(content);
+        // The divider holds no caret: a new paragraph after it does.
+        let block = if divider {
+            let at = c.i + 1;
+            c.open.nodes.insert(at.min(c.open.nodes.len()), Node::new(id, depth, Content::paragraph(String::new())));
+            id
+        } else {
+            c.block
+        };
+        set_selection(ctx, page, block, 0, 0);
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": block.to_string(), "rev": rev, "converted": name }));
+    }
+    let (at, node) = match &c.content {
+        Content::Item { kind, .. } => {
+            let kind = if matches!(kind, ListKind::Todo(_)) { ListKind::Todo(false) } else { *kind };
+            let from = c.open.node(c.i).and_then(|n| n.at).map(|a| At { item: None, ..a });
             let fresh = |depth, text| {
-                let kind = if matches!(item.kind, ListKind::Todo(_)) { ListKind::Todo(false) } else { item.kind };
-                Content::Item(ListItem { depth, kind, text })
+                let mut node = Node::new(id, depth, Content::Item { kind, text });
+                node.at = from;
+                node
             };
             if c.from == 0 && c.to == 0 {
                 // At the start: an empty item goes before; the item and its caret stay.
-                (c.i, fresh(item.depth, String::new()))
+                (c.i, fresh(depth, String::new()))
             } else {
                 // With children, the new item is the first of them, so they stay together.
-                let parent = c.open.subtree_end(c.i) > c.i + 1 && item.depth + 1 < MAX_LIST_DEPTH;
+                let parent = c.open.subtree_end(c.i) > c.i + 1 && depth + 1 < DEPTH_MAX;
                 c.node()?.set_text(left);
                 set_selection(ctx, page, id, 0, 0);
-                (c.i + 1, fresh(item.depth + u8::from(parent), right))
+                (c.i + 1, fresh(depth.saturating_add(u8::from(parent)), right))
             }
         }
-        None => {
+        content => {
+            // After a quote, callout or toggle comes a paragraph, past what it holds.
+            let at = if matches!(content, Content::Box { .. }) { c.open.subtree_end(c.i) } else { c.i + 1 };
             c.node()?.set_text(left);
             set_selection(ctx, page, id, 0, 0);
-            (c.i + 1, Content::Text(TextBlock { kind: TextKind::Paragraph, text: right }))
+            (at, Node::new(id, depth, Content::paragraph(right)))
         }
     };
-    c.open.nodes.insert(at, Node { id, from, origin: None, content });
+    c.open.nodes.insert(at.min(c.open.nodes.len()), node);
     let rev = stage(ctx, &mut c.open, "text")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
+}
+
+// ---- lines of code ----
+
+/// The indentation `code` already uses: a tab, else the smallest run of 2 to 8 spaces, else 4
+/// spaces. One space is the alignment of a comment, a longer run that of something else.
+fn indent_unit(code: &str) -> String {
+    let lines = || code.split('\n').filter(|l| !l.trim().is_empty());
+    if lines().any(|l| l.starts_with('\t')) {
+        return "\t".to_string();
+    }
+    let spaces = lines().map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| (2..=8).contains(n)).min();
+    " ".repeat(spaces.unwrap_or(4))
+}
+
+/// `code` with the lines of the characters `[from, to]` one level further in (`deeper`) or out, and
+/// where those two offsets are then. A selection that ends where a line starts leaves that line.
+fn reindented(code: &str, from: usize, to: usize, deeper: bool) -> (String, usize, usize) {
+    let unit = indent_unit(code);
+    let wide = if unit == "\t" { 4 } else { unit.len() };
+    let line_of = |at: usize| code.chars().take(at).filter(|c| *c == '\n').count();
+    let first = line_of(from);
+    let last = line_of(if to > from { to - 1 } else { to });
+    let mut out = String::with_capacity(code.len());
+    // Where each line starts, before and after.
+    let (mut start, mut now) = (0, 0);
+    let (mut new_from, mut new_to) = (from, to);
+    for (n, line) in code.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let chosen = (first..=last).contains(&n);
+        let (added, taken) = if !chosen {
+            (0, 0)
+        } else if deeper {
+            (if line.is_empty() && first != last { 0 } else { unit.len() }, 0)
+        } else if line.starts_with('\t') {
+            (0, 1)
+        } else {
+            (0, (line.len() - line.trim_start_matches(' ').len()).min(wide))
+        };
+        if added > 0 {
+            out.push_str(&unit);
+        }
+        out.push_str(line.get(taken..).unwrap_or(""));
+        let len = line.chars().count();
+        for (old, new) in [(from, &mut new_from), (to, &mut new_to)] {
+            if (start..=start + len).contains(&old) {
+                *new = now + (old - start + added).saturating_sub(taken);
+            }
+        }
+        start += len + 1;
+        now += len + added - taken + 1;
+    }
+    (out, new_from, new_to)
+}
+
+fn indent_lines(ctx: &mut Ctx<'_>, command: &str, deeper: bool) -> CmdResult {
+    let mut c = caret(ctx, command)?;
+    if !matches!(c.content, Content::Code(_)) {
+        return Err(CmdError::disabled(command, "not_in_code"));
+    }
+    let code = collect(&c.chars);
+    let (new, from, to) = reindented(&code, c.from, c.to, deeper);
+    if new == code {
+        return unchanged(&c);
+    }
+    let page = c.open.page.id;
+    c.node()?.set_text(new);
+    set_selection(ctx, page, c.block, from, to);
+    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
+}
+
+fn text_indent_lines(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    indent_lines(ctx, "text.indentLines", true)
+}
+
+fn text_outdent_lines(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    indent_lines(ctx, "text.outdentLines", false)
 }
 
 // ---- inline marks and links (US-L1-14) ----
@@ -1534,10 +1515,10 @@ fn not_held() -> CmdError {
 
 /// Writes an inline change of the caret's block; `None`: there was nothing to change.
 fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Changed>) -> CmdResult {
-    let Some(change) = change else { return unchanged(ctx, &mut c) };
+    let Some(change) = change else { return unchanged(&c) };
     let page = c.open.page.id;
     if change.text == collect(&c.chars) {
-        return unchanged(ctx, &mut c);
+        return unchanged(&c);
     }
     // The block writer must not turn a link or an image of the text into literal text.
     if !block_holds(text_kind(&c.content), &change.text, defs) {
@@ -1573,12 +1554,20 @@ fn arm(ctx: &mut Ctx<'_>, c: &Caret, name: &'static str, mark: Marks) -> Value {
     json!({ "rev": rev, "armed": armed })
 }
 
+fn no_marks_in_code(c: &Caret) -> Result<(), CmdError> {
+    if matches!(c.content, Content::Code(_)) {
+        return Err(invalid("block", "code is plain text: it has no marks or links").with_detail("reason", "code"));
+    }
+    Ok(())
+}
+
 fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let name = p.get("mark").and_then(Value::as_str).unwrap_or("");
     let (Some(name), Some(mark)) = (["bold", "italic", "strike", "code"].into_iter().find(|n| *n == name), mark_named(name)) else {
         return Err(invalid("mark", "bold, italic, strike or code"));
     };
     let c = caret(ctx, "text.toggleMark")?;
+    no_marks_in_code(&c)?;
     if c.from == c.to {
         return Ok(arm(ctx, &c, name, mark));
     }
@@ -1634,6 +1623,7 @@ fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     let url = url.and_then(Value::as_str).map(destination).transpose()?;
     let c = caret(ctx, "text.setLink")?;
+    no_marks_in_code(&c)?;
     // The destination, and the text to insert where nothing is selected.
     let (dest, label) = match target {
         Some(r) => {
@@ -1651,7 +1641,7 @@ fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     apply_inline(ctx, c, &defs, change)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 14] {
+pub(crate) fn specs() -> [CommandSpec; 17] {
     let spec = |id, label, location, shortcut, params, mutates, enabled, run| CommandSpec {
         id,
         label,
@@ -1666,6 +1656,7 @@ pub(crate) fn specs() -> [CommandSpec; 14] {
         spec("page.get", "Get page", "Page › Get", None, &PAGE_GET_FIELDS, false, enabled, page_get),
         spec("block.insert", "Insert block", "Block › Insert", None, &INSERT_FIELDS, true, enabled, insert),
         spec("block.setText", "Set block text", "Block › Set text", None, &SET_TEXT_FIELDS, true, enabled, set_text),
+        spec("block.setProps", "Set block properties", "Block › Properties", None, &SET_PROPS_FIELDS, true, enabled, set_props),
         spec("block.turnInto", "Turn block into", "Block › Turn into", Some("Mod+/"), &TURN_FIELDS, true, enabled, turn_into),
         spec("block.delete", "Delete block", "Block › Delete", None, &BLOCK_FIELDS, true, enabled, delete),
         spec("block.indent", "Indent block", "Block › Indent", Some("Tab"), &BLOCK_FIELDS, true, enabled, indent),
@@ -1675,6 +1666,8 @@ pub(crate) fn specs() -> [CommandSpec; 14] {
         spec("text.insert", "Insert text", "Edit › Insert text", None, &INSERT_TEXT_FIELDS, true, caret_enabled, text_insert),
         spec("text.delete", "Delete text", "Edit › Delete text", None, &DELETE_TEXT_FIELDS, true, caret_enabled, text_delete),
         spec("text.splitBlock", "Split block", "Edit › Split block", Some("Enter"), &[], true, caret_enabled, split_block),
+        spec("text.indentLines", "Indent lines of code", "Edit › Indent lines", Some("Tab"), &[], true, caret_enabled, text_indent_lines),
+        spec("text.outdentLines", "Outdent lines of code", "Edit › Outdent lines", Some("Shift+Tab"), &[], true, caret_enabled, text_outdent_lines),
         spec("text.toggleMark", "Toggle mark", "Format › Mark", None, &TOGGLE_MARK_FIELDS, true, caret_enabled, text_toggle_mark),
         spec("text.setLink", "Set link", "Format › Link", Some("Mod+K"), &SET_LINK_FIELDS, true, caret_enabled, text_set_link),
     ]

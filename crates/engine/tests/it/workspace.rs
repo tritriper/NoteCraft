@@ -52,6 +52,8 @@ fn params_for(id: &str) -> Value {
         "block.setText" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "markdown": "x" }),
         "block.turnInto" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "type": "paragraph" }),
         "block.indent" | "block.outdent" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP" }),
+        "block.setProps" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "props": {} }),
+        "text.indentLines" | "text.outdentLines" => json!({}),
         "block.setChecked" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "checked": true }),
         "block.delete" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP" }),
         "text.insert" => json!({ "text": "x" }),

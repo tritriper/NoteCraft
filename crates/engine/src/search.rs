@@ -99,23 +99,26 @@ impl Lines<'_> {
 
 /// The links of the page at `path` to files of the workspace, in the order they are written;
 /// `None` when it holds more than the graph does.
-fn outgoing(path: &str, body: &str) -> Option<Vec<Out>> {
+/// The body starts at byte `from` of `text`; the whole file is read, so that two rules at the head of
+/// the body are not taken for front matter.
+fn outgoing(path: &str, text: &str, from: usize) -> Option<Vec<Out>> {
+    let body = text.get(from..)?;
     let folder = linkpath::folder_of(path);
     let mut seen = HashSet::new();
     let mut lines = Lines { body, start: 0, end: 0, plain: None };
-    let links = text_links(body, LINKS_MAX).ok()?;
+    let links = text_links(text, LINKS_MAX).ok()?;
     Some(
         links
             .into_iter()
             .filter_map(|link| {
                 let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
                 let words = link.text.as_deref().unwrap_or("");
-                let snippet = if seen.insert(named.clone()) { lines.snippet(link.at, words) } else { String::new() };
+                let snippet = if seen.insert(named.clone()) { lines.snippet(link.at.saturating_sub(from), words) } else { String::new() };
                 let mut said: String = link.label.chars().take(SNIPPET_MAX).collect();
                 if link.label.chars().nth(SNIPPET_MAX).is_some() {
                     said.push('…');
                 }
-                Some(Out { snippet, words: said, at: link.at, dest: link.dest, target: named })
+                Some(Out { snippet, words: said, at: link.at.saturating_sub(from), dest: link.dest, target: named })
             })
             .collect(),
     )
@@ -178,7 +181,7 @@ impl SearchState {
         let (_, body) = frontmatter::split_front_matter(&text);
         let title = meta.title.clone().unwrap_or_default();
         self.index.upsert(path, Doc { title: &title, body, modified });
-        let links = outgoing(path, body);
+        let links = outgoing(path, &text, text.len() - body.len());
         let info = Info {
             unchecked: cut || links.is_none(),
             id,

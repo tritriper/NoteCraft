@@ -69,7 +69,7 @@ impl Seen {
     }
 
     /// The bytes decide: a touch or a checkout that only moves the modification time is no change.
-    fn same(&self, other: &Seen) -> bool {
+    pub(crate) fn same(&self, other: &Seen) -> bool {
         self.rev == other.rev
     }
 }
@@ -99,9 +99,20 @@ pub(crate) fn note_written(snapshot: &mut Snapshot, path: &str, after: Option<Se
 /// The page files now, and how many of them were read. A file whose size and modification time
 /// are those of `before` is not read again.
 pub(crate) fn walk(files: &dyn Files, workspace_id: Option<&str>, before: &Snapshot, now_ms: u64) -> Result<(Snapshot, usize), CmdError> {
+    walk_below(files, workspace_id, before, now_ms, ROOT)
+}
+
+/// [`walk`] of the folder `top` and what lies below it.
+pub(crate) fn walk_below(
+    files: &dyn Files,
+    workspace_id: Option<&str>,
+    before: &Snapshot,
+    now_ms: u64,
+    top: &str,
+) -> Result<(Snapshot, usize), CmdError> {
     let limit = || CmdError::new(ErrorCode::Io, "the page tree is too large to scan").with_detail("reason", "scan_limit");
     let mut out = Snapshot::new();
-    let mut stack = vec![(ROOT.to_string(), 0usize)];
+    let mut stack = vec![(top.to_string(), top.matches('/').count())];
     let (mut count, mut reads) = (0usize, 0usize);
     while let Some((folder, depth)) = stack.pop() {
         let entries = files.list(&folder)?;

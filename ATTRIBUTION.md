@@ -18,3 +18,21 @@ Screenshots of other vendors' software are never committed. Font files belong in
 |---|---|---|---|---|
 
 No asset files yet.
+
+## Dependencies recorded here
+
+Crates added for the folder watcher (ADR 0019), used unmodified; licences from their manifests.
+`bitflags`, `libc`, `log`, `objc2-core-foundation` and `windows-sys` 0.61, which it also uses, are shared
+with other dependencies.
+
+| Crate | Version | Declared licence | Alternative used |
+|---|---|---|---|
+| notify | 9.0.1 | CC0-1.0 | CC0-1.0 |
+| notify-types | 2.3.1 | MIT OR Apache-2.0 | MIT |
+| inotify, inotify-sys (Linux, FreeBSD) | 0.11.5, 0.1.8 | ISC | ISC |
+| kqueue, kqueue-sys (BSD) | 1.2.1, 1.1.2 | MIT | MIT |
+| mio (Linux, BSD) | 1.2.6 | MIT | MIT |
+| walkdir, same-file | 2.5.1, 1.0.6 | Unlicense/MIT | MIT |
+| xxhash-rust | 0.8.21 | BSL-1.0 | BSL-1.0 |
+| objc2-core-services (macOS) | 0.3.2 | Zlib OR Apache-2.0 OR MIT | MIT |
+| windows-sys, windows-link (Windows) | 0.101.0 | MIT OR Apache-2.0 | MIT |

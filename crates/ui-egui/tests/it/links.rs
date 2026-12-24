@@ -596,8 +596,8 @@ fn edit_link_left_unchanged_says_only_that_nothing_was_changed() {
 #[test]
 fn marks_chosen_or_armed_are_dropped_with_the_page_an_undo_or_another_clients_edit() {
     let mut ws = Ws::new("pending");
-    let a = ws.page("A", "> quote\n");
-    let b = ws.page("B", "> quote\n");
+    let a = ws.page("A", "<div>x</div>\n");
+    let b = ws.page("B", "<div>x</div>\n");
     let c = ws.page("C", "text\n");
     let mut h = ws.window(&a);
     let empty_line = |h: &mut H| {
@@ -622,7 +622,7 @@ fn marks_chosen_or_armed_are_dropped_with_the_page_an_undo_or_another_clients_ed
     empty_line(&mut h);
     assert!(h.query_by_label_contains("Next typed text").is_none());
     type_text(&mut h, "new");
-    assert_eq!(b.body(), "> quote\n\nnew\n");
+    assert_eq!(b.body(), "<div>x</div>\n\nnew\n");
     // Another client's edit, and an undo.
     show(&mut h, &a);
     empty_line(&mut h);

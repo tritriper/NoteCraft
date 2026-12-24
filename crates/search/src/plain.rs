@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use notecraft_md::{BlockKind, Document};
+use notecraft_md::{Document, Stretch, code_and_headings};
 
 /// A block's text on one line.
 pub(crate) struct Line {
@@ -13,29 +13,59 @@ pub(crate) struct Line {
 }
 
 pub(crate) fn lines(body: &str) -> Vec<Line> {
-    let doc = Document::parse(body);
+    // A body has no front matter: two rules at its head are rules.
+    let doc = Document::parse_fragment(body);
+    let stretches = code_and_headings(body);
+    let mut next = 0;
     let mut out = Vec::new();
     for block in doc.blocks() {
-        if block.kind == BlockKind::FrontMatter {
-            continue;
-        }
         let Some(source) = body.get(block.span.clone()) else { continue };
         let mut text = String::new();
-        for line in source.lines() {
-            if block.kind == BlockKind::Code {
-                let t = line.trim_start();
-                if !(t.starts_with("```") || t.starts_with("~~~")) {
-                    append(&mut text, t);
+        // The heading being read, by its place in `stretches`.
+        let mut heading: Option<(usize, String)> = None;
+        let mut at = block.span.start;
+        for line in source.split_inclusive('\n') {
+            let (start, end) = (at, at + line.len());
+            at = end;
+            let line = line.trim_end_matches(['\r', '\n']);
+            while stretches.get(next).is_some_and(|s| s.0.end <= start) {
+                next += 1;
+            }
+            let here = stretches.get(next).filter(|s| s.0.start < end);
+            if heading.as_ref().is_some_and(|h| here.is_none() || h.0 != next) {
+                push(&mut out, heading.take().map_or_else(String::new, |h| h.1), true);
+            }
+            match here {
+                Some((span, Stretch::Heading)) if span.start >= start || heading.is_some() => {
+                    // What the block holds before the heading is a line of its own.
+                    push(&mut out, std::mem::take(&mut text), false);
+                    let held = heading.get_or_insert_with(|| (next, String::new()));
+                    append(&mut held.1, &inline(unmarked(line)));
                 }
-            } else {
-                append(&mut text, &inline(unmarked(line)));
+                Some((span, Stretch::Code { quotes })) => {
+                    let mut t = line.trim_start();
+                    for _ in 0..*quotes {
+                        t = t.strip_prefix('>').unwrap_or(t).trim_start();
+                    }
+                    // The fences are no text.
+                    let edge = span.start >= start || span.end <= end;
+                    if !(edge && (t.starts_with("```") || t.starts_with("~~~"))) {
+                        append(&mut text, t);
+                    }
+                }
+                _ => append(&mut text, &inline(unmarked(line))),
             }
         }
-        if !text.is_empty() {
-            out.push(Line { text, heading: block.kind == BlockKind::Heading });
-        }
+        push(&mut out, heading.map_or_else(String::new, |h| h.1), true);
+        push(&mut out, text, false);
     }
     out
+}
+
+fn push(out: &mut Vec<Line>, text: String, heading: bool) {
+    if !text.is_empty() {
+        out.push(Line { text, heading });
+    }
 }
 
 /// One line of Markdown as a reader sees it, without block markers, markup or link targets.

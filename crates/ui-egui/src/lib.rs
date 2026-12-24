@@ -23,12 +23,14 @@ mod parity;
 mod shell;
 mod shortcut;
 mod source;
+mod structure;
 mod tree;
+mod watch;
 
 pub use app::{EMPTY_STATE_TITLE, NotecraftApp};
 pub use commands::{
-    UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE,
-    UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TRASH, register_commands,
+    UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE,
+    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH, register_commands,
 };
 pub use control::{ControlConfig, ControlServer, default_token_dir};
 pub use desktop::{DesktopOptions, run_desktop, run_desktop_with};
@@ -37,3 +39,6 @@ pub use host::{ControlHost, UI_LOCK_WAIT};
 pub use metrics::Metrics;
 pub use parity::coverage;
 pub use shell::ShellLayout;
+#[cfg(not(target_arch = "wasm32"))]
+pub use watch::disk_watcher;
+pub use watch::{Waker, WatcherFactory};
