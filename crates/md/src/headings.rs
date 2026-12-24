@@ -158,12 +158,26 @@ fn scan_toggles(block: &str, at: usize, open: &mut Vec<(usize, Option<u8>)>, tog
     }
 }
 
+/// Where the tag whose text starts `tag` ends: at `>`, or at a `<` when it is never closed, neither
+/// inside quotes. A quote left open runs on until a later tag closes it, so few scans go far and a
+/// block of unclosed tags stays linear.
+fn tag_end(tag: &str) -> usize {
+    let mut quote = None;
+    for (i, b) in tag.bytes().enumerate() {
+        match (quote, b) {
+            (None, b'<' | b'>') => return i,
+            (None, b'"' | b'\'') => quote = Some(b),
+            (Some(q), _) if q == b => quote = None,
+            _ => {}
+        }
+    }
+    tag.len()
+}
+
 /// The level in the `data-heading="n"` attribute of the tag whose text (lower case, after `<`)
 /// starts `tag`; `None` for a plain toggle.
 fn heading_level(tag: &str) -> Option<u8> {
-    // Stop at the next `<` as well as `>`: an unclosed tag must not make every later one rescan
-    // the rest of the block.
-    let attributes = tag.split(['<', '>']).next().unwrap_or("");
+    let attributes = tag.get(..tag_end(tag)).unwrap_or("");
     attributes.match_indices("data-heading").find_map(|(i, name)| {
         if !attributes.get(..i)?.ends_with(|c: char| c.is_ascii_whitespace()) {
             return None;

@@ -244,6 +244,17 @@ fn at_l1_12_g_replacing_a_page_keeps_its_front_matter_byte_for_byte() {
 }
 
 #[test]
+fn replacing_a_page_with_crlf_lines_leaves_one_kind_of_line_ending() {
+    let mut w = W::new("Notes", BODY);
+    let crlf = w.disk().replace('\n', "\r\n");
+    std::fs::write(&w.file, &crlf).unwrap();
+    let rev = w.ok("read_page", json!({}))["rev"].clone();
+    w.ok("write_page", json!({ "markdown": "new\nline\n", "expectedRev": rev }));
+    let head = crlf.strip_suffix(&BODY.replace('\n', "\r\n")).unwrap();
+    assert_eq!(w.disk(), format!("{head}new\r\nline\r\n"));
+}
+
+#[test]
 fn replacing_a_page_never_drops_a_front_matter_that_cannot_be_read() {
     let mut w = W::new("Notes", BODY);
     let broken = w.disk().replacen("title: Notes\n", "title: Notes\nstray\n", 1);
