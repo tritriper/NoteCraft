@@ -137,7 +137,8 @@ impl NotecraftApp {
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
         // While the source text has focus, keys such as Enter or `Mod+Z` are the editor's.
-        let typing = ui.ctx().memory(|m| m.focused()) == Some(source::editor_id());
+        let focused = ui.ctx().memory(|m| m.focused());
+        let typing = focused == Some(source::editor_id()) || focused == Some(crate::editor::link_field_id());
         for (id, mods, key, params) in bound {
             // The text commands' keys (Enter) belong to the focused block, not to the window.
             if id.starts_with("text.") || (typing && !id.starts_with("ui.")) {

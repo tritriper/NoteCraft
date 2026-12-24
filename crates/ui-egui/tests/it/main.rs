@@ -2,6 +2,7 @@
 mod a11y;
 mod control;
 mod editor;
+mod inline;
 mod lists;
 mod parity;
 mod rename_file;
