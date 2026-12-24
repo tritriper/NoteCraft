@@ -3,37 +3,84 @@
 //! None of it is written to disk.
 
 use notecraft_model::Id;
+use notecraft_store::Actor;
 
 /// The most page versions whose block ids are remembered.
 const TABLE_MAX: usize = 512;
 /// The most block ids remembered in all (16 bytes each), so large pages keep fewer versions.
 const TABLE_IDS_MAX: usize = 1 << 20;
 
+/// The most page versions only `link.list` named whose ids are remembered: several of its answers.
+const LISTED_MAX: usize = 4096;
+
+/// Page versions, oldest first.
+#[derive(Debug, Default)]
+struct Versions(Vec<(String, String, Vec<Id>)>);
+
+impl Versions {
+    fn find(&self, path: &str, digest: &str) -> Option<usize> {
+        self.0.iter().rposition(|(p, d, _)| p == path && d == digest)
+    }
+
+    fn take(&mut self, path: &str, digest: &str) -> Option<Vec<Id>> {
+        self.find(path, digest).map(|at| self.0.remove(at).2)
+    }
+
+    /// Adds a version as the newest and forgets the oldest over `max` versions or too many ids,
+    /// but never one of the `keep` newest.
+    fn put(&mut self, path: &str, digest: &str, ids: Vec<Id>, max: usize, keep: usize) {
+        self.take(path, digest);
+        self.0.push((path.to_string(), digest.to_string(), ids));
+        let mut total: usize = self.0.iter().map(|e| e.2.len()).sum();
+        while self.0.len() > keep.max(1) && (self.0.len() > max || total > TABLE_IDS_MAX) {
+            total -= self.0.remove(0).2.len();
+        }
+    }
+}
+
 /// Block ids by page version. A page version is a file path and the digest of its bytes, so the
 /// ids come back when undo gives a version back, and are new when the bytes are new (a change made
-/// outside the session).
+/// outside the session). The ids `link.list` gives for pages nobody read are kept apart, so that a
+/// listing of many pages takes no id from a reader.
 #[derive(Debug, Default)]
 pub(crate) struct BlockTable {
-    entries: Vec<(String, String, Vec<Id>)>,
+    read: Versions,
+    listed: Versions,
 }
 
 impl BlockTable {
     pub fn get(&self, path: &str, digest: &str) -> Option<&Vec<Id>> {
-        self.entries.iter().rev().find(|(p, d, _)| p == path && d == digest).map(|(_, _, ids)| ids)
+        let of = |v: &'_ Versions| v.find(path, digest);
+        match of(&self.read) {
+            Some(at) => self.read.0.get(at).map(|e| &e.2),
+            None => of(&self.listed).and_then(|at| self.listed.0.get(at)).map(|e| &e.2),
+        }
     }
 
+    /// Remembers the ids of a version that was read or written.
     pub fn put(&mut self, path: &str, digest: &str, ids: Vec<Id>) {
-        if let Some(at) = self.entries.iter().position(|(p, d, _)| p == path && d == digest) {
-            self.entries.remove(at);
+        self.listed.take(path, digest);
+        self.read.put(path, digest, ids, TABLE_MAX, 1);
+    }
+
+    /// A version a reader met first through a listing is from now on one that was read.
+    pub fn promote(&mut self, path: &str, digest: &str) {
+        if let Some(ids) = self.listed.take(path, digest) {
+            self.put(path, digest, ids);
         }
-        self.entries.push((path.to_string(), digest.to_string(), ids));
-        // The newest version is always kept.
-        let mut total: usize = self.entries.iter().map(|e| e.2.len()).sum();
-        while self.entries.len() > 1 && (self.entries.len() > TABLE_MAX || total > TABLE_IDS_MAX) {
-            total -= self.entries.remove(0).2.len();
+    }
+
+    /// Remembers ids a listing gives, without touching the ones readers hold. `answer`: how many
+    /// versions of this one answer are listed, this one included: none of them is forgotten.
+    pub fn put_listed(&mut self, path: &str, digest: &str, ids: Vec<Id>, answer: usize) {
+        if self.read.find(path, digest).is_none() {
+            self.listed.put(path, digest, ids, LISTED_MAX, answer);
         }
     }
 }
+
+/// The most block ids one answer of `link.list` names before it gives a cursor.
+pub(crate) const ANSWER_IDS_MAX: usize = TABLE_IDS_MAX;
 
 /// The session's selection: a caret when `from == to`. Offsets are characters of the block's
 /// inline Markdown source text. A window reads it (`Session::selection`) to draw the caret; only
@@ -60,11 +107,28 @@ pub(crate) struct Coalesce {
     pub undo_len: usize,
 }
 
+/// Marks armed at a caret for the text typed next (SPEC §5.1.5): in memory only, nothing is
+/// written until the text comes. A change of the caret, another command that changes something,
+/// another client or a change of the file drops them.
+#[derive(Debug, Clone)]
+pub(crate) struct Armed {
+    pub page: Id,
+    pub block: Id,
+    pub at: usize,
+    /// The revision of the page they were armed in.
+    pub rev: String,
+    pub actor: Actor,
+    /// Each mark by the name `text.toggleMark` takes, and whether the typed text gets it (`false`:
+    /// the text around the caret has it and the typed text is to be without).
+    pub marks: Vec<(&'static str, bool)>,
+}
+
 /// The editing state a failed command must not change.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EditState {
     pub selection: Option<Selection>,
     pub coalesce: Option<Coalesce>,
+    pub armed: Option<Armed>,
 }
 
 /// What a `text.insert` tells the session about its undo step.

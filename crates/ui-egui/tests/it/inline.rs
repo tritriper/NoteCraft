@@ -164,12 +164,51 @@ fn a_shift_click_a_drag_and_a_double_click_select() {
 }
 
 #[test]
-fn a_mark_shortcut_with_nothing_selected_says_so_and_writes_nothing() {
-    let mut p = Page::new("in-none", "text\n");
+fn at_l1_14_d_mod_b_at_a_caret_makes_the_word_typed_next_bold() {
+    let mut p = Page::new("in-armed", "text \n");
     start_of(&mut p, 0);
+    press(&mut p.h, COMMAND, Key::End);
     press(&mut p.h, COMMAND, Key::B);
-    assert!(p.h.state().status().contains("Select"), "{}", p.h.state().status());
-    assert_eq!(p.body(), "text\n");
+    p.h.get_by_label("Next typed text: bold");
+    press(&mut p.h, COMMAND, Key::I);
+    p.h.get_by_label("Next typed text: bold, italic");
+    press(&mut p.h, COMMAND, Key::I);
+    assert_eq!(p.body(), "text \n", "nothing is written");
+    for letter in ["w", "o", "r", "d"] {
+        p.type_text(letter);
+    }
+    assert_eq!(p.body(), "text **word**\n");
+    assert!(p.h.query_by_label_contains("Next typed text").is_none());
+    // Moved before typing: not bold, and nothing was written by the shortcut.
+    press(&mut p.h, COMMAND, Key::Home);
+    press(&mut p.h, COMMAND, Key::B);
+    p.h.get_by_label("Next typed text: bold");
+    p.key(Key::ArrowRight);
+    assert!(p.h.query_by_label_contains("Next typed text").is_none());
+    assert_eq!(p.body(), "text **word**\n");
+    p.type_text("Z");
+    assert_eq!(p.body(), "tZext **word**\n");
+}
+
+#[test]
+fn a_mark_chosen_on_the_empty_line_marks_the_first_text_typed_there() {
+    // An empty line to start a paragraph on follows a block shown as source.
+    let mut p = Page::new("in-newline", "<div>x</div>\n");
+    p.click(1);
+    press(&mut p.h, COMMAND, Key::B);
+    p.h.get_by_label("Next typed text: bold");
+    assert_eq!(p.body(), "<div>x</div>\n");
+    p.type_text("new");
+    assert_eq!(p.body(), "<div>x</div>\n\n**new**\n");
+}
+
+#[test]
+fn the_same_address_again_says_that_nothing_was_changed() {
+    let mut p = Page::new("in-same", "a [b](https://x.example) c\n");
+    select(&mut p, 0, 3, 1);
+    press(&mut p.h, COMMAND, Key::K);
+    p.key(Key::Enter);
+    assert_eq!(p.h.state().status(), "Nothing was changed.");
 }
 
 #[test]
