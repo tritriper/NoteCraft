@@ -337,7 +337,7 @@ fn a_file_with_a_byte_order_mark_keeps_it_through_source_mode() {
 }
 
 #[test]
-fn a_conflicted_page_is_shown_in_source_mode_and_saving_it_is_refused_for_now() {
+fn a_conflicted_page_is_shown_in_source_mode_and_saving_it_with_its_markers_says_so() {
     let mut w = W::new("conflicted", "\n");
     let marked = format!("{}<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n", w.file());
     std::fs::write(&w.file, &marked).unwrap();
@@ -345,7 +345,7 @@ fn a_conflicted_page_is_shown_in_source_mode_and_saving_it_is_refused_for_now() 
     assert_eq!(w.text(), marked);
     w.type_after("first line", " mine");
     w.save();
-    assert_eq!(w.file(), marked);
-    assert!(w.h.state().status().contains("conflict markers"), "{}", w.h.state().status());
+    assert_eq!(w.file(), marked.replace("first line", "first line mine"));
+    assert!(w.h.state().status().contains("still holds a conflict"), "{}", w.h.state().status());
     assert!(w.text().contains("first line mine"));
 }

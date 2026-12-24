@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 use crate::b64;
 use crate::capture;
 use crate::commands::{
-    UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
-    UI_SOURCE_MODE, UI_TRASH,
+    UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT,
+    UI_SIDEBAR, UI_SOURCE_MODE, UI_TRASH,
 };
+use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
@@ -60,6 +61,7 @@ pub enum Focus {
 pub(crate) enum View {
     Page,
     Trash,
+    Conflicts,
 }
 
 /// What the window knows of the open workspace.
@@ -79,6 +81,8 @@ pub(crate) enum Body {
     Blocks(Vec<Block>),
     /// Why the text is not shown (rule 15).
     Missing(String),
+    /// A conflicted page: read-only, with a notice (US-L1-13).
+    Conflicted(Conflicted),
 }
 
 /// A destructive action waiting for its second click.
@@ -121,6 +125,11 @@ pub struct NotecraftApp {
     /// How many texts source mode has taken from disk; each one starts its own undo history.
     pub(crate) source_loads: u64,
     pub(crate) editor: EditorState,
+    pub(crate) conflicts: Vec<Conflict>,
+    /// The conflicts panel was just shown: its heading takes focus.
+    pub(crate) focus_conflicts: bool,
+    /// Whether the window had focus at the last frame: getting it back reads the files again.
+    window_focused: bool,
 }
 
 impl NotecraftApp {
@@ -157,6 +166,9 @@ impl NotecraftApp {
             source: None,
             source_loads: 0,
             editor: EditorState::default(),
+            conflicts: Vec::new(),
+            focus_conflicts: false,
+            window_focused: true,
         };
         app.resolve_theme();
         app
@@ -237,7 +249,7 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_SCREENSHOT | UI_INSPECT | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                UI_SCREENSHOT | UI_INSPECT | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -294,6 +306,16 @@ impl NotecraftApp {
         }
         if self.session.index_status() == IndexStatus::Building {
             ui.ctx().request_repaint_after(INDEX_POLL);
+        }
+        let focused = ui.input(|i| i.focused);
+        // A capture draws on a context of its own, which says nothing about the window.
+        if !self.preview {
+            let regained = focused && !self.window_focused;
+            self.window_focused = focused;
+            if regained && self.workspace.is_some() {
+                // What it found, or why it failed, is in the status line.
+                let _ = self.run_command(RESCAN, &json!({}));
+            }
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
@@ -352,6 +374,9 @@ impl NotecraftApp {
         // Typing and block edits change the open page only; nothing else needs reloading.
         let text_edit = id.split_once('.').is_some_and(|(area, _)| area == "text");
         let block_edit = text_edit || id.split_once('.').is_some_and(|(area, _)| area == "block");
+        if id == RESCAN {
+            return self.rescanned(params, actor);
+        }
         let result = self.session.run(id, params, actor);
         match &result {
             Ok(value) => {
@@ -370,6 +395,12 @@ impl NotecraftApp {
                         self.status.clear();
                     } else if !id.starts_with("workspace.") {
                         self.status = format!("{}: {}", tr(label), tr("done"));
+                        // Said of a text saved with its markers still in it.
+                        if value.get("conflicted") == Some(&json!(true)) {
+                            self.status = tr("Saved, but the page still holds a conflict").to_owned();
+                        }
+                    } else if !self.conflicts.is_empty() {
+                        self.status = self.conflict_count();
                     }
                 }
             }
@@ -387,6 +418,7 @@ impl NotecraftApp {
             self.page = None;
             self.source = None;
             self.trash.clear();
+            self.conflicts.clear();
             self.view = View::Page;
             self.palette = None;
             return;
@@ -408,6 +440,7 @@ impl NotecraftApp {
                 None => self.page = None,
             }
         }
+        self.reload_conflicts();
         self.reload_page();
         self.refresh_source();
         self.reload_trash();
@@ -494,6 +527,10 @@ impl NotecraftApp {
                 self.need_workspace(id)?;
                 self.source_mode(params)
             }
+            UI_CONFLICTS => {
+                self.need_workspace(id)?;
+                self.show_conflicts(params)
+            }
             UI_TRASH => {
                 self.need_workspace(id)?;
                 let show = params.get("show").and_then(Value::as_bool).unwrap_or(true);
@@ -559,7 +596,7 @@ impl NotecraftApp {
         }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);
-        let read_only = matches!(body, Body::Missing(_)) || !self.can_edit();
+        let read_only = !matches!(body, Body::Blocks(_)) || !self.can_edit();
         self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
         self.tree.cursor = Some(id.clone());
         self.view = View::Page;

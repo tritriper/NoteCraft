@@ -216,3 +216,19 @@ fn at_l1_22_c_page_get_source_reads_a_conflicted_page() {
     assert_eq!(code(&e), "invalid_params", "{e}");
     assert_eq!(w.file(), marked);
 }
+
+#[test]
+fn conflict_markers_are_written_by_set_markdown_and_a_stale_rev_is_still_refused() {
+    let mut w = W::new();
+    let file = w.file();
+    let marked = format!("{file}<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n");
+    let rev = w.rev();
+    assert_eq!(w.set(&marked, &rev).unwrap()["conflicted"], json!(true));
+    assert_eq!(w.file(), marked);
+    // The page is conflicted now: reading it says so, and a stale revision writes nothing.
+    let read = w.s.run("page.get", &json!({ "page": w.page }), &Actor::app()).unwrap_err();
+    assert_eq!(code(&read), "conflict");
+    let e = w.set(&file, &rev).unwrap_err();
+    assert_eq!(code(&e), "conflict");
+    assert_eq!(w.file(), marked);
+}

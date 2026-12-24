@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
+use crate::conflicts::Conflicted;
 
 /// What a block of the open page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,7 +219,7 @@ impl NotecraftApp {
         let page = self.page.as_ref()?;
         match &page.body {
             Body::Blocks(b) => Some((page.id.as_str(), b.as_slice())),
-            Body::Missing(_) => None,
+            Body::Missing(_) | Body::Conflicted(_) => None,
         }
     }
 
@@ -265,6 +266,24 @@ impl NotecraftApp {
         let n = blocks.iter().position(|b| b.id == block)?;
         let len = blocks.get(n)?.text.chars().count();
         Some((n, sel.from.min(len), sel.to.min(len)))
+    }
+
+    /// The caret as (block position, from, to, block text), to find it again once the file has
+    /// been read anew.
+    pub(crate) fn kept_caret(&self) -> Option<(usize, usize, usize, String)> {
+        let (n, from, to) = self.caret()?;
+        Some((n, from, to, self.blocks()?.1.get(n)?.text.clone()))
+    }
+
+    /// Puts the caret back: in the nearest block with the same text, else at the same position.
+    pub(crate) fn restore_caret(&mut self, (n, from, to, text): &(usize, usize, usize, String)) {
+        let Some((_, blocks)) = self.blocks() else { return };
+        let same = blocks.iter().enumerate().filter(|(_, b)| b.text == *text).min_by_key(|(i, _)| i.abs_diff(*n)).map(|(i, _)| i);
+        let Some(at) = same.or_else(|| blocks.len().checked_sub(1).map(|last| last.min(*n))) else { return };
+        let len = blocks.get(at).map_or(0, |b| b.text.chars().count());
+        if self.editable_at(at) {
+            self.select(at, (*from).min(len), (*to).min(len));
+        }
     }
 
     /// The block to give focus when the editor is entered: the caret's, else the first editable.
@@ -785,7 +804,16 @@ impl NotecraftApp {
         }
         match self.session.run("page.get", &json!({ "page": id, "format": "blocks" }), &Actor::app()) {
             Ok(v) => Body::Blocks(Block::list(&v)),
-            Err(e) => Body::Missing(e.message),
+            Err(e) => match e.details.get("reason").and_then(Value::as_str) {
+                Some("duplicate_id") => Body::Conflicted(Conflicted::duplicate(&e.details)),
+                Some("conflicted") => {
+                    let source = self.session.run("page.get", &json!({ "page": id, "format": "source" }), &Actor::app());
+                    let Ok(found) = source else { return Body::Missing(e.message) };
+                    let field = |key: &str| found.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+                    Body::Conflicted(Conflicted::Markers { path: field("path"), text: field("markdown") })
+                }
+                _ => Body::Missing(e.message),
+            },
         }
     }
 }

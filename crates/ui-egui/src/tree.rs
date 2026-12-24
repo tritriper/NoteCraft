@@ -68,6 +68,8 @@ pub struct Tree {
     pub roots: Vec<Node>,
     pub expanded: HashSet<String>,
     pub cursor: Option<String>,
+    /// The pages shown with a conflict badge.
+    pub conflicted: HashSet<String>,
 }
 
 fn nodes(items: &Value, depth: usize) -> Vec<Node> {
@@ -92,6 +94,38 @@ fn nodes(items: &Value, depth: usize) -> Vec<Node> {
         .unwrap_or_default()
 }
 
+/// One row per id: files that carry the same id are one page of the tree (the page view names
+/// them all), and what lies below any of them is below that row.
+fn single(mut list: Vec<Node>) -> Vec<Node> {
+    fn prune(list: &mut Vec<Node>, seen: &mut HashSet<String>, extra: &mut Vec<(String, Vec<Node>)>) {
+        list.retain_mut(|n| {
+            let first = seen.insert(n.id.clone());
+            if first {
+                prune(&mut n.children, seen, extra);
+            } else {
+                extra.push((n.id.clone(), std::mem::take(&mut n.children)));
+            }
+            first
+        });
+    }
+    fn under<'a>(list: &'a mut [Node], id: &str) -> Option<&'a mut Node> {
+        list.iter_mut().find_map(|n| if n.id == id { Some(n) } else { under(&mut n.children, id) })
+    }
+    let mut seen = HashSet::new();
+    let mut extra = Vec::new();
+    prune(&mut list, &mut seen, &mut extra);
+    let mut next = 0;
+    while let Some((id, children)) = extra.get_mut(next).map(|e| (e.0.clone(), std::mem::take(&mut e.1))) {
+        next += 1;
+        let mut children = children;
+        prune(&mut children, &mut seen, &mut extra);
+        if let Some(node) = under(&mut list, &id) {
+            node.children.append(&mut children);
+        }
+    }
+    list
+}
+
 fn count(list: &[Node]) -> usize {
     list.iter().map(|n| 1 + count(&n.children)).sum()
 }
@@ -111,7 +145,7 @@ fn collect_trashed(list: &[Node], out: &mut Vec<(String, String)>) {
 
 impl Tree {
     pub fn set(&mut self, items: &Value) {
-        self.roots = nodes(items, 0);
+        self.roots = single(nodes(items, 0));
         let live = |id: &String| find(&self.roots, id).is_some();
         let keep: HashSet<String> = self.expanded.iter().filter(|i| live(i)).cloned().collect();
         self.expanded = keep;

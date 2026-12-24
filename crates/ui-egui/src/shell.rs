@@ -11,7 +11,7 @@ use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
+use crate::commands::{UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::shortcut;
 use crate::source;
@@ -178,6 +178,9 @@ impl NotecraftApp {
                 acts.push(Act::Run(UI_SIDEBAR, json!({ "show": false })));
             }
         });
+        if !self.conflicts.is_empty() && sb.button(self.conflict_count()).clicked() {
+            acts.push(Act::Run(UI_CONFLICTS, json!({})));
+        }
         let rows = self.tree.rows();
         let cursor = self.tree.cursor.clone();
         let open = self.page.as_ref().map(|p| p.id.clone());
@@ -197,7 +200,8 @@ impl NotecraftApp {
                     sense |= Sense::FOCUSABLE;
                 }
                 let resp = ui.interact(rect, row_id(&row.id), sense);
-                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, titled(row.icon.as_deref(), &row.title)));
+                let name = self.row_label(row);
+                resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name.clone()));
                 let undrawn = row.icon.as_deref().is_some_and(|i| !drawable(ui.ctx(), i));
                 let resp = if undrawn { resp.on_hover_text(tr(NO_EMOJI_FONT)) } else { resp };
                 ui.ctx().accesskit_node_builder(resp.id, |n| {
@@ -266,6 +270,12 @@ impl NotecraftApp {
         }
     }
 
+    /// The accessible name of a tree row: what is drawn, the conflict badge included.
+    fn row_label(&self, row: &Row) -> String {
+        let name = titled(row.icon.as_deref(), &row.title);
+        if self.tree.conflicted.contains(&row.id) { format!("{name} ({})", tr("conflict")) } else { name }
+    }
+
     /// Whether `page` may be dropped onto `target`: not onto itself or into its own subtree.
     fn may_drop(&self, page: &str, target: &str) -> bool {
         !self.tree.within(page, target)
@@ -307,6 +317,7 @@ impl NotecraftApp {
             p.add(Shape::convex_polygon(points, text_colour, Stroke::NONE));
         }
         let font = egui::FontId::proportional(m.body_size);
+        let badge = self.tree.conflicted.contains(&row.id);
         let weight_marker = if is_open { Stroke::new(m.stroke_thin, text_colour) } else { Stroke::NONE };
         let mut at = pos2(x + m.indent, rect.center().y);
         let label = match row.icon.as_deref() {
@@ -317,6 +328,8 @@ impl NotecraftApp {
             }
             icon => titled(icon, &row.title),
         };
+        // Words, not a colour (rule 21).
+        let label = if badge { format!("{label} ({})", tr("conflict")) } else { label };
         p.text(at, Align2::LEFT_CENTER, label, font, text_colour);
         if is_open {
             // The open page is also marked by a bar, not by colour alone.
@@ -397,6 +410,7 @@ impl NotecraftApp {
         }
         match self.view {
             View::Trash => self.trash_ui(&mut ed),
+            View::Conflicts => self.conflicts_ui(&mut ed),
             View::Page => self.page_ui(&mut ed),
         }
     }
@@ -415,7 +429,8 @@ impl NotecraftApp {
         let icon = self.tree.icon_of(&id);
         let title = titled(icon, &name);
         let undrawn = icon.is_some_and(|i| !drawable(ui.ctx(), i));
-        let editable = self.can_edit() && !matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Missing(_)));
+        let editable = self.can_edit() && matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Blocks(_)));
+        let conflicted = matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Conflicted(_)));
         // Keys are taken before anything is drawn, so the frame shows their result.
         let focus = self.editor_input(ui, page_id());
         let region = ui.available_rect_before_wrap();
@@ -451,9 +466,11 @@ impl NotecraftApp {
         if self.workspace.as_ref().is_some_and(|w| w.read_only) {
             ui.label(tr("This workspace is read-only: the page cannot be edited."));
         }
-        let source = ui.button(tr("Source")).clicked();
+        // A conflicted page has its own way there, in its notice.
+        let source = !conflicted && ui.button(tr("Source")).clicked();
         ui.add_space(m.gap);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page.as_ref().map(|p| &p.body) {
+            Some(Body::Conflicted(_)) => self.conflicted_ui(ui, &id),
             Some(Body::Missing(why)) => {
                 ui.label(tr(why));
             }
