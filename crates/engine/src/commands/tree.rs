@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use notecraft_md::frontmatter;
-use notecraft_md::links::{destinations, rewrite_link_destinations};
+use notecraft_md::links::{Destination, destinations, rewrite_link_destinations};
 use notecraft_model::{Id, order};
 use notecraft_store::JOURNAL_MAX_OPS;
 use serde_json::{Map, Value, json};
@@ -148,7 +148,7 @@ fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 // ---- page.move ----
 
 /// How the moved subtree's paths change.
-struct Plan {
+pub(super) struct Plan {
     old_page: String,
     new_page: String,
     old_dir: String,
@@ -156,6 +156,12 @@ struct Plan {
 }
 
 impl Plan {
+    /// Nothing moves.
+    fn still() -> Plan {
+        // A workspace path never starts with `/`, so no path is under the empty folder.
+        Plan { old_page: String::new(), new_page: String::new(), old_dir: String::new(), new_dir: String::new() }
+    }
+
     /// The new path of a file that moves, `None` for one that stays.
     fn map(&self, path: &str) -> Option<String> {
         if path == self.old_page {
@@ -176,13 +182,13 @@ enum Target<'a> {
     Ambiguous,
 }
 
-struct Resolver<'a> {
+pub(super) struct Resolver<'a> {
     by_path: HashMap<&'a str, &'a Page>,
     by_token: HashMap<String, Vec<&'a Page>>,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(tree: &'a Tree) -> Resolver<'a> {
+    pub(super) fn new(tree: &'a Tree) -> Resolver<'a> {
         let mut by_path = HashMap::new();
         let mut by_token: HashMap<String, Vec<&Page>> = HashMap::new();
         for page in &tree.pages {
@@ -260,8 +266,7 @@ fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolv
     let file_moves = from_old != from_new;
     let mut count = 0usize;
     for d in found {
-        let rewritten = d.offered && linkpath::parse(&d.dest).and_then(|p| linkpath::join(linkpath::folder_of(from_old), &p.path)).is_some();
-        if rewritten {
+        if rewritable(&d, from_old) {
             continue;
         }
         let Some(path) = linkpath::plain_path(&d.dest) else { continue };
@@ -299,6 +304,17 @@ fn conflicted(path: &str) -> CmdError {
 /// no link changes.
 fn rewrite(text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Result<Option<String>, CmdError> {
     rewrite_link_destinations(text, LINKS_MAX, &mut |raw| retarget(raw, from_old, from_new, resolver, plan)).map_err(|_| link_limit(from_old))
+}
+
+/// The text of a copy made at `to` of the file at `from`, whose links by path still reach what
+/// they reached: nothing else moves. `None` when no link changes. The same rewrite as a move.
+pub(super) fn rewrite_copy(text: &str, from: &str, to: &str, resolver: &Resolver<'_>) -> Result<Option<String>, CmdError> {
+    rewrite(text, from, to, resolver, &Plan::still())
+}
+
+/// Whether the rewrite takes care of the destination `d` of a file at `from`.
+pub(super) fn rewritable(d: &Destination, from: &str) -> bool {
+    d.offered && linkpath::parse(&d.dest).and_then(|p| linkpath::join(linkpath::folder_of(from), &p.path)).is_some()
 }
 
 /// Every file below `dir`, any kind of file, in path order.

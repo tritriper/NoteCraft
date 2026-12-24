@@ -268,8 +268,11 @@ fn at_l1_16_b_copies_with_new_ids_sit_right_after_the_original_and_links_still_p
     let grand_copy = w.ids(Some(&child_copy)).remove(0);
     assert!(created.contains(&child_copy) && created.contains(&grand_copy));
     let grand_copy_text = w.read(&w.path_of(&grand_copy));
-    // Links are byte-identical, so they still name the originals' short ids.
-    assert_eq!(without(&grand_copy_text, &["id", "created"]), without(&w.read(&grand_path), &["id", "created"]));
+    // Every link still reaches its original: the one up to a sibling of the folder is rewritten
+    // for the copy's place, the one that already did keeps its bytes.
+    let rewritten = without(&w.read(&grand_path), &["id", "created"]).replace(&format!("(../{child_name})"), &format!("(../../{dir}/{child_name})"));
+    assert_eq!(without(&grand_copy_text, &["id", "created"]), rewritten);
+    assert_eq!(r["path"], json!(copy_path));
     assert!(copy_text.contains(&format!("[Script]({dir}/{child_name})")));
     assert!(r.get("notices").is_none(), "{r}");
 
@@ -356,18 +359,81 @@ fn an_adopted_child_gets_an_id_of_its_own_in_the_copy() {
     assert_eq!(w.read(&format!("{dir}/notes.md")), "plain text\n");
 }
 
+/// The path written in the link labelled `label`.
+fn link<'a>(text: &'a str, label: &str) -> &'a str {
+    text.split_once(&format!("[{label}](")).and_then(|(_, t)| t.split_once(')')).unwrap().0
+}
+
+/// The workspace path that `rel` names from the file at `from`.
+fn reached(from: &str, rel: &str) -> String {
+    let mut at: Vec<&str> = from.split('/').collect();
+    at.pop();
+    for part in rel.split('/') {
+        match part {
+            ".." => {
+                at.pop();
+            }
+            p => at.push(p),
+        }
+    }
+    at.join("/")
+}
+
 #[test]
-fn a_link_from_a_copy_to_a_loose_file_left_behind_is_reported() {
+fn a_link_from_a_copy_to_a_file_that_is_not_copied_is_rewritten_to_reach_it() {
     let mut w = W::new();
     let (root, _) = w.create(json!({ "title": "Root" }));
     let (_, child_path) = w.create(json!({ "title": "Kid", "parent": root }));
     let dir = child_path.rsplit_once('/').unwrap().0.to_string();
     w.put(&format!("{dir}/budget.csv"), "a,b\n");
-    let text = w.read(&child_path) + "\n[Budget](budget.csv)\n";
+    let text = w.read(&child_path) + "\n[Budget](budget.csv#top)\n![Plan](<budget.csv>)\n[Kept](https://example.org/a.md)\n";
     w.put(&child_path, &text);
     let r = w.ok("page.duplicate", json!({ "page": root, "withChildren": true }));
-    assert_eq!(r["notices"][0]["code"], json!("links_not_rewritten"), "{r}");
-    assert_eq!(r["notices"][0]["count"], json!(1));
+    assert!(r.get("notices").is_none(), "{r}");
+    let kid = w.ids(r["page"].as_str()).remove(0);
+    let copy_path = w.path_of(&kid);
+    let copy = w.read(&copy_path);
+    let budget = link(&copy, "Budget");
+    assert_eq!(reached(&copy_path, budget.strip_suffix("#top").unwrap()), format!("{dir}/budget.csv"), "{copy}");
+    assert!(!copy.contains("(<budget.csv>)"), "{copy}");
+    assert_eq!(link(&copy, "Kept"), "https://example.org/a.md");
+    assert_eq!(w.read(&child_path), text, "the original is as it was");
+}
+
+#[test]
+fn a_link_that_cannot_be_rewritten_is_reported_only_when_it_stops_working() {
+    let mut w = W::new();
+    let (root, root_path) = w.create(json!({ "title": "Root" }));
+    let (_, child_path) = w.create(json!({ "title": "Kid", "parent": root }));
+    let dir = child_path.rsplit_once('/').unwrap().0.to_string();
+    w.put(&format!("{dir}/budget.csv"), "a,b\n");
+    let kid = w.read(&child_path) + "\n[Budget](budget.csv?v=2)\n";
+    w.put(&child_path, &kid);
+    // From the root's own folder, which its copy shares, the same kind of link keeps working.
+    let folder = dir.rsplit('/').next().unwrap();
+    let text = w.read(&root_path) + &format!("\n[Budget]({folder}/budget.csv?v=2)\n");
+    w.put(&root_path, &text);
+    let r = w.ok("page.duplicate", json!({ "page": root, "withChildren": true }));
+    let notices = r["notices"].as_array().unwrap();
+    assert_eq!(notices.len(), 1, "{r}");
+    assert_eq!((&notices[0]["code"], &notices[0]["count"]), (&json!("links_not_rewritten"), &json!(1)));
+}
+
+#[test]
+fn a_conflicted_page_to_copy_is_conflict_and_nothing_is_written() {
+    for bad in [
+        "---\nid: 01JDX3Q5A0Z9V8K3F9AAAAAAAA\ntitle: Bad\n---\n<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n",
+        "---\nid: 01JDX3Q5A0Z9V8K3F9AAAAAAAA\n<<<<<<< a\ntitle: A\n=======\ntitle: B\n>>>>>>> b\n---\n",
+    ] {
+        let mut w = W::new();
+        let (root, path) = w.create(json!({ "title": "Root" }));
+        let dir = path.strip_suffix(".md").unwrap().to_string();
+        w.put(&format!("{dir}/bad-aaaaaaaa.md"), bad);
+        let before = w.tree();
+        let e = w.err("page.duplicate", json!({ "page": root, "withChildren": true }));
+        assert_eq!(e.code.as_str(), "conflict", "{e}");
+        assert_eq!(w.tree(), before);
+    }
 }
 
 #[test]
@@ -428,7 +494,7 @@ fn notices_over_the_cap_end_with_how_many_were_left_out() {
     let dir = path.strip_suffix(".md").unwrap().to_string();
     w.put(&format!("{dir}/loose.txt"), "x");
     for n in 0..205 {
-        w.put(&format!("{dir}/n{n}.md"), &format!("---\nid: 01KB0A1B2C3D4E5F6G7H{n:06}\ntitle: N{n}\n---\n[f](loose.txt)\n"));
+        w.put(&format!("{dir}/n{n}.md"), &format!("---\nid: 01KB0A1B2C3D4E5F6G7H{n:06}\ntitle: N{n}\n---\n[f](loose.txt?v=1)\n"));
     }
     let r = w.ok("page.duplicate", json!({ "page": root, "withChildren": true }));
     let notices = r["notices"].as_array().unwrap();
