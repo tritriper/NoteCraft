@@ -321,18 +321,24 @@ impl Document {
         // A byte order mark is not part of any block; the parser must not see it, or it would
         // not recognise a front matter after it.
         let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
-        Self::read(source, bom, options())
+        // Only the head of the file can be front matter. Left on for the rest, the parser takes a
+        // later pair of `---` lines (two dividers, one in a quote) for one, and what stands between
+        // for its text.
+        let body = source.get(bom..).unwrap_or("");
+        let front = match Parser::new_ext(body, options()).into_offset_iter().next() {
+            Some((Event::Start(Tag::MetadataBlock(_)), span)) if span.start == 0 => Some(span.end),
+            _ => None,
+        };
+        Self::read(source, bom, front)
     }
 
     /// As [`Document::parse`], for the Markdown inside a container: it has no front matter and no
     /// byte order mark, so a `---` there is a divider or a heading mark.
     pub fn parse_fragment(source: &str) -> Self {
-        let mut options = options();
-        options.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-        Self::read(source, 0, options)
+        Self::read(source, 0, None)
     }
 
-    fn read(source: &str, bom: usize, options: Options) -> Self {
+    fn read(source: &str, bom: usize, front: Option<usize>) -> Self {
         let body = source.get(bom..).unwrap_or("");
         let mut parsed: Vec<Block> = Vec::new();
         let mut depth = 0usize;
@@ -347,7 +353,14 @@ impl Document {
                 parsed.push(Block { kind, span: start + bom..end + bom });
             }
         };
-        for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
+        if let Some(end) = front {
+            push(BlockKind::FrontMatter, 0..end);
+        }
+        let after = front.unwrap_or(0);
+        let mut options = options();
+        options.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+        for (event, span) in Parser::new_ext(body.get(after..).unwrap_or(""), options).into_offset_iter() {
+            let span = span.start + after..span.end + after;
             match event {
                 Event::Start(tag) => {
                     if depth == 0 {
@@ -490,8 +503,10 @@ impl Document {
                         return false;
                     }
                     let old = from.and_then(|p| self.block_text(p));
+                    // A block written over another ends as it did: with no line ending of its own, the
+                    // text after it brings one.
                     let ending =
-                        old.and_then(|o| ["\r\n", "\n", "\r"].into_iter().find(|e| o.ends_with(e))).unwrap_or(if crlf { "\r\n" } else { "\n" });
+                        old.map_or(if crlf { "\r\n" } else { "\n" }, |o| ["\r\n", "\n", "\r"].into_iter().find(|e| o.ends_with(e)).unwrap_or(""));
                     let block_crlf = crlf || old.is_some_and(|o| o.contains("\r\n"));
                     let orig = from.and_then(|p| self.items.get(p)).and_then(|i| i.orig);
                     Item { orig, kind, edit: Some(Self::shaped(&source, ending, block_crlf)) }

@@ -130,9 +130,9 @@ fn at_l1_04_a_indent_nests_under_the_previous_sibling_and_outdent_undoes_it() {
 
 #[test]
 fn indent_on_a_first_item_or_outdent_at_top_level_is_disabled_and_changes_nothing() {
-    let mut w = W::new("* a\n* b\n  * c\n\ntext\n");
+    let mut w = W::new("* a\n* b\n  * c\n\n## h\n\ntext\n");
     let before = w.body();
-    for (command, n) in [("block.indent", 0), ("block.indent", 2), ("block.outdent", 0), ("block.indent", 3), ("block.outdent", 3)] {
+    for (command, n) in [("block.indent", 0), ("block.indent", 2), ("block.outdent", 0), ("block.indent", 4), ("block.outdent", 4)] {
         let block = w.id(n);
         let e = w.err(command, json!({ "block": block }));
         assert_eq!(e.code.as_str(), "disabled", "{command} on block {n}: {e}");
@@ -513,7 +513,7 @@ fn a_list_mark_that_cannot_convert_is_typed_as_text() {
     let mut w = W::new("x\n\n    code\n");
     w.caret(0, 0);
     w.typed("- ");
-    assert_eq!(w.shape(), ["paragraph:0:- x", "raw:0:    code"]);
+    assert_eq!(w.shape(), ["paragraph:0:- x", "code:0:code"]);
 }
 
 #[test]
@@ -561,7 +561,7 @@ fn block_insert_adds_the_three_list_types_under_a_parent_or_after_a_subtree() {
     let before = w.body();
     for params in [
         json!({ "type": "bulleted", "props": { "checked": true } }),
-        json!({ "type": "paragraph", "parent": a }),
+        json!({ "type": "heading", "parent": a, "props": { "level": 2 } }),
         json!({ "type": "todo", "props": { "level": 2 } }),
     ] {
         assert_eq!(w.err("block.insert", params).code.as_str(), "invalid_params");
@@ -660,8 +660,8 @@ fn a_refused_delete_says_what_is_in_the_way() {
 
 #[test]
 fn a_list_the_model_cannot_hold_stays_one_raw_block() {
-    let mut w = W::new("- a\n\n  second paragraph\n");
-    assert_eq!(w.shape(), ["raw:0:- a\n\n  second paragraph"]);
+    let mut w = W::new("- a\n\n  ## heading\n");
+    assert_eq!(w.shape(), ["raw:0:- a\n\n  ## heading"]);
 }
 
 #[test]

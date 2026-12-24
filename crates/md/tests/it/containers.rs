@@ -250,3 +250,14 @@ fn hostile_depth_and_size_stay_quick() {
     }
     assert!(start.elapsed() < std::time::Duration::from_secs(60), "took {:?}", start.elapsed());
 }
+
+#[test]
+fn rule_lines_later_in_a_page_are_not_taken_for_a_second_front_matter() {
+    // Seen with a divider inside two quotes: the parser read all that stood between as metadata.
+    let quote = "> ---\n>\n> <details>\n> <summary>a</summary>\n>\n> - b\n>\n> </details>\n";
+    let source = format!("---\ntitle: t\n---\n\n{quote}\n{quote}\n---\n");
+    let kinds: Vec<BlockKind> = Document::parse(&source).blocks().iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [BlockKind::FrontMatter, BlockKind::Quote, BlockKind::Quote, BlockKind::Divider]);
+    let kinds: Vec<BlockKind> = Document::parse("a\n\n---\nb\n---\n").blocks().iter().map(|b| b.kind).collect();
+    assert_eq!(kinds, [BlockKind::Paragraph, BlockKind::Divider, BlockKind::Heading]);
+}

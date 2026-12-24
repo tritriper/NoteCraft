@@ -1,0 +1,467 @@
+//! Acceptance tests of US-L1-05, engine half: quotes, callouts, code, dividers and toggles through
+//! `page.get`, `block.*`, `select.set` and `text.*` (AT-L1-05-a to -e). Every check reads the file
+//! back.
+
+use std::path::PathBuf;
+
+use notecraft_engine::{Actor, CmdError, Session};
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+struct W {
+    _dir: TempDir,
+    ws: PathBuf,
+    s: Session,
+    page: String,
+    path: String,
+    head: String,
+}
+
+impl W {
+    /// A workspace with one page whose body is exactly `body`.
+    fn new(body: &str) -> W {
+        let dir = TempDir::new();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut s = Session::new(registry());
+        let made = s.run("workspace.create", &path_param(&project), &Actor::app()).unwrap();
+        let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
+        let r = s.run("page.create", &json!({ "title": "T", "markdown": "seed" }), &Actor::app()).unwrap();
+        let (page, path) = (r["page"].as_str().unwrap().to_string(), r["path"].as_str().unwrap().to_string());
+        let text = std::fs::read_to_string(ws.join(&path)).unwrap();
+        let head = text.split("seed").next().unwrap().to_string();
+        std::fs::write(ws.join(&path), format!("{head}{body}")).unwrap();
+        W { _dir: dir, ws, s, page, path, head }
+    }
+
+    fn run(&mut self, id: &str, mut params: Value) -> Result<Value, CmdError> {
+        if id.starts_with("block.") || id == "select.set" || id == "page.get" {
+            params["page"] = json!(self.page);
+        }
+        self.s.run(id, &params, &Actor::app())
+    }
+
+    fn ok(&mut self, id: &str, params: Value) -> Value {
+        self.run(id, params.clone()).unwrap_or_else(|e| panic!("{id} {params} failed: {e} on {:?}", self.body()))
+    }
+
+    fn err(&mut self, id: &str, params: Value) -> CmdError {
+        let before = self.body();
+        let e = self.run(id, params).expect_err("the command should fail");
+        assert_eq!(self.body(), before, "a refused command writes nothing");
+        e
+    }
+
+    fn body(&self) -> String {
+        let text = std::fs::read_to_string(self.ws.join(&self.path)).unwrap();
+        text.strip_prefix(&self.head).unwrap_or_else(|| panic!("front matter changed: {text:?}")).to_string()
+    }
+
+    fn blocks(&mut self) -> Vec<Value> {
+        self.ok("page.get", json!({ "format": "blocks" }))["blocks"].as_array().unwrap().clone()
+    }
+
+    fn id(&mut self, n: usize) -> String {
+        self.blocks()[n]["block"].as_str().unwrap().to_string()
+    }
+
+    /// The blocks as `type:depth:text`, the depth read from the `parent` links.
+    fn shape(&mut self) -> Vec<String> {
+        let blocks = self.blocks();
+        let mut depth: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        blocks
+            .iter()
+            .map(|b| {
+                let d = b["parent"].as_str().map_or(0, |p| depth[p] + 1);
+                depth.insert(b["block"].as_str().unwrap().to_string(), d);
+                format!("{}:{d}:{}", b["type"].as_str().unwrap(), b["markdown"].as_str().unwrap_or(""))
+            })
+            .collect()
+    }
+
+    /// The blocks without their session ids.
+    fn model(&mut self) -> Vec<Value> {
+        let shapes = self.shape();
+        self.blocks()
+            .into_iter()
+            .zip(shapes)
+            .map(|(mut b, shape)| {
+                let o = b.as_object_mut().unwrap();
+                o.remove("block");
+                o.remove("parent");
+                o.insert("shape".to_string(), json!(shape));
+                b
+            })
+            .collect()
+    }
+
+    fn caret(&mut self, n: usize, at: usize) {
+        let block = self.id(n);
+        self.ok("select.set", json!({ "block": block, "from": at, "to": at }));
+    }
+
+    fn enter(&mut self) {
+        self.ok("text.splitBlock", json!({}));
+    }
+
+    fn backspace(&mut self) {
+        self.ok("text.delete", json!({ "direction": "backward" }));
+    }
+
+    fn typed(&mut self, text: &str) {
+        for c in text.chars() {
+            self.ok("text.insert", json!({ "text": c.to_string() }));
+        }
+    }
+
+    fn undo(&mut self) {
+        self.ok("edit.undo", json!({}));
+    }
+
+    fn reopen(&mut self) {
+        let project = self.ws.parent().unwrap().to_path_buf();
+        self.s = Session::new(registry());
+        self.s.run("workspace.open", &path_param(&project), &Actor::app()).unwrap();
+    }
+
+    fn insert(&mut self, params: Value) -> String {
+        self.ok("block.insert", params)["block"].as_str().unwrap().to_string()
+    }
+}
+
+/// The five types, with content and properties.
+fn five() -> [Value; 5] {
+    [
+        json!({ "type": "quote", "markdown": "a **quoted** line" }),
+        json!({ "type": "callout", "markdown": "careful", "props": { "kind": "warning", "icon": "🔥" } }),
+        json!({ "type": "code", "markdown": "fn a() {\n\n    b();\n}", "props": { "language": "rust" } }),
+        json!({ "type": "divider" }),
+        json!({ "type": "toggle", "markdown": "More & <more>" }),
+    ]
+}
+
+#[test]
+fn at_l1_05_a_each_type_with_content_and_children_is_identical_after_reopening() {
+    for eol in ["\n", "\r\n"] {
+        let mut w = W::new(&format!("intro{eol}"));
+        for params in five() {
+            let id = w.insert(params.clone());
+            if ["quote", "callout", "toggle"].contains(&params["type"].as_str().unwrap()) {
+                w.insert(json!({ "type": "paragraph", "parent": id, "markdown": "under it" }));
+                for child in five() {
+                    let mut child = child;
+                    child["parent"] = json!(id);
+                    let inner = w.insert(child.clone());
+                    if ["quote", "callout", "toggle"].contains(&child["type"].as_str().unwrap()) {
+                        w.insert(json!({ "type": "todo", "parent": inner, "markdown": "deep", "props": { "checked": true } }));
+                    }
+                }
+            }
+        }
+        let item = w.insert(json!({ "type": "bulleted", "markdown": "item" }));
+        for child in five() {
+            let mut child = child;
+            child["parent"] = json!(item);
+            w.insert(child);
+        }
+        let before = w.model();
+        assert_eq!(before.len(), 1 + 3 * 10 + 2 + 6, "{before:#?}");
+        let body = w.body();
+        assert_eq!(body.contains("\r\n"), eol == "\r\n", "{body:?}");
+        assert!(!body.replace("\r\n", "\n").contains('\r'));
+        w.reopen();
+        assert_eq!(w.model(), before, "{body}");
+        assert_eq!(w.body(), body, "reading writes nothing");
+    }
+}
+
+#[test]
+fn the_written_forms_are_those_of_the_file_format() {
+    let mut w = W::new("");
+    for params in five() {
+        w.insert(params);
+    }
+    assert_eq!(
+        w.body(),
+        "> a **quoted** line\n\n> [!WARNING] 🔥\n> careful\n\n```rust\nfn a() {\n\n    b();\n}\n```\n\n---\n\n<details>\n<summary>More & &lt;more></summary>\n\n</details>\n"
+    );
+}
+
+#[test]
+fn an_edit_in_one_child_leaves_the_other_bytes_of_the_container() {
+    let body = "before\n\n>[!note]\n>lead\n> \n> * one\n> * two\n>\n> ~~~py\n> x = 1\n> ~~~\n\n<details>\n<summary>a & b</summary>\n\n> > deep\n>\n> - [ ] task\n\nlast\n\n</details>\n\nafter\n";
+    for eol in ["\n", "\r\n"] {
+        let body = body.replace('\n', eol);
+        let mut w = W::new(&body);
+        let shape = w.shape();
+        assert_eq!(shape.len(), 11, "{shape:?}");
+        for (find, block) in [("lead", 1), ("one", 2), ("two", 3), ("x = 1", 4), ("deep", 7), ("task", 8), ("last", 9), ("after", 10)] {
+            let id = w.id(block);
+            let new = find.to_uppercase();
+            w.ok("block.setText", json!({ "block": id, "markdown": new }));
+            assert_eq!(w.body(), body.replacen(find, &new, 1), "{find} {eol:?}");
+            w.undo();
+        }
+        let task = w.id(8);
+        w.ok("block.setChecked", json!({ "block": task, "checked": true }));
+        assert_eq!(w.body(), body.replace("[ ]", "[x]"));
+    }
+}
+
+#[test]
+fn at_l1_05_b_choosing_a_language_writes_the_info_string() {
+    let mut w = W::new("  ~~~\n  x\n  ~~~\n\ntail");
+    let code = w.id(0);
+    w.ok("block.setProps", json!({ "block": code, "props": { "language": "python" } }));
+    assert_eq!(w.body(), "  ~~~python\n  x\n  ~~~\n\ntail\n");
+    assert_eq!(w.blocks()[0]["language"], "python");
+    // An unknown language is kept as written.
+    w.ok("block.setProps", json!({ "block": code, "props": { "language": "klingon v2" } }));
+    assert_eq!(w.blocks()[0]["language"], "klingon v2");
+    w.ok("block.setProps", json!({ "block": code, "props": { "language": "" } }));
+    assert_eq!(w.body(), "  ~~~\n  x\n  ~~~\n\ntail\n");
+    for props in [json!({ "language": "a`b" }), json!({ "kind": "tip" }), json!({ "level": 2 })] {
+        assert_eq!(w.err("block.setProps", json!({ "block": code, "props": props })).code.as_str(), "invalid_params");
+    }
+    let tail = w.id(1);
+    assert_eq!(w.err("block.setProps", json!({ "block": tail, "props": { "language": "c" } })).code.as_str(), "invalid_params");
+}
+
+#[test]
+fn at_l1_05_c_changing_a_callout_kind_changes_the_marker() {
+    let mut w = W::new("> [!note]\n> a\n> \n>b\n\nx\n");
+    let callout = w.id(0);
+    for (kind, marker) in [("tip", "TIP"), ("important", "IMPORTANT"), ("warning", "WARNING"), ("caution", "CAUTION"), ("note", "NOTE")] {
+        w.ok("block.setProps", json!({ "block": callout, "props": { "kind": kind } }));
+        assert_eq!(w.body(), format!("> [!{marker}]\n> a\n> \n>b\n\nx\n"));
+        assert_eq!(w.blocks()[0]["kind"], kind);
+    }
+    w.ok("block.setProps", json!({ "block": callout, "props": { "icon": "🎬" } }));
+    assert_eq!(w.body(), "> [!NOTE] 🎬\n> a\n> \n>b\n\nx\n");
+    assert_eq!(w.blocks()[0]["icon"], "🎬");
+    w.ok("block.setProps", json!({ "block": callout, "props": { "icon": "" } }));
+    assert_eq!(w.body(), "> [!NOTE]\n> a\n> \n>b\n\nx\n");
+    for props in [json!({ "kind": "danger" }), json!({ "icon": "ab" }), json!({ "icon": "🎬🎬" }), json!({ "language": "c" })] {
+        assert_eq!(w.err("block.setProps", json!({ "block": callout, "props": props })).code.as_str(), "invalid_params");
+    }
+}
+
+#[test]
+fn at_l1_05_e_a_paragraph_after_an_item_quote_callout_or_toggle_nests_under_it_and_survives_a_reload() {
+    let holders = ["- item", "1. item", "- [ ] item", "> quote", "> [!TIP]\n> tip", "<details>\n<summary>t</summary>\n\n</details>", "- a\n  - b"];
+    for holder in holders {
+        for eol in ["\n", "\r\n"] {
+            let body = format!("{holder}\n\nchild\n\nrest\n").replace('\n', eol);
+            let mut w = W::new(&body);
+            let n = w.blocks().len() - 2;
+            let child = w.id(n);
+            w.ok("block.indent", json!({ "block": child }));
+            w.reopen();
+            let blocks = w.blocks();
+            assert_eq!(blocks[n]["markdown"], "child", "{holder} {blocks:?}");
+            let under = if holder == "- a\n  - b" { 0 } else { n - 1 };
+            assert_eq!(blocks[n]["parent"], blocks[under]["block"], "{holder}: {:?}", w.body());
+            assert_eq!(blocks[n + 1]["parent"], Value::Null, "{holder}");
+            assert!(w.body().starts_with(&holder.replace('\n', eol)[..6]), "{:?}", w.body());
+            assert!(!w.body().replace("\r\n", "\n").contains('\r'));
+            // And out again.
+            let child = w.id(n);
+            w.ok("block.outdent", json!({ "block": child }));
+            assert_eq!(w.blocks()[n]["parent"], Value::Null, "{holder}");
+        }
+    }
+    // After a paragraph, a heading, code or a divider there is nothing to nest under.
+    for before in ["para", "# h", "```\nc\n```", "---"] {
+        let mut w = W::new(&format!("{before}\n\nchild\n"));
+        let child = w.id(1);
+        assert_eq!(w.err("block.indent", json!({ "block": child })).code.as_str(), "disabled", "{before}");
+        assert_eq!(w.err("block.outdent", json!({ "block": child })).code.as_str(), "disabled");
+    }
+}
+
+#[test]
+fn outdent_takes_a_block_out_after_its_container_and_keeps_the_rest_inside() {
+    let mut w = W::new("> q\n>\n> a\n>\n> b\n");
+    let a = w.id(1);
+    w.ok("block.outdent", json!({ "block": a }));
+    assert_eq!(w.shape(), ["quote:0:q", "paragraph:1:b", "paragraph:0:a"]);
+}
+
+#[test]
+fn the_marks_typed_at_the_start_make_blocks_and_undo_gives_the_characters_back() {
+    let mut w = W::new("x\n\nkeep\n");
+    w.caret(0, 0);
+    w.typed("> ");
+    assert_eq!(w.shape(), ["quote:0:x", "paragraph:0:keep"]);
+    assert_eq!(w.body(), "> x\n\nkeep\n");
+    w.undo();
+    assert_eq!(w.shape(), ["paragraph:0:> x", "paragraph:0:keep"]);
+
+    for (mark, shape, written) in [
+        ("```", vec!["code:0:", "paragraph:0:keep"], "```\n```\n\nkeep\n"),
+        ("```rust", vec!["code:0:", "paragraph:0:keep"], "```rust\n```\n\nkeep\n"),
+        ("---", vec!["divider:0:", "paragraph:0:", "paragraph:0:keep"], "---\n\n&nbsp;\n\nkeep\n"),
+    ] {
+        let mut w = W::new("&nbsp;\n\nkeep\n");
+        w.caret(0, 0);
+        w.typed(mark);
+        let typed = w.body();
+        w.enter();
+        assert_eq!(w.shape(), shape, "{mark}");
+        assert_eq!(w.body(), written, "{mark}");
+        // The caret is in the new block.
+        w.typed("z");
+        assert!(w.body().contains('z'), "{mark}");
+        w.undo();
+        w.undo();
+        assert_eq!(w.body(), typed, "{mark}");
+    }
+    // Only at the end of a paragraph that is nothing but the mark.
+    let mut w = W::new("a --- b\n\n---x\n");
+    w.caret(1, 4);
+    w.enter();
+    assert_eq!(w.shape()[1], "paragraph:0:---x");
+}
+
+#[test]
+fn enter_in_code_breaks_the_line_and_in_a_quote_or_toggle_title_makes_a_paragraph_after() {
+    let mut w = W::new("```\nab\n```\n");
+    w.caret(0, 1);
+    w.enter();
+    w.enter();
+    assert_eq!(w.body(), "```\na\n\nb\n```\n");
+    w.backspace();
+    w.backspace();
+    assert_eq!(w.body(), "```\nab\n```\n");
+
+    for (body, written) in [
+        ("> ab\n>\n> - c\n", "> a\n>\n> - c\n\nb\n"),
+        ("> [!TIP]\n> ab\n", "> [!TIP]\n> a\n\nb\n"),
+        ("<details>\n<summary>ab</summary>\n\nc\n\n</details>\n", "<details>\n<summary>a</summary>\n\nc\n\n</details>\n\nb\n"),
+    ] {
+        let mut w = W::new(body);
+        w.caret(0, 1);
+        w.enter();
+        assert_eq!(w.body(), written);
+        w.typed("!");
+        assert_eq!(w.body(), written.replace("\n\nb\n", "\n\n!b\n"));
+    }
+    // Inside a container Enter splits into two paragraphs there.
+    let mut w = W::new("> q\n>\n> ab\n");
+    w.caret(1, 1);
+    w.enter();
+    assert_eq!(w.shape(), ["quote:0:q", "paragraph:1:a", "paragraph:1:b"]);
+}
+
+#[test]
+fn backspace_at_the_start_makes_a_paragraph_and_children_move_out() {
+    for (body, shape) in [
+        ("> a\n>\n> b\n", vec!["paragraph:0:a", "paragraph:0:b"]),
+        ("> [!NOTE]\n> a\n", vec!["paragraph:0:a"]),
+        ("<details>\n<summary>a</summary>\n\n- b\n\n</details>\n", vec!["paragraph:0:a", "bulleted:0:b"]),
+        ("```\na **b**\n  # c\n\nd\n```\n", vec!["paragraph:0:a \\*\\*b\\*\\*\\\n  # c", "paragraph:0:d"]),
+    ] {
+        let mut w = W::new(body);
+        w.caret(0, 0);
+        w.backspace();
+        assert_eq!(w.shape(), shape, "{body:?} {:?}", w.body());
+    }
+    // A paragraph merges into the text before it, never into code, and takes a divider away.
+    let mut w = W::new("> a\n>\n> b\n");
+    w.caret(1, 0);
+    w.backspace();
+    assert_eq!(w.body(), "> ab\n");
+    let mut w = W::new("```\nc\n```\n\n**p**\n");
+    w.caret(1, 0);
+    w.backspace();
+    assert_eq!(w.body(), "```\nc\n```\n\n**p**\n");
+    w.typed("!");
+    assert_eq!(w.body(), "```\nc!\n```\n\n**p**\n");
+    let mut w = W::new("a\n\n---\n\nb\n");
+    w.caret(2, 0);
+    w.backspace();
+    assert_eq!(w.body(), "a\n\nb\n");
+    let mut w = W::new("a\n\n---\n\nb\n");
+    w.caret(0, 1);
+    w.ok("text.delete", json!({ "direction": "forward" }));
+    assert_eq!(w.body(), "a\n\nb\n");
+}
+
+#[test]
+fn turn_into_goes_between_the_types_and_keeps_the_text() {
+    let types = ["paragraph", "bulleted", "todo", "quote", "callout", "toggle", "code", "heading"];
+    for from in types {
+        for to in types {
+            let mut w = W::new("intro\n\nend\n");
+            let mut params = json!({ "type": from, "markdown": "some words", "after": w.id(0) });
+            if from == "heading" {
+                params["props"] = json!({ "level": 2 });
+            }
+            let block = w.insert(params);
+            let mut turn = json!({ "block": block, "type": to });
+            if to == "heading" {
+                turn["level"] = json!(3);
+            }
+            w.ok("block.turnInto", turn);
+            assert_eq!(w.shape()[1], format!("{to}:0:some words"), "{from} to {to}: {:?}", w.body());
+            assert_eq!(w.shape().len(), 3, "{from} to {to}: {:?}", w.body());
+        }
+    }
+    // Children move out after a type that has none, and stay in one that has.
+    let mut w = W::new("> a\n>\n> b\n\nend\n");
+    let quote = w.id(0);
+    w.ok("block.turnInto", json!({ "block": quote, "type": "toggle" }));
+    assert_eq!(w.shape(), ["toggle:0:a", "paragraph:1:b", "paragraph:0:end"]);
+    w.ok("block.turnInto", json!({ "block": quote, "type": "code" }));
+    assert_eq!(w.shape(), ["code:0:a", "paragraph:0:b", "paragraph:0:end"]);
+    let mut w = W::new("---\n\n| a |\n|---|\n");
+    for n in 0..2 {
+        let block = w.id(n);
+        assert_eq!(w.err("block.turnInto", json!({ "block": block, "type": "paragraph" })).code.as_str(), "invalid_params");
+    }
+    let mut w = W::new("a\n");
+    let a = w.id(0);
+    assert_eq!(w.err("block.turnInto", json!({ "block": a, "type": "divider" })).code.as_str(), "invalid_params");
+}
+
+#[test]
+fn code_has_no_marks_and_a_divider_no_text() {
+    let mut w = W::new("```\nabc\n```\n\n---\n");
+    let code = w.id(0);
+    w.ok("select.set", json!({ "block": code, "from": 0, "to": 3 }));
+    assert_eq!(w.err("text.toggleMark", json!({ "mark": "bold" })).code.as_str(), "invalid_params");
+    assert_eq!(w.err("text.setLink", json!({ "url": "https://example.com" })).code.as_str(), "invalid_params");
+    let divider = w.id(1);
+    assert_eq!(w.err("block.setText", json!({ "block": divider, "markdown": "x" })).code.as_str(), "invalid_params");
+    assert_eq!(w.err("block.insert", json!({ "type": "divider", "markdown": "x" })).code.as_str(), "invalid_params");
+    w.ok("block.setText", json!({ "block": code, "markdown": "```\n~~~\n" }));
+    assert_eq!(w.body(), "````\n```\n~~~\n\n````\n\n---\n");
+    assert_eq!(w.blocks()[0]["markdown"], "```\n~~~\n");
+}
+
+#[test]
+fn deleting_and_nesting_depth_are_bounded_and_hostile_pages_read() {
+    let mut w = W::new("> a\n>\n> b\n\nc\n");
+    let quote = w.id(0);
+    w.ok("block.delete", json!({ "block": quote }));
+    assert_eq!(w.body(), "c\n");
+    let mut parent = w.insert(json!({ "type": "quote", "markdown": "q0" }));
+    let mut depth = 1;
+    let refused = loop {
+        match w.run("block.insert", json!({ "type": "quote", "markdown": "q", "parent": parent })) {
+            Ok(v) => parent = v["block"].as_str().unwrap().to_string(),
+            Err(e) => break e,
+        }
+        depth += 1;
+        assert!(depth < 40, "no depth limit");
+    };
+    assert_eq!((depth, refused.details.get("reason")), (31, Some(&json!("too_deep"))));
+    w.reopen();
+    assert_eq!(w.blocks().iter().filter(|b| b["type"] == "quote").count(), 31);
+    for body in ["> ".repeat(5000) + "x\n", "<details>\n<summary>a</summary>\n\n".repeat(2000) + &"</details>\n\n".repeat(2000)] {
+        let mut w = W::new(&body);
+        assert!(!w.blocks().is_empty());
+        assert_eq!(w.body(), body);
+    }
+}
