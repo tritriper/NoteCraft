@@ -414,7 +414,7 @@ fn at_l1_13_d_two_files_with_one_id_are_both_read_only_and_nothing_is_written() 
 #[test]
 fn at_l1_13_e_two_moves_of_one_page_are_one_conflict_that_deleting_a_copy_clears() {
     let mut w = moved_twice();
-    assert_eq!(w.conflicts(), vec![entry(C, HOME, "duplicate_id"), entry(C, AWAY, "duplicate_id")]);
+    assert_eq!(w.conflicts(), vec![entry(C, HOME, "duplicateId"), entry(C, AWAY, "duplicateId")]);
     let kept = w.text(HOME);
     let gone = w.text(AWAY);
     w.ok("page.delete", json!({ "page": C, "path": AWAY }));
@@ -832,5 +832,16 @@ fn a_create_that_would_rekey_a_conflicted_or_duplicated_sibling_changes_nothing(
         let before = w.files();
         assert_eq!(w.err("page.create", json!({ "title": "New", "after": A })).code, ErrorCode::Conflict);
         assert_eq!(w.files(), before);
+    }
+}
+
+#[test]
+fn conflict_at_is_the_character_where_the_two_sides_first_differ() {
+    let body = "before\n<<<<<<< HEAD\nsame start, mine\n=======\nsame start, yours\n>>>>>>> br\n";
+    let mut w = W::new(&[(C_PATH, &page(C, "Sides", "a1", body))]);
+    let d = w.err("page.get", json!({ "page": C })).details;
+    for (side, rest) in [("ours", "mine\n"), ("theirs", "yours\n")] {
+        let at = d["conflictAt"][side].as_u64().unwrap() as usize;
+        assert_eq!(d[side].as_str().unwrap().chars().skip(at).collect::<String>(), rest, "{side}: {d:?}");
     }
 }
