@@ -1,8 +1,10 @@
 //! Undo and redo stacks of file snapshots (ADR 0003 #5, #7).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use notecraft_store::Actor;
+
+use crate::blocks::Selection;
 
 /// The most steps kept; the oldest are dropped first.
 pub const UNDO_LIMIT: usize = 1000;
@@ -21,6 +23,9 @@ pub(crate) struct Step {
     pub command: String,
     pub actor: Actor,
     pub changes: Vec<Change>,
+    /// The selection before the command and after it: undo and redo give it back when the command
+    /// moved it, so typing goes on where it was.
+    pub selection: (Option<Selection>, Option<Selection>),
 }
 
 /// What `Session::history` shows of an undo step: its command and who made it.
@@ -61,11 +66,30 @@ impl History {
         }
         let Some(last) = self.undo.back_mut() else { return self.push(step) };
         self.redo.clear();
+        last.selection.1 = step.selection.1;
         for c in step.changes {
             match last.changes.iter_mut().find(|l| l.path == c.path) {
                 Some(l) => l.after = c.after,
                 None => last.changes.push(c),
             }
+        }
+    }
+
+    /// Drops the steps that touch one of `paths`, and those that share a file with a dropped
+    /// step further along the stack: they could no longer run.
+    pub fn drop_touching(&mut self, paths: &HashSet<String>) {
+        for stack in [&mut self.undo, &mut self.redo] {
+            let mut gone = paths.clone();
+            let mut kept = VecDeque::with_capacity(stack.len());
+            // The back of a stack runs first.
+            while let Some(step) = stack.pop_back() {
+                if step.changes.iter().any(|c| gone.contains(&c.path)) {
+                    gone.extend(step.changes.into_iter().map(|c| c.path));
+                } else {
+                    kept.push_front(step);
+                }
+            }
+            *stack = kept;
         }
     }
 
@@ -89,7 +113,12 @@ mod tests {
     use super::*;
 
     fn step(n: usize) -> Step {
-        Step { command: "x.y".into(), actor: Actor::app(), changes: vec![Change { path: format!("{n}"), before: None, after: Some(vec![1]) }] }
+        Step {
+            command: "x.y".into(),
+            actor: Actor::app(),
+            changes: vec![Change { path: format!("{n}"), before: None, after: Some(vec![1]) }],
+            selection: (None, None),
+        }
     }
 
     #[test]
@@ -98,7 +127,7 @@ mod tests {
         h.push(step(1));
         h.undone();
         assert_eq!(h.redo.len(), 1);
-        h.push(Step { command: "x.y".into(), actor: Actor::app(), changes: vec![] });
+        h.push(Step { command: "x.y".into(), actor: Actor::app(), changes: vec![], selection: (None, None) });
         assert_eq!(h.redo.len(), 1);
         h.push(step(2));
         assert!(h.redo.is_empty());

@@ -216,13 +216,51 @@ fn at_l1_12_f_outline_gives_headings_only_and_a_heading_gives_one_section() {
 }
 
 #[test]
+fn at_l1_12_g_replacing_a_page_keeps_its_front_matter_byte_for_byte() {
+    let mut w = W::new("Notes", BODY);
+    // Hand-written parts: a comment, an unknown key, an odd quote, no space after a colon's value.
+    let odd = w.disk().replacen("---\n", "---\n# mine\nmood:   'so so'\n", 1);
+    std::fs::write(&w.file, &odd).unwrap();
+    let head = odd.strip_suffix(BODY).unwrap().to_string();
+
+    let rev = w.ok("read_page", json!({}))["rev"].clone();
+    let made = w.ok("write_page", json!({ "markdown": "all   new\n", "expectedRev": rev }));
+    assert_eq!(w.disk(), format!("{head}all   new\n"));
+    assert_eq!(made["rev"], w.ok("read_page", json!({}))["rev"]);
+    assert_eq!(made.get("notices"), None);
+
+    // The revision of before the replacement is refused.
+    let e = w.err("write_page", json!({ "markdown": "stale", "expectedRev": rev }));
+    assert_eq!(e["code"], json!("conflict"), "{e}");
+    let e = w.err("write_page", json!({ "markdown": "no rev" }));
+    assert_eq!((&e["code"], &e["details"]["field"]), (&json!("invalid_params"), &json!("expectedRev")), "{e}");
+    assert_eq!(w.disk(), format!("{head}all   new\n"));
+
+    // A front matter in the text is not the page's.
+    let other = "---\nid: 00000000-0000-7000-8000-000000000001\ntitle: Other\n---\nlast\n";
+    let made = w.ok("write_page", json!({ "markdown": other, "expectedRev": made["rev"] }));
+    assert_eq!(w.disk(), format!("{head}last\n"));
+    assert_eq!(made["notices"][0]["code"], json!("front_matter_ignored"));
+}
+
+#[test]
+fn replacing_a_page_never_drops_a_front_matter_that_cannot_be_read() {
+    let mut w = W::new("Notes", BODY);
+    let broken = w.disk().replacen("title: Notes\n", "title: Notes\nstray\n", 1);
+    std::fs::write(&w.file, &broken).unwrap();
+    let listed = w.c.execute("page.list", json!({}));
+    w.page = listed["structuredContent"]["items"][0]["id"].as_str().unwrap().to_string();
+    let read = w.c.execute("page.get", json!({ "page": w.page, "format": "source" }));
+    let rev = read["structuredContent"]["rev"].clone();
+    let e = w.err("write_page", json!({ "markdown": "all new", "expectedRev": rev }));
+    assert_eq!(e["details"]["reason"], json!("front_matter"), "{e}");
+    assert_eq!(w.disk(), broken);
+}
+
+#[test]
 fn what_is_not_supported_is_said_and_writes_nothing() {
     let mut w = W::new("Notes", BODY);
     let before = w.disk();
-    let rev = w.ok("read_page", json!({}))["rev"].clone();
-    // Replacing a whole page waits for page.setMarkdown.
-    let e = w.err("write_page", json!({ "markdown": "all new", "expectedRev": rev }));
-    assert_eq!(e["code"], json!("unsupported"), "{e}");
     let e = w.err("write_page", json!({ "title": "x", "markdown": "all new" }));
     assert_eq!(e["code"], json!("invalid_params"), "{e}");
     let e = w.err("update_section", json!({ "heading": "Missing", "markdown": "x", "createIfMissing": true }));

@@ -110,6 +110,10 @@ pub(crate) fn count(workspace: &Path) -> Option<Counts> {
                 return None;
             }
             let file_type = entry.file_type().ok()?;
+            // Dot files and dot folders are never pages (file-format §9.2).
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
             entries.push(Entry {
                 name: entry.file_name().to_string_lossy().into_owned(),
                 path: entry.path(),

@@ -94,7 +94,8 @@ fn text_that_would_read_as_another_block_is_escaped_and_refused_when_it_cannot_r
     assert_eq!(render_text(TextKind::Heading(2), ""), Ok(("##".to_string(), String::new())));
     // A heading keeps the space typed at its end.
     assert_eq!(render_text(TextKind::Heading(1), "Hi ").map(|r| r.0), Ok("# Hi ".to_string()));
-    assert_eq!(render_text(TextKind::Heading(1), "C #").map(|r| r.1), Ok("C \\#".to_string()));
+    // The escape of a last `#` is in the file only: the held text keeps the `#` as typed.
+    assert_eq!(render_text(TextKind::Heading(1), "C #"), Ok(("# C \\#".to_string(), "C #".to_string())));
 }
 
 #[test]
@@ -288,4 +289,18 @@ fn generated_texts_that_are_accepted_read_back_the_same() {
             }
         }
     }
+}
+
+/// A heading's last `#` would read as a closing mark, so the file escapes it; the text never holds
+/// the escape, also for text that itself looks like the escape.
+#[test]
+fn a_heading_text_ending_in_a_hash_round_trips_and_the_escape_stays_in_the_file() {
+    for text in ["#", "C #", "a ##", "C \\#", "C \\\\#", "\\#", "C#", "a\\#", " #", "x # "] {
+        for level in 1..=3 {
+            let (source, held) = render_text(TextKind::Heading(level), text).unwrap();
+            assert_eq!(held, text, "{source:?}");
+            assert_eq!(Document::parse(&format!("{source}\n")).text_block(0), h(level, text), "{source:?}");
+        }
+    }
+    assert_eq!(Document::parse("# C \\#\n").text_block(0), h(1, "C #"));
 }

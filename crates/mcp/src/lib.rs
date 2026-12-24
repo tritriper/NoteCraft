@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use craft_mcp_server::{Effect, Info, Options, Server, Tools, object, string, text_result, tool};
 use notecraft_engine::{Actor, CmdError, ErrorCode, Process, Registry, Roots, Session};
+use notecraft_md::frontmatter::{self, FenceState};
 use notecraft_model::Id;
 use serde_json::{Map, Value, json};
 
@@ -252,16 +253,16 @@ impl Tools for EngineTools {
                 "write_page",
                 "Write a page",
                 &described(
-                    "Creates a page from title and markdown, under parent if given. Replacing the whole Markdown of an existing page \
-                     (page, expectedRev) is not supported yet: use update_section.",
+                    "Creates a page from title and markdown, under parent if given; or, with page and expectedRev (the rev read_page gave), \
+                     replaces the whole body of that page and keeps its title and other metadata. To change one part, use update_section.",
                 ),
                 object(
                     json!({
                         "title": string("The title of the new page"),
                         "markdown": string("The body, as Markdown"),
                         "parent": string("The page to create it under"),
-                        "page": string("An existing page (not supported yet)"),
-                        "expectedRev": string("The revision of that page"),
+                        "page": string("The page to replace the body of, instead of title and parent"),
+                        "expectedRev": string("With page: its rev; refused when the page changed since"),
                     }),
                     &["markdown"],
                 ),
@@ -352,11 +353,10 @@ fn write_page(session: &mut Session, args: &Value, actor: &Actor) -> Result<Valu
         if let Some(extra) = ["title", "parent"].into_iter().find(|n| given(n)) {
             return Err(CmdError::invalid(Some(extra), format!("{extra} cannot be given with page")));
         }
-        return Err(CmdError::new(
-            ErrorCode::Unsupported,
-            "replacing the whole page is not supported yet; nothing was written. Use update_section to replace one section",
-        )
-        .with_detail("reason", "replace_page"));
+        if let Some(missing) = ["markdown", "expectedRev"].into_iter().find(|n| !given(n)) {
+            return Err(CmdError::invalid(Some(missing), format!("{missing} is required to replace a page")));
+        }
+        return replace_page(session, args, actor);
     }
     if given("expectedRev") {
         return Err(CmdError::invalid(Some("expectedRev"), "expectedRev goes with page"));
@@ -365,6 +365,47 @@ fn write_page(session: &mut Session, args: &Value, actor: &Actor) -> Result<Valu
         return Err(CmdError::invalid(Some(missing), format!("{missing} is required to create a page")));
     }
     session.run("page.create", &Value::Object(picked(args, &["title", "markdown", "parent"])), actor)
+}
+
+/// Replaces the body of a page and keeps its front matter, byte for byte (SPEC §10.2).
+fn replace_page(session: &mut Session, args: &Value, actor: &Actor) -> Result<Value, CmdError> {
+    let Some(markdown) = args.get("markdown").and_then(Value::as_str) else {
+        return Err(CmdError::invalid(Some("markdown"), "markdown is a text"));
+    };
+    let mut read = picked(args, &["page"]);
+    read.insert("format".to_string(), json!("source"));
+    let found = session.run("page.get", &Value::Object(read), actor)?;
+    let file = found.get("markdown").and_then(Value::as_str).ok_or_else(CmdError::internal)?;
+    if matches!(frontmatter::fence_state(file), FenceState::Unreadable | FenceState::TooLarge) {
+        return Err(CmdError::new(
+            ErrorCode::Corrupt,
+            "the front matter of this page cannot be read, so it cannot be kept; nothing was written. Repair it first",
+        )
+        .with_detail("reason", "front_matter"));
+    }
+    let old = frontmatter::split_front_matter(file).1;
+    let head = file.strip_suffix(old).ok_or_else(CmdError::internal)?;
+    let (given, body) = frontmatter::split_front_matter(markdown);
+    // The blank line `page.create` puts after the front matter stays, and the fence ends its line.
+    let gap = if head.is_empty() || body.is_empty() || body.starts_with(['\n', '\r']) {
+        ""
+    } else if old.starts_with("\r\n") {
+        "\r\n"
+    } else if old.starts_with('\n') || !head.ends_with('\n') {
+        "\n"
+    } else {
+        ""
+    };
+    let mut params = picked(args, &["page", "expectedRev"]);
+    params.insert("text".to_string(), json!(format!("{head}{gap}{body}")));
+    let mut result = session.run("page.setMarkdown", &Value::Object(params), actor)?;
+    if given.is_some()
+        && let Some(o) = result.as_object_mut()
+    {
+        let notice = json!({ "code": "front_matter_ignored", "message": "The front matter in the Markdown was not kept: the page keeps its own" });
+        o.insert("notices".to_string(), json!([notice]));
+    }
+    Ok(result)
 }
 
 fn clip(text: &str) -> String {
