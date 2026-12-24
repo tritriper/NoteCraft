@@ -90,7 +90,7 @@ fn a_selection_is_counted_in_characters_and_follows_the_text() {
 #[test]
 fn a_link_is_taken_whole_and_an_untouched_text_is_not_rewritten() {
     let text = "__a__ [b c](u \"t\") d";
-    assert_eq!(set_link(text, 7, 8, None, "").unwrap().unwrap().text, "**a** b c d");
+    assert_eq!(set_link(text, 7, 8, None, "").unwrap().unwrap().text, "__a__ b c d");
     assert_eq!(set_link(text, 0, 1, None, ""), Ok(None));
 }
 
@@ -136,4 +136,140 @@ fn hostile_texts_stay_linear_and_never_panic() {
             let _ = set_link(text, from, from, Some(""), "");
         }
     }
+}
+
+// Review of US-L1-14: what a change concerns, and nothing else, is written again.
+
+fn linked(text: &str, from: usize, to: usize, dest: Option<&str>) -> Option<String> {
+    set_link(text, from, to, dest, dest.unwrap_or("")).unwrap().map(|c| c.text)
+}
+
+#[test]
+fn only_the_punctuation_that_would_read_as_markup_is_escaped() {
+    let text = "Hi, Bob. Look here!";
+    assert_eq!(linked(text, 19, 19, Some("https://a.example")).unwrap(), "Hi, Bob. Look here\\![https://a.example](https://a.example)");
+}
+
+#[test]
+fn a_change_leaves_the_delimiters_of_the_rest_as_they_were() {
+    let text = "__kept__, _too_ and ``co`de`` word";
+    let at = text.chars().count();
+    assert_eq!(toggle_mark(text, at - 4, at, B).unwrap().unwrap().text, "__kept__, _too_ and ``co`de`` **word**");
+}
+
+#[test]
+fn a_selection_inside_a_link_or_its_address_acts_on_that_link() {
+    let text = "[here](https://a.example \"t\") too";
+    // `example` in the address, and a caret there.
+    for (from, to) in [(17, 24), (20, 20)] {
+        assert_eq!(linked(text, from, to, Some("https://b.example")).unwrap(), "[here](https://b.example \"t\") too");
+        assert_eq!(linked(text, from, to, None).unwrap(), "here too");
+        assert_eq!(notecraft_md::link_at(text, from, to).unwrap().dest, "https://a.example");
+    }
+    // The same address again writes nothing, so nothing of its form is lost.
+    assert_eq!(linked("[a](<u> 't')", 1, 2, Some("u")), None);
+}
+
+#[test]
+fn the_caret_goes_after_an_inserted_link() {
+    let done = set_link("go", 2, 2, Some("u"), "u").unwrap().unwrap();
+    assert_eq!((done.text.as_str(), done.from, done.to), ("go[u](u)", 8, 8));
+}
+
+#[test]
+fn autolinks_and_reference_links_are_links() {
+    let text = "see <https://a.example> now";
+    assert_eq!(notecraft_md::link_at(text, 10, 10).unwrap().dest, "https://a.example");
+    assert_eq!(linked(text, 10, 10, Some("https://b.example")).unwrap(), "see [https://b.example](https://b.example) now");
+    assert_eq!(linked(text, 10, 10, None).unwrap(), "see https://a.example now");
+
+    let defs = notecraft_md::reference_definitions("x\n\n[1]: https://d.example\n");
+    let text = "read [docs][1] now";
+    assert_eq!(notecraft_md::link_at_in(text, &defs, 8, 8).unwrap().dest, "https://d.example");
+    let set = |dest| notecraft_md::set_link_in(text, &defs, 8, 8, dest, "").unwrap().map(|c| c.text);
+    assert_eq!(set(Some("u")).unwrap(), "read [docs](u) now");
+    assert_eq!(set(None).unwrap(), "read docs now");
+    assert_eq!(set(Some("https://d.example")), None);
+    assert!(notecraft_md::runs_in(text, &defs).iter().any(|r| r.link));
+}
+
+#[test]
+fn a_block_that_would_make_a_link_or_an_image_literal_text_says_so() {
+    use notecraft_md::{TextKind, block_holds};
+    let holds = |t| block_holds(TextKind::Paragraph, t, "");
+    assert!(holds("[report](https://example.com/attachments/report.pdf)"), "an address is no attachment");
+    assert!(!holds("[report](../attachments/report.pdf)"));
+    assert!(!holds("![i](a.png) caption"));
+    assert!(holds("**![i](a.png) caption**"));
+    assert!(holds("- [a](u) stays literal as typed, its link with it"));
+}
+
+/// Words and constructs with a space between them: a change inside some of them leaves the bytes
+/// and the reading of the others.
+#[test]
+fn a_change_keeps_every_byte_and_reading_outside_what_it_concerns() {
+    let tokens = [
+        "word",
+        "a!",
+        "(b)",
+        "c.",
+        "2*3",
+        "snake_case",
+        "__bold__",
+        "_it_",
+        "**b**!",
+        "~~s~~",
+        "``co`de``",
+        "`x`",
+        "[l](u)",
+        "[l2](<v> 't')",
+        "![i](a.png)",
+        "<https://a.example>",
+        "<br>",
+        "&amp;",
+        "\\*",
+        "!",
+        "[",
+        "]",
+        "*",
+    ];
+    let mut rng = Rng(0x0114);
+    let mut done = 0;
+    for _ in 0..1200 {
+        let parts: Vec<&str> = (0..2 + rng.below(5)).map(|_| tokens[rng.below(tokens.len())]).collect();
+        let text = parts.join(" ");
+        // The characters where each token starts and ends.
+        let mut ends = Vec::new();
+        let mut at = 0;
+        for p in &parts {
+            ends.push((at, at + p.chars().count()));
+            at += p.chars().count() + 1;
+        }
+        let first = rng.below(parts.len());
+        let last = first + rng.below(parts.len() - first);
+        let from = ends[first].0 + rng.below(ends[first].1 - ends[first].0);
+        let to = if rng.below(4) == 0 { from } else { (from + 1).max(ends[last].0 + 1 + rng.below(ends[last].1 - ends[last].0)) };
+        let change = match rng.below(6) {
+            0 => set_link(&text, from, to, Some("https://n.example"), "new"),
+            1 => set_link(&text, from, to, None, ""),
+            k => toggle_mark(&text, from, to, [B, I, S, C][k - 2]),
+        };
+        let Ok(Some(change)) = change else { continue };
+        done += 1;
+        // Stray brackets and stars pair up across tokens: only the other texts are cut at spaces.
+        if parts.iter().any(|p| matches!(*p, "[" | "]" | "*")) {
+            continue;
+        }
+        let head: String = text.chars().take(ends[first].0).collect();
+        let tail: String = text.chars().skip(ends[last].1).collect();
+        assert!(change.text.starts_with(&head), "{text:?} {from}..{to} became {:?}", change.text);
+        assert!(change.text.ends_with(&tail), "{text:?} {from}..{to} became {:?}", change.text);
+        for kept in [&head, &tail] {
+            let looks = |t: &str| seen(&pieces(t));
+            let whole = looks(&change.text);
+            let part = looks(kept.trim());
+            assert!(part.is_empty() || whole.windows(part.len()).any(|w| w == part), "{text:?} {from}..{to} became {:?}", change.text);
+        }
+    }
+    assert!(done > 500, "only {done} changes were made");
 }
