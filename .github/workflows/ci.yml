@@ -24,6 +24,8 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       command: cargo xtask ci
+      # Linux only: `xtask bench` gates the instruction counts with it (ADR 0012).
+      packages: valgrind
       # Intel: GitHub is short of arm64 Macs (macos-latest jobs get no runner). Go back when it recovers.
       os: '["ubuntu-24.04", "macos-15-intel", "windows-latest"]'
       # NoteCraft bundles no fonts yet: build without the craft-fonts checkout.
