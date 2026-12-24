@@ -23,7 +23,7 @@ pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;
 
-use pulldown_cmark::{BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag};
+use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
 /// What a top-level block is, in the terms of file-format.md §4.5. Anything NoteCraft does not
 /// map is `Other` and stays verbatim (a raw block).
@@ -196,6 +196,47 @@ fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
         }
     }
     out
+}
+
+/// Whether two stretches of Markdown say the same, apart from how they are laid out: they mean
+/// the same to a CommonMark viewer. Indented code reads as fenced code without a language, line
+/// endings do not count, and neither does the indentation of HTML lines outside preformatted text.
+/// Used to check a source that was given another form.
+pub fn same_reading(a: &str, b: &str) -> bool {
+    // With a last line break: without one the parser leaves it out of a code block's last line.
+    let unix = |s: &str| format!("{}\n", s.replace("\r\n", "\n").replace('\r', "\n").trim_end_matches('\n'));
+    let (a, b) = (unix(a), unix(b));
+    said(&a) == said(&b)
+}
+
+/// What [`same_reading`] compares: the link reference definitions (they have no event), and each
+/// event with the text before it, which comes in pieces that depend on the source's form.
+fn said(source: &str) -> (Vec<String>, Vec<(String, Option<Event<'_>>)>) {
+    let lower = source.to_ascii_lowercase();
+    let preformatted = ["<pre", "<textarea", "<script", "<style"].iter().any(|t| lower.contains(t));
+    let parser = Parser::new_ext(source, options());
+    let mut definitions: Vec<String> =
+        parser.reference_definitions().iter().map(|(name, d)| format!("{name:?} {:?} {:?}", d.dest.as_ref(), d.title.as_deref())).collect();
+    definitions.sort();
+    let mut out = Vec::new();
+    let mut text = String::new();
+    for event in parser {
+        let event = match event {
+            Event::Text(t) => {
+                text.push_str(&t);
+                continue;
+            }
+            Event::Html(h) | Event::InlineHtml(h) if !preformatted => {
+                text.extend(h.split_inclusive('\n').map(|l| l.trim_start_matches([' ', '\t'])));
+                continue;
+            }
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Indented)) => Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced("".into()))),
+            other => other,
+        };
+        out.push((std::mem::take(&mut text), Some(event)));
+    }
+    out.push((text, None));
+    (definitions, out)
 }
 
 impl Document {
@@ -425,7 +466,10 @@ impl Document {
                         if !out.ends_with('\n') && !out.ends_with('\r') {
                             out.push_str(eol);
                         }
-                        out.push_str(eol);
+                        // The blank line ends as the block before it does: a `\n` after a lone
+                        // `\r` would make one line ending of the two, and no blank line.
+                        let own = ["\r\n", "\r"].into_iter().find(|e| out.ends_with(e)).unwrap_or(eol);
+                        out.push_str(own);
                     }
                 }
             }
