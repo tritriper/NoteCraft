@@ -15,7 +15,7 @@ use crate::b64;
 use crate::capture;
 use crate::commands::{
     UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE,
-    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -263,8 +263,8 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS
-                | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
+                | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -630,6 +630,16 @@ impl NotecraftApp {
                         Some(open) => Ok(json!({ "open": open })),
                         None => refused("There is no toggle there.", "no_toggle"),
                     }
+                }
+            }
+            UI_SLASH_MENU => {
+                self.need_workspace(id)?;
+                if !self.page_in_sight() {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("The page is not on screen.")).with_detail("reason", "not_shown"))
+                } else if self.open_slash_menu() {
+                    Ok(json!({ "open": true }))
+                } else {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("No block can be inserted at the caret.")).with_detail("reason", "no_menu"))
                 }
             }
             UI_TRASH => {

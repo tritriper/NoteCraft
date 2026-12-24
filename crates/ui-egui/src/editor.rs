@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
 use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
+use crate::slash::Slash;
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
 /// What a block of the open page is.
@@ -149,6 +150,8 @@ pub(crate) struct EditorState {
     pub(crate) hidden: Vec<bool>,
     /// The menu of a callout or code block.
     pub(crate) block_menu: Option<BlockMenu>,
+    /// The slash insertion menu.
+    pub(crate) slash: Option<Slash>,
 }
 
 impl EditorState {
@@ -160,7 +163,7 @@ impl EditorState {
     /// Closes what is open under a block.
     pub(crate) fn close_panels(&mut self) {
         (self.link, self.menu, self.picker) = (None, None, None);
-        self.block_menu = None;
+        (self.block_menu, self.slash) = (None, None);
     }
 }
 
@@ -764,6 +767,12 @@ impl NotecraftApp {
         // must not also indent.
         let tab = known.is_some() && self.tab_stays(n);
         for input in take_input(ui, tab) {
+            if let Input::Key(key, mods) = input
+                && self.slash_key(key, mods)
+            {
+                moved = true;
+                continue;
+            }
             if !self.edit_key(ui, input) {
                 ui.memory_mut(|m| m.request_focus(page_region));
                 self.editor.focused = None;
@@ -815,6 +824,7 @@ impl NotecraftApp {
                     && self.caret().and_then(|c| self.kind_at(c.0)) != Some(BlockType::Code)
                 {
                     self.picker_trigger(&text);
+                    self.slash_typed(&text);
                 }
             }
             Input::Key(Key::Escape, _) => return false,
@@ -1317,6 +1327,7 @@ impl NotecraftApp {
             let moved = caret != self.editor.seen;
             let text = block.filter(|_| !raw && !code && !divider);
             let drawn = text.map(|_| galley.clone());
+            let caret_galley = galley.clone();
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
             if let Some(bold) = bold {
                 ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
@@ -1339,6 +1350,7 @@ impl NotecraftApp {
             self.link_menu(ui, n);
             self.picker_ui(ui, n);
             self.block_menu(ui, n);
+            self.slash_ui(ui, n, &caret_galley, origin);
         }
         self.editor.seen = caret;
         for act in acts {
