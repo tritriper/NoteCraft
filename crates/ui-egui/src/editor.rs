@@ -11,7 +11,7 @@ use egui::{
     Color32, Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
     pos2, vec2,
 };
-use notecraft_engine::{Actor, LinkTarget, cluster_end, cluster_start};
+use notecraft_engine::{Actor, LinkTarget, Selection, cluster_end, cluster_start};
 use notecraft_md::{Definitions, Marks, Run, in_code, link_at_in, runs_in};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -86,6 +86,15 @@ impl Block {
     }
 }
 
+/// Marks chosen on the empty line of a page, and what must not have changed for them to hold.
+#[derive(Debug)]
+pub(crate) struct Pending {
+    page: String,
+    caret: Option<Selection>,
+    blocks: usize,
+    marks: Vec<&'static str>,
+}
+
 /// What the window remembers between frames about editing. The caret itself is the session's.
 #[derive(Debug, Default)]
 pub(crate) struct EditorState {
@@ -118,7 +127,7 @@ pub(crate) struct EditorState {
     /// The question before an address opens.
     pub(crate) ask: Option<Ask>,
     /// Marks chosen on the empty line, where there is no caret to arm them at yet.
-    pending: Vec<&'static str>,
+    pub(crate) pending: Option<Pending>,
 }
 
 impl EditorState {
@@ -655,7 +664,7 @@ impl NotecraftApp {
         if self.blocks().is_some_and(|(_, b)| n >= b.len()) {
             self.session.disarm();
         } else {
-            self.editor.pending.clear();
+            self.editor.pending = None;
         }
         if self.caret().is_none_or(|c| c.0 != n) {
             self.select_end(n);
@@ -806,10 +815,7 @@ impl NotecraftApp {
             Input::Heading(level) => self.turn_into_heading(n, level),
             Input::Mark(mark) => {
                 if virtual_line {
-                    match self.editor.pending.iter().position(|m| *m == mark) {
-                        Some(at) => drop(self.editor.pending.remove(at)),
-                        None => self.editor.pending.push(mark),
-                    }
+                    self.choose_pending(mark);
                 } else if self.caret().is_some_and(|c| c.1 == c.2) {
                     // Armed for the next typed text; the status line says so while it is.
                     let _ = self.run_command("text.toggleMark", &json!({ "mark": mark }));
@@ -870,11 +876,31 @@ impl NotecraftApp {
         true
     }
 
+    /// The marks chosen on the empty line, while the page and the caret are those they were
+    /// chosen with.
+    fn pending_marks(&self) -> &[&'static str] {
+        let Some((page, blocks)) = self.blocks() else { return &[] };
+        let holds = |p: &&Pending| p.page == page && p.blocks == blocks.len() && p.caret == self.session.selection();
+        self.editor.pending.as_ref().filter(holds).map_or(&[], |p| p.marks.as_slice())
+    }
+
+    fn choose_pending(&mut self, mark: &'static str) {
+        let mut marks = self.pending_marks().to_vec();
+        match marks.iter().position(|m| *m == mark) {
+            Some(at) => drop(marks.remove(at)),
+            None => marks.push(mark),
+        }
+        let caret = self.session.selection();
+        self.editor.pending =
+            self.blocks().filter(|_| !marks.is_empty()).map(|(page, b)| Pending { page: page.to_owned(), caret, blocks: b.len(), marks });
+    }
+
     /// Types `text` at the caret, on the empty line making the paragraph first and arming there
     /// the marks chosen on it. Whether it was typed.
     fn type_in(&mut self, virtual_line: bool, text: &str) -> bool {
         if virtual_line {
-            let marks = std::mem::take(&mut self.editor.pending);
+            let marks = self.pending_marks().to_vec();
+            self.editor.pending = None;
             if !self.start_paragraph() {
                 return false;
             }
@@ -891,9 +917,9 @@ impl NotecraftApp {
         let marks: Vec<(&str, bool)> = if !self.page_in_sight() {
             Vec::new()
         } else if self.editor.focused == Some(count) {
-            self.editor.pending.iter().map(|m| (*m, true)).collect()
+            self.pending_marks().iter().map(|m| (*m, true)).collect()
         } else if self.caret().is_some() {
-            self.session.armed_marks()
+            self.session.armed_marks(&Actor::app())
         } else {
             Vec::new()
         };
@@ -912,7 +938,11 @@ impl NotecraftApp {
 
     /// Runs a formatting command; when it found nothing to change the status line says so.
     fn format(&mut self, command: &str, params: &Value) -> bool {
-        let empty = self.caret().is_some_and(|c| c.1 == c.2);
+        // A caret inside a link has the link to act on: nothing is empty then.
+        let empty = self
+            .caret()
+            .filter(|c| c.1 == c.2)
+            .is_some_and(|(n, at, _)| !self.block_text(n).is_some_and(|t| self.spans_of(&t).iter().any(|s| s.whole.start < at && at < s.whole.end)));
         let done = self.run_command(command, params);
         if done.as_ref().is_ok_and(|v| v.get("changed") == Some(&Value::Bool(false))) {
             let why = if empty { "Nothing was changed: the selection holds no text to format or link." } else { "Nothing was changed." };
@@ -1082,7 +1112,7 @@ impl NotecraftApp {
         if to >= count {
             self.session.disarm();
         } else {
-            self.editor.pending.clear();
+            self.editor.pending = None;
             if forward {
                 self.select(to, 0, 0);
             } else {

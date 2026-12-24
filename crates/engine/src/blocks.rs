@@ -10,31 +10,77 @@ const TABLE_MAX: usize = 512;
 /// The most block ids remembered in all (16 bytes each), so large pages keep fewer versions.
 const TABLE_IDS_MAX: usize = 1 << 20;
 
+/// The most page versions only `link.list` named whose ids are remembered: several of its answers.
+const LISTED_MAX: usize = 4096;
+
+/// Page versions, oldest first.
+#[derive(Debug, Default)]
+struct Versions(Vec<(String, String, Vec<Id>)>);
+
+impl Versions {
+    fn find(&self, path: &str, digest: &str) -> Option<usize> {
+        self.0.iter().rposition(|(p, d, _)| p == path && d == digest)
+    }
+
+    fn take(&mut self, path: &str, digest: &str) -> Option<Vec<Id>> {
+        self.find(path, digest).map(|at| self.0.remove(at).2)
+    }
+
+    /// Adds a version as the newest and forgets the oldest over `max` versions or too many ids,
+    /// but never one of the `keep` newest.
+    fn put(&mut self, path: &str, digest: &str, ids: Vec<Id>, max: usize, keep: usize) {
+        self.take(path, digest);
+        self.0.push((path.to_string(), digest.to_string(), ids));
+        let mut total: usize = self.0.iter().map(|e| e.2.len()).sum();
+        while self.0.len() > keep.max(1) && (self.0.len() > max || total > TABLE_IDS_MAX) {
+            total -= self.0.remove(0).2.len();
+        }
+    }
+}
+
 /// Block ids by page version. A page version is a file path and the digest of its bytes, so the
 /// ids come back when undo gives a version back, and are new when the bytes are new (a change made
-/// outside the session).
+/// outside the session). The ids `link.list` gives for pages nobody read are kept apart, so that a
+/// listing of many pages takes no id from a reader.
 #[derive(Debug, Default)]
 pub(crate) struct BlockTable {
-    entries: Vec<(String, String, Vec<Id>)>,
+    read: Versions,
+    listed: Versions,
 }
 
 impl BlockTable {
     pub fn get(&self, path: &str, digest: &str) -> Option<&Vec<Id>> {
-        self.entries.iter().rev().find(|(p, d, _)| p == path && d == digest).map(|(_, _, ids)| ids)
+        let of = |v: &'_ Versions| v.find(path, digest);
+        match of(&self.read) {
+            Some(at) => self.read.0.get(at).map(|e| &e.2),
+            None => of(&self.listed).and_then(|at| self.listed.0.get(at)).map(|e| &e.2),
+        }
     }
 
+    /// Remembers the ids of a version that was read or written.
     pub fn put(&mut self, path: &str, digest: &str, ids: Vec<Id>) {
-        if let Some(at) = self.entries.iter().position(|(p, d, _)| p == path && d == digest) {
-            self.entries.remove(at);
+        self.listed.take(path, digest);
+        self.read.put(path, digest, ids, TABLE_MAX, 1);
+    }
+
+    /// A version a reader met first through a listing is from now on one that was read.
+    pub fn promote(&mut self, path: &str, digest: &str) {
+        if let Some(ids) = self.listed.take(path, digest) {
+            self.put(path, digest, ids);
         }
-        self.entries.push((path.to_string(), digest.to_string(), ids));
-        // The newest version is always kept.
-        let mut total: usize = self.entries.iter().map(|e| e.2.len()).sum();
-        while self.entries.len() > 1 && (self.entries.len() > TABLE_MAX || total > TABLE_IDS_MAX) {
-            total -= self.entries.remove(0).2.len();
+    }
+
+    /// Remembers ids a listing gives, without touching the ones readers hold. `answer`: how many
+    /// versions of this one answer are listed, this one included: none of them is forgotten.
+    pub fn put_listed(&mut self, path: &str, digest: &str, ids: Vec<Id>, answer: usize) {
+        if self.read.find(path, digest).is_none() {
+            self.listed.put(path, digest, ids, LISTED_MAX, answer);
         }
     }
 }
+
+/// The most block ids one answer of `link.list` names before it gives a cursor.
+pub(crate) const ANSWER_IDS_MAX: usize = TABLE_IDS_MAX;
 
 /// The session's selection: a caret when `from == to`. Offsets are characters of the block's
 /// inline Markdown source text. A window reads it (`Session::selection`) to draw the caret; only

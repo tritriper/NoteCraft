@@ -46,7 +46,7 @@ pub(crate) struct Out {
     pub(crate) target: String,
     /// The destination as it is written.
     pub(crate) dest: String,
-    /// The link's words, cut at [`SNIPPET_MAX`] characters.
+    /// The link's words, cut at [`SNIPPET_MAX`] characters and then ending in `…`.
     pub(crate) words: String,
     /// Where the link begins, a byte of the page's body.
     pub(crate) at: usize,
@@ -111,7 +111,11 @@ fn outgoing(path: &str, body: &str) -> Option<Vec<Out>> {
                 let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
                 let words = link.text.as_deref().unwrap_or("");
                 let snippet = if seen.insert(named.clone()) { lines.snippet(link.at, words) } else { String::new() };
-                Some(Out { snippet, words: link.label.chars().take(SNIPPET_MAX).collect(), at: link.at, dest: link.dest, target: named })
+                let mut said: String = link.label.chars().take(SNIPPET_MAX).collect();
+                if link.label.chars().nth(SNIPPET_MAX).is_some() {
+                    said.push('…');
+                }
+                Some(Out { snippet, words: said, at: link.at, dest: link.dest, target: named })
             })
             .collect(),
     )

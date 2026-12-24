@@ -660,20 +660,28 @@ fn locate(tree: &Tree, id: Id, write: bool) -> Result<Page, CmdError> {
 }
 
 /// The ids of the `count` blocks of this version of a file: the same each time it is read.
-fn block_ids_of(ctx: &Ctx<'_>, path: &str, bytes: &[u8], count: usize) -> Result<Vec<Id>, CmdError> {
+/// `listed`: the caller only names them in a listing, as its `listed`th page.
+fn block_ids_of(ctx: &Ctx<'_>, path: &str, bytes: &[u8], count: usize, listed: Option<usize>) -> Result<Vec<Id>, CmdError> {
     let dg = digest(bytes);
-    if let Some(known) = ctx.session().block_ids().borrow().get(path, &dg).filter(|v| v.len() == count) {
-        return Ok(known.clone());
+    let known = ctx.session().block_ids().borrow().get(path, &dg).filter(|v| v.len() == count).cloned();
+    let ids = match &known {
+        Some(ids) => ids.clone(),
+        None => (0..count).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?,
+    };
+    let mut table = ctx.session().block_ids().borrow_mut();
+    match listed {
+        Some(answer) => table.put_listed(path, &dg, ids.clone(), answer),
+        None if known.is_some() => table.promote(path, &dg),
+        None => table.put(path, &dg, ids.clone()),
     }
-    let fresh = (0..count).map(|_| ctx.new_id()).collect::<Result<Vec<_>, _>>()?;
-    ctx.session().block_ids().borrow_mut().put(path, &dg, fresh.clone());
-    Ok(fresh)
+    Ok(ids)
 }
 
 /// The block of the page file at `path` that holds each of `offsets` (bytes of its body), with the
 /// id `page.get` gives it; `None` where the file cannot be read as blocks (conflicted, not UTF-8).
-pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize]) -> Result<Vec<Option<String>>, CmdError> {
-    let none = || offsets.iter().map(|_| None).collect();
+/// `listed`: the page's place in the answer that names them. Also gives how many ids the page has.
+pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize], listed: usize) -> Result<(Vec<Option<String>>, usize), CmdError> {
+    let none = || (offsets.iter().map(|_| None).collect(), 0);
     let Some(bytes) = ctx.peek(path, FILE_MAX + 1)? else { return Ok(none()) };
     if bytes.len() > FILE_MAX || crate::conflicts::marked(&bytes) {
         return Ok(none());
@@ -682,7 +690,7 @@ pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize]) -> Result<
     let head = text.len() - frontmatter::split_front_matter(text).1.len();
     let doc = Document::parse(text);
     let blocks = contents(&doc);
-    let ids = block_ids_of(ctx, path, &bytes, blocks.len())?;
+    let ids = block_ids_of(ctx, path, &bytes, blocks.len(), Some(listed))?;
     let found = offsets.iter().map(|at| {
         let at = head + at;
         let pos = doc.blocks().partition_point(|b| b.span.start <= at).checked_sub(1)?;
@@ -697,7 +705,7 @@ pub(super) fn blocks_at(ctx: &Ctx<'_>, path: &str, offsets: &[usize]) -> Result<
         let at = first + within;
         blocks.get(at).filter(|(p, _)| *p == pos).and_then(|_| ids.get(at)).map(Id::to_string)
     });
-    Ok(found.collect())
+    Ok((found.collect(), ids.len()))
 }
 
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
@@ -707,7 +715,7 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     }
     let doc = Document::parse(&text);
     let blocks = contents(&doc);
-    let ids = block_ids_of(ctx, &page.path, &bytes, blocks.len())?;
+    let ids = block_ids_of(ctx, &page.path, &bytes, blocks.len(), None)?;
     // The place of each item in its list.
     let mut list = (usize::MAX, 0);
     let nodes: Vec<Node> = blocks

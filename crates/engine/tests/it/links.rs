@@ -485,3 +485,40 @@ fn a_step_taken_back_cannot_be_redone() {
     assert_eq!(w.text(&a), before);
     assert!(!w.s.can_redo() && w.s.can_undo(), "the step before it stays");
 }
+
+#[test]
+fn link_list_keeps_the_block_ids_given_before_and_gives_ids_that_work() {
+    let mut w = W::new();
+    let first = w.page("First", "mine\n");
+    let held = run(&mut w.s, "page.get", json!({ "page": first.id, "format": "blocks" }))["blocks"][0]["block"].clone();
+    // More pages than the session remembers reads of.
+    for i in 0..600 {
+        std::fs::write(w.ws.join(format!("pages/p{i:03}.md")), "[x](gone.md)\n").unwrap();
+    }
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let (links, total, _) = listed(&mut w, json!({ "limit": 600 }));
+    assert_eq!((links.len(), total), (600, 600));
+    run(&mut w.s, "block.setText", json!({ "page": first.id, "block": held, "markdown": "still here" }));
+    for link in [&links[0], &links[599]] {
+        run(&mut w.s, "block.setText", json!({ "page": link["page"], "block": link["block"], "markdown": "fixed" }));
+    }
+}
+
+#[test]
+fn link_list_says_every_truncation() {
+    let mut w = W::new();
+    let a = w.page("A", &format!("[{}](gone.md)\n", "é".repeat(300)));
+    let (links, ..) = listed(&mut w, json!({ "page": a.id }));
+    let text = links[0]["text"].as_str().unwrap();
+    assert!(text.ends_with('…') && text.chars().count() < 300, "{text}");
+    // More pages whose links are not held than the answer names.
+    let many = "[a](b) ".repeat(100_001);
+    for i in 0..23 {
+        std::fs::write(w.ws.join(format!("pages/m{i:02}.md")), &many).unwrap();
+    }
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let notices = run(&mut w.s, "link.list", json!({}))["notices"].as_array().unwrap().clone();
+    let named = notices.iter().filter(|n| n["code"] == "links_not_listed").count();
+    let cut = notices.iter().find(|n| n["code"] == "notices_truncated").unwrap_or_else(|| panic!("{notices:?}"));
+    assert_eq!(named + cut["count"].as_u64().unwrap() as usize, 23);
+}

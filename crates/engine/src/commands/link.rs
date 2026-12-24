@@ -12,9 +12,10 @@ use super::block::blocks_at;
 use super::page::{read_text, required_id, unreadable};
 use super::tree::{FILE_MAX, LINKS_MAX, OPS_MAX, Pages, conflicted, resolver};
 use crate::adopted::adopted_id;
+use crate::blocks::ANSWER_IDS_MAX;
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
-use crate::files::{DirEntry, EntryKind};
+use crate::files::EntryKind;
 use crate::linkpath::{self, Named};
 use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
@@ -208,12 +209,13 @@ pub enum LinkTarget {
 
 /// The folders listed so far, so that many links into one folder list it once.
 #[derive(Default)]
-struct Listed(HashMap<String, Vec<DirEntry>>);
+struct Listed(HashMap<String, HashMap<String, EntryKind>>);
 
 impl Listed {
     /// The entries of `folder`; none when it cannot be listed.
-    fn of(&mut self, ctx: &Ctx<'_>, folder: &str) -> &[DirEntry] {
-        self.0.entry(folder.to_string()).or_insert_with(|| ctx.list(folder).unwrap_or_default())
+    fn of(&mut self, ctx: &Ctx<'_>, folder: &str) -> &HashMap<String, EntryKind> {
+        let read = || ctx.list(folder).unwrap_or_default().into_iter().map(|e| (e.name, e.kind)).collect();
+        self.0.entry(folder.to_string()).or_insert_with(read)
     }
 
     /// What is at exactly `path`, each name compared as a folder lists it: a file system that
@@ -225,7 +227,7 @@ impl Listed {
             if kind == Some(EntryKind::File) {
                 return None;
             }
-            kind = Some(self.of(ctx, &folder).iter().find(|e| e.name == name)?.kind);
+            kind = Some(*self.of(ctx, &folder).get(name)?);
             if !folder.is_empty() {
                 folder.push('/');
             }
@@ -261,7 +263,7 @@ fn unindexed(ctx: &Ctx<'_>, listed: &mut Listed, named: &str) -> LinkTarget {
     let rel = folder.strip_prefix(ROOT).and_then(|r| r.strip_prefix('/'));
     if let Some(rel) = rel
         && listed.exact(ctx, folder) == Some(EntryKind::Dir)
-        && listed.of(ctx, folder).iter().any(|e| e.kind == EntryKind::Dir || strip_md(&e.name).is_some())
+        && listed.of(ctx, folder).iter().any(|(name, kind)| *kind == EntryKind::Dir || strip_md(name).is_some())
         && let Some(ws) = ctx.session().workspace()
     {
         let id = adopted_id(&ws.manifest().id_text, &format!("{rel}.md"));
@@ -394,13 +396,21 @@ fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let from = after.map_or(0, |c| rows.partition_point(|r| (r.path.as_str(), r.at) <= (c.path.as_str(), c.at)));
     let part = rows.get(from..from.saturating_add(limit).min(total)).unwrap_or(&[]);
     let mut links = Vec::with_capacity(part.len());
-    for run in part.chunk_by(|a, b| a.path == b.path) {
+    let mut ids = 0;
+    for (n, run) in part.chunk_by(|a, b| a.path == b.path).enumerate() {
         let Some(first) = run.first() else { continue };
+        // Pages of very many blocks: the rest comes with the cursor.
+        if ids >= ANSWER_IDS_MAX {
+            break;
+        }
         let offsets: Vec<usize> = run.iter().map(|r| r.at).collect();
-        for (row, block) in run.iter().zip(blocks_at(ctx, &first.path, &offsets)?) {
+        let (blocks, count) = blocks_at(ctx, &first.path, &offsets, n + 1)?;
+        ids += count;
+        for (row, block) in run.iter().zip(blocks) {
             links.push(json!({ "page": row.page, "block": block, "text": row.text, "target": row.target, "state": row.state }));
         }
     }
+    let part = part.get(..links.len()).unwrap_or(part);
     let mut out = json!({ "links": links, "total": total });
     if let Some(o) = out.as_object_mut() {
         if let Some(last) = part.last().filter(|_| from + part.len() < total) {
@@ -411,6 +421,11 @@ fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             let message = "The links of this page are not all listed: the file is over 10 MiB or holds too many links";
             let notices: Vec<Value> =
                 unlisted.iter().take(UNLISTED_MAX).map(|path| json!({ "code": "links_not_listed", "message": message, "path": path })).collect();
+            let mut notices = notices;
+            if unlisted.len() > UNLISTED_MAX {
+                let (message, count) = ("More pages have links that are not all listed than are named", unlisted.len() - UNLISTED_MAX);
+                notices.push(json!({ "code": "notices_truncated", "message": message, "count": count }));
+            }
             o.insert("notices".to_string(), json!(notices));
         }
     }

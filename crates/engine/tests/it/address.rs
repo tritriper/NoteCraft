@@ -8,13 +8,30 @@ fn web_mail_and_workspace_links_open_other_schemes_ask() {
     for dest in ["http://a.example", "https://a.example/x?y#z", " HTTPS://a.example ", "mailto:a@b.example"] {
         assert!(matches!(address(dest), Address::Open(_)), "{dest}");
     }
-    for dest in ["tel:+3312", "other-app://do/it", "ftp://a.example", "a+b.c-d:x"] {
+    for dest in ["tel:+3312", "other-app://do/it", "ftp://a.example/", "a+b.c-d:x"] {
         assert_eq!(address(dest), Address::Ask(dest.to_string()), "{dest}");
     }
     for dest in ["b.md", "../x/data.csv", "#top", "www.a.example", "//a.example/x", "a b:c", "%68ttps://a.example"] {
         assert_eq!(address(dest), Address::Local, "{dest}");
     }
-    assert_eq!(address("\u{1} ht\ttps://a.example\n"), Address::Open("https://a.example".to_string()));
+    // What is handed over is what was parsed, not the text of the page.
+    assert_eq!(address("\u{1} HT\ttps://A.example/a/../b c\n"), Address::Open("https://a.example/b%20c".to_string()));
+}
+
+#[test]
+fn an_address_that_does_not_parse_whole_is_never_handed_to_the_system() {
+    // Each of these a launcher would read as a relative file path.
+    for dest in [
+        "https://x:99999/../../../../etc/passwd",
+        "https://[/../../../etc/passwd",
+        "http://",
+        "https://?/../x",
+        "zz://[/../../etc/passwd",
+        "mailto://[/../x",
+        "tel://a b/../x",
+    ] {
+        assert_eq!(address(dest), Address::Invalid, "{dest}");
+    }
 }
 
 #[test]

@@ -289,10 +289,10 @@ fn at_l1_14_d_a_mark_at_a_caret_is_armed_for_the_next_typed_text() {
     assert!(r["rev"].is_string());
     assert_eq!(w.body(), before, "nothing is written");
     assert!(!w.s.can_undo() || w.s.history().iter().all(|h| h.command != "text.toggleMark"));
-    assert!(!w.s.armed_marks().is_empty());
+    assert!(!w.s.armed_marks(&Actor::app()).is_empty());
     type_text(&mut w, "two words");
     assert_eq!(w.body(), "one **two words** end\n");
-    assert!(w.s.armed_marks().is_empty(), "carried once");
+    assert!(w.s.armed_marks(&Actor::app()).is_empty(), "carried once");
 }
 
 #[test]
@@ -314,7 +314,7 @@ fn several_marks_can_be_armed_and_a_second_press_disarms_one() {
     let mut w = W::new("**ab**\n");
     w.select(0, 4, 4);
     assert_eq!(w.mark("bold")["armed"], true);
-    assert_eq!(w.s.armed_marks(), [("bold", false)]);
+    assert_eq!(w.s.armed_marks(&Actor::app()), [("bold", false)]);
     type_text(&mut w, "c");
     assert_eq!(w.body(), "**ab**c\n");
 }
@@ -326,7 +326,7 @@ fn an_armed_mark_is_dropped_by_a_caret_move_another_command_or_another_client() 
         w.select(0, 3, 3);
         w.mark("bold");
         drop(&mut w);
-        assert!(w.s.armed_marks().is_empty());
+        assert!(w.s.armed_marks(&Actor::app()).is_empty());
         w.select(0, 3, 3);
         type_text(&mut w, "Z");
         assert!(!w.body().contains("**"), "{}", w.body());
@@ -356,7 +356,7 @@ fn an_armed_mark_is_dropped_by_a_caret_move_another_command_or_another_client() 
     w.mark("bold");
     std::fs::write(w.ws.join(&w.path), format!("{}one two three\n", w.head)).unwrap();
     w.ok("workspace.rescan", json!({}));
-    assert!(w.s.armed_marks().is_empty());
+    assert!(w.s.armed_marks(&Actor::app()).is_empty());
     // A read, and the same selection set again, keep it.
     let mut w = W::new("one two\n");
     w.select(0, 3, 3);
@@ -392,4 +392,28 @@ fn set_link_refuses_the_schemes_that_run_something_and_writes_a_file_address() {
     assert_eq!(w.body(), "word\n");
     w.link(json!("file:///tmp/x"));
     assert_eq!(w.body(), "[word](file:///tmp/x)\n");
+}
+
+#[test]
+fn one_undo_removes_the_armed_word_with_its_marks_in_multi_byte_and_crlf_text() {
+    let body = "é 🎬  fin\r\n\r\nnext\r\n";
+    let mut w = W::new(body);
+    w.select(0, 4, 4);
+    w.mark("bold");
+    w.mark("italic");
+    type_text(&mut w, "né");
+    let written = w.body();
+    assert!(written.starts_with("é 🎬 ") && written.contains("né") && written.contains("**"), "{written:?}");
+    assert_eq!(written.matches("\r\n").count(), 3, "{written:?}");
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.body(), body);
+}
+
+#[test]
+fn the_armed_marks_are_those_of_the_client_that_armed_them() {
+    let mut w = W::new("one two\n");
+    w.select(0, 3, 3);
+    w.s.run("text.toggleMark", &json!({ "mark": "bold" }), &Actor::mcp(None)).unwrap();
+    assert!(w.s.armed_marks(&Actor::app()).is_empty());
+    assert_eq!(w.s.armed_marks(&Actor::mcp(None)), [("bold", true)]);
 }

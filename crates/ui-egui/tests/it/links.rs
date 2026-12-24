@@ -481,7 +481,7 @@ fn web_and_mail_links_open_on_a_click_and_another_scheme_asks_first() {
     let mut ws = Ws::new("web");
     let a = ws.page("Script", "[site](https://a.example/x) [mail](mailto:a@b.example) <https://auto.example> [call](tel:+3312)\n");
     let mut h = ws.window(&a);
-    for (words, url) in [("site", "https://a.example/x"), ("mail", "mailto:a@b.example"), ("https://auto.example", "https://auto.example")] {
+    for (words, url) in [("site", "https://a.example/x"), ("mail", "mailto:a@b.example"), ("https://auto.example", "https://auto.example/")] {
         h.get_by_role_and_label(Role::Link, words).click();
         assert_eq!(asked(&mut h).0, [url], "{words}");
     }
@@ -528,7 +528,7 @@ fn the_menu_of_a_web_link_opens_edits_copies_and_removes_it() {
     };
     menu(&mut h);
     assert!(h.get_by_role_and_label(Role::Button, "Open address").is_focused());
-    assert_eq!(press_button(&mut h, "Open address").0, ["https://a.example"]);
+    assert_eq!(press_button(&mut h, "Open address").0, ["https://a.example/"]);
     menu(&mut h);
     assert_eq!(press_button(&mut h, "Copy address").1, ["https://a.example"]);
     menu(&mut h);
@@ -559,4 +559,91 @@ fn a_refused_mention_cannot_be_redone() {
     assert_eq!(a.text(), before);
     assert!(h.state_mut().run_command("edit.redo", &json!({})).is_err(), "nothing to redo");
     assert_eq!(a.text(), before, "redo must not write what was refused");
+}
+
+#[test]
+fn an_address_that_does_not_parse_opens_nothing_and_the_window_says_so() {
+    let mut ws = Ws::new("unparsed");
+    let a = ws.page("Script", "[bank](https://x:99999/../../../../etc/passwd) [app](zz://[/../../etc/passwd) [web](https://a.example)\n");
+    let mut h = ws.window(&a);
+    for words in ["bank", "app"] {
+        h.get_by_role_and_label(Role::Link, words).click();
+        assert!(asked(&mut h).0.is_empty(), "{words}");
+        assert!(h.query_by_label("Open this address?").is_none(), "{words}");
+        assert!(h.state().status().contains("cannot be opened"), "{}", h.state().status());
+    }
+    // The launch cannot be observed, so what was asked for is said.
+    h.get_by_role_and_label(Role::Link, "web").click();
+    asked(&mut h);
+    assert!(h.state().status().contains("https://a.example/"), "{}", h.state().status());
+}
+
+#[test]
+fn edit_link_left_unchanged_says_only_that_nothing_was_changed() {
+    let mut ws = Ws::new("unchanged");
+    let a = ws.page("Script", "[site](https://a.example) end\n");
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    press(&mut h, Modifiers::COMMAND, Key::Home);
+    key(&mut h, Key::ArrowRight);
+    key(&mut h, Key::ArrowRight);
+    press(&mut h, Modifiers::ALT, Key::Enter);
+    press_button(&mut h, "Edit link");
+    key(&mut h, Key::Enter);
+    assert_eq!(h.state().status(), "Nothing was changed.");
+}
+
+#[test]
+fn marks_chosen_or_armed_are_dropped_with_the_page_an_undo_or_another_clients_edit() {
+    let mut ws = Ws::new("pending");
+    let a = ws.page("A", "> quote\n");
+    let b = ws.page("B", "> quote\n");
+    let c = ws.page("C", "text\n");
+    let mut h = ws.window(&a);
+    let empty_line = |h: &mut H| {
+        let rect = blocks(h)[1].rect;
+        h.hover_at(rect.center());
+        h.drag_at(rect.center());
+        h.drop_at(rect.center());
+        h.run();
+    };
+    let show = |h: &mut H, page: &Made| {
+        h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": page.id })).unwrap();
+        h.run();
+    };
+    let choose = |h: &mut H| {
+        press(h, Modifiers::COMMAND, Key::B);
+        h.get_by_label("Next typed text: bold");
+    };
+    // Another page.
+    empty_line(&mut h);
+    choose(&mut h);
+    show(&mut h, &b);
+    empty_line(&mut h);
+    assert!(h.query_by_label_contains("Next typed text").is_none());
+    type_text(&mut h, "new");
+    assert_eq!(b.body(), "> quote\n\nnew\n");
+    // Another client's edit, and an undo.
+    show(&mut h, &a);
+    empty_line(&mut h);
+    for drop in ["edit", "undo"] {
+        choose(&mut h);
+        if drop == "edit" {
+            h.state_mut().run_as("page.create", &json!({ "title": "O" }), &Actor::mcp(None)).unwrap();
+        } else {
+            h.state_mut().run_command("edit.undo", &json!({})).unwrap();
+        }
+        h.run();
+        assert!(h.query_by_label_contains("Next typed text").is_none(), "{drop}");
+    }
+    // Armed at a caret, then the page left and come back to.
+    show(&mut h, &c);
+    at_end(&mut h, 0);
+    choose(&mut h);
+    show(&mut h, &a);
+    show(&mut h, &c);
+    assert!(h.query_by_label_contains("Next typed text").is_none());
+    at_end(&mut h, 0);
+    type_text(&mut h, "Z");
+    assert_eq!(c.body(), "textZ\n");
 }

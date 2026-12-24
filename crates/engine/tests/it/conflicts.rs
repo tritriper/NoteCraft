@@ -837,11 +837,14 @@ fn a_create_that_would_rekey_a_conflicted_or_duplicated_sibling_changes_nothing(
 
 #[test]
 fn conflict_at_is_the_character_where_the_two_sides_first_differ() {
-    let body = "before\n<<<<<<< HEAD\nsame start, mine\n=======\nsame start, yours\n>>>>>>> br\n";
-    let mut w = W::new(&[(C_PATH, &page(C, "Sides", "a1", body))]);
-    let d = w.err("page.get", json!({ "page": C })).details;
-    for (side, rest) in [("ours", "mine\n"), ("theirs", "yours\n")] {
-        let at = d["conflictAt"][side].as_u64().unwrap() as usize;
-        assert_eq!(d[side].as_str().unwrap().chars().skip(at).collect::<String>(), rest, "{side}: {d:?}");
+    // Characters of several bytes before the difference, and both line endings.
+    for eol in ["\n", "\r\n"] {
+        let body = "é 🎬\n<<<<<<< HEAD\nsame 🎬 é, mine\n=======\nsame 🎬 é, yours\n>>>>>>> br\n".replace('\n', eol);
+        let mut w = W::new(&[(C_PATH, &page(C, "Sides", "a1", &body))]);
+        let d = w.err("page.get", json!({ "page": C })).details;
+        for (side, rest) in [("ours", "mine"), ("theirs", "yours")] {
+            let at = d["conflictAt"][side].as_u64().unwrap() as usize;
+            assert_eq!(d[side].as_str().unwrap().chars().skip(at).collect::<String>(), format!("{rest}{eol}"), "{side}: {d:?}");
+        }
     }
 }

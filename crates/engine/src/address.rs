@@ -1,6 +1,9 @@
 //! Which addresses a link may open (SPEC §5.1.5), the one rule for the window and `text.setLink`.
 //! The scheme is judged on the address as a browser reads it: case, spaces and control characters
-//! before it, tabs and line breaks inside, character references and percent escapes.
+//! before it, tabs and line breaks inside, character references and percent escapes. What is handed
+//! to the system is the parsed address: a launcher reads what does not parse as a file's path.
+
+use url::Url;
 
 /// What following an address does.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -11,6 +14,8 @@ pub enum Address {
     Ask(String),
     /// `javascript:`, `vbscript:`, `data:`, `file:` and a drive letter: kept as written, never opened.
     Never,
+    /// It has a scheme and does not parse as an address: never handed to the system.
+    Invalid,
     /// No scheme: not an address. A link inside the workspace, or nothing that opens.
     Local,
 }
@@ -26,11 +31,16 @@ pub fn address(dest: &str) -> Address {
         return Address::Never;
     }
     let read = cleaned(dest);
-    match scheme(&read) {
-        None => Address::Local,
-        Some(s) if s.len() == 1 => Address::Never,
-        Some(s) if ["http", "https", "mailto"].iter().any(|web| s.eq_ignore_ascii_case(web)) => Address::Open(read),
-        Some(_) => Address::Ask(read),
+    let Some(judged) = scheme(&read) else { return Address::Local };
+    if judged.len() == 1 {
+        return Address::Never;
+    }
+    let web = judged.eq_ignore_ascii_case("http") || judged.eq_ignore_ascii_case("https");
+    match Url::parse(&read) {
+        Ok(url) if url.scheme().eq_ignore_ascii_case(judged) && (!web || url.host_str().is_some_and(|h| !h.is_empty())) => {
+            if web || url.scheme() == "mailto" { Address::Open(url.into()) } else { Address::Ask(url.into()) }
+        }
+        _ => Address::Invalid,
     }
 }
 

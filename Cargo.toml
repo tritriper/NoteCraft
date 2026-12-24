@@ -30,6 +30,8 @@ notecraft-ui-egui = { path = "crates/ui-egui" }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
+# Which addresses a link may hand to the system (SPEC §5.1.5); the parser the launcher itself uses.
+url = "2.5"
 
 # craft-libs: every crate at one rev, merged on craft-libs main (shared rule 10)
 craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }

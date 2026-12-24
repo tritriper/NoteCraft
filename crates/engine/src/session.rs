@@ -185,11 +185,11 @@ impl Session {
     }
 
     /// The marks armed for the text typed next, by the names `text.toggleMark` takes, each with
-    /// whether that text gets it or is to be without it. Empty without an armed mark.
-    pub fn armed_marks(&self) -> Vec<(&'static str, bool)> {
+    /// whether that text gets it or is to be without it. Empty without a mark `actor` armed.
+    pub fn armed_marks(&self, actor: &Actor) -> Vec<(&'static str, bool)> {
         let edit = self.edit.borrow();
         let here = |a: &&Armed| edit.selection.is_some_and(|s| s.page == a.page && s.block == a.block && s.from == a.at && s.to == a.at);
-        edit.armed.as_ref().filter(here).map_or_else(Vec::new, |a| a.marks.clone())
+        edit.armed.as_ref().filter(|a| a.actor == *actor).filter(here).map_or_else(Vec::new, |a| a.marks.clone())
     }
 
     /// Drops the armed marks when `command`, about to run, is one that drops them.

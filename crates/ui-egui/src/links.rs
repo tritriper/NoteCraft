@@ -156,6 +156,8 @@ pub(crate) enum LinkAct {
     OpenPage(String),
 }
 
+const INVALID: &str = "This address cannot be opened: it is not a well-formed address.";
+
 /// Where following a link leads.
 #[derive(Debug, Clone)]
 enum Aim {
@@ -172,6 +174,8 @@ enum Aim {
     /// An address of another scheme: asked first.
     Ask(String),
     Never,
+    /// An address that does not parse.
+    Invalid,
 }
 
 /// `text` with the characters that would hide or reorder what it says written as their numbers.
@@ -280,6 +284,7 @@ impl NotecraftApp {
             Address::Open(url) => Some(Aim::Web(url)),
             Address::Ask(url) => Some(Aim::Ask(url)),
             Address::Never => Some(Aim::Never),
+            Address::Invalid => Some(Aim::Invalid),
             Address::Local => match self.links.target(dest)? {
                 LinkTarget::Page { trashed: true, .. } => Some(Aim::Trashed),
                 LinkTarget::Page { id, title, .. } => Some(Aim::Page { id: id.clone(), title: title.clone() }),
@@ -372,6 +377,7 @@ impl NotecraftApp {
                 Some(Aim::Web(url)) => (format!("{}: {}", tr("Opens the address"), visible(&url)), None),
                 Some(Aim::Ask(url)) => (format!("{}: {}", tr("Asks before opening"), visible(&url)), None),
                 Some(Aim::Never) => (tr("This address is never opened.").to_owned(), None),
+                Some(Aim::Invalid) => (tr(INVALID).to_owned(), None),
                 None => continue,
             };
             for (i, rect) in rects.into_iter().enumerate() {
@@ -451,7 +457,7 @@ impl NotecraftApp {
             }
             Some(Aim::Broken) => self.open_menu(n, span),
             Some(Aim::File) => self.status = tr("Opening a file from a link is not available yet.").to_owned(),
-            Some(Aim::Web(url)) => ctx.open_url(OpenUrl::new_tab(url)),
+            Some(Aim::Web(url)) => self.hand_over(ctx, url),
             Some(Aim::Ask(url)) => {
                 let Some((block, text)) = self.block_id(n).zip(self.block_text(n)) else { return };
                 self.editor.close_panels();
@@ -459,8 +465,17 @@ impl NotecraftApp {
                 ctx.request_repaint();
             }
             Some(Aim::Never) => self.status = tr("This address is never opened.").to_owned(),
+            Some(Aim::Invalid) => self.status = tr(INVALID).to_owned(),
             None => {}
         }
+    }
+
+    /// Asks the system to open `url`, an address the engine parsed. Whether anything opens cannot
+    /// be known, so what was asked for is said.
+    fn hand_over(&mut self, ctx: &egui::Context, url: String) {
+        let said = tr("Asked the system to open this address; if nothing opens, copy it from the link menu");
+        self.status = format!("{said}: {}", visible(&url));
+        ctx.open_url(OpenUrl::new_tab(url));
     }
 
     /// The question before an address of another scheme opens, under its block: the whole address,
@@ -490,7 +505,7 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
         }
         if open {
-            ui.ctx().open_url(OpenUrl::new_tab(ask.url.clone()));
+            self.hand_over(ui.ctx(), ask.url.clone());
         }
         if open || cancel {
             self.editor.refocus = Some(n);
@@ -543,6 +558,7 @@ impl NotecraftApp {
         match aim {
             Some(Aim::Broken) => drop(ui.label(tr("Linked page not found"))),
             Some(Aim::Never) => drop(ui.label(tr("This address is never opened."))),
+            Some(Aim::Invalid) => drop(ui.label(tr(INVALID))),
             _ => {}
         }
         ui.horizontal_wrapped(|ui| {
