@@ -106,3 +106,46 @@ fn neighbours_with_no_room_give_a_usable_key_or_nothing() {
         assert!(order::is_usable(&p.key));
     }
 }
+
+// ---- US-L1-19: key growth, crowded neighbours ----
+
+#[test]
+fn at_l1_19_b_keys_stay_short_over_a_thousand_appends_or_prepends() {
+    let (mut top, mut bottom) = (order::between(None, None).expect("a first key"), order::between(None, None).expect("a first key"));
+    for i in 0..10_000 {
+        let above = order::between(Some(&top), None).expect("room above");
+        let below = order::between(None, Some(&bottom)).expect("room below");
+        assert!(above > top && below < bottom, "{i}: {above} {below}");
+        assert!(order::is_usable(&above) && order::is_usable(&below), "{i}: {above} {below}");
+        assert!(above.len() <= 6 && below.len() <= 6, "{i}: {above} {below}");
+        (top, bottom) = (above, below);
+    }
+}
+
+#[test]
+fn at_l1_19_b_a_thousand_inserts_at_one_spot_grow_a_key_by_at_most_one_character_in_five() {
+    for newest_is_upper in [true, false] {
+        let (mut lo, mut hi) = ("V".to_string(), "W".to_string());
+        for i in 1..=1_000 {
+            let k = order::between(Some(&lo), Some(&hi)).expect("room between");
+            assert!(lo < k && k < hi && order::is_usable(&k), "{lo} < {k} < {hi}");
+            assert!(k.len() <= i / 5 + 2, "insert {i}: {} characters", k.len());
+            if newest_is_upper {
+                hi = k;
+            } else {
+                lo = k;
+            }
+        }
+    }
+}
+
+#[test]
+fn a_run_of_keys_with_no_room_rewrites_as_few_neighbours_as_it_can() {
+    let prefix = "a".repeat(MAX_KEY_CHARS - 1);
+    let tight: Vec<Sib> = (1..=6).map(|i| (format!("s{i}"), Some(format!("{prefix}{i}")))).collect();
+    // Between the third and fourth: the run ends two keys away on each side of the place.
+    let n = check(tight.clone(), 3);
+    assert!((1..=3).contains(&n), "{n}");
+    // Two from the end of the run: the two after the place.
+    assert_eq!(check(tight, 4), 2);
+}
