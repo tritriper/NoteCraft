@@ -386,13 +386,14 @@ fn replace_page(session: &mut Session, args: &Value, actor: &Actor) -> Result<Va
     let old = frontmatter::split_front_matter(file).1;
     let head = file.strip_suffix(old).ok_or_else(CmdError::internal)?;
     let (given, body) = frontmatter::split_front_matter(markdown);
+    // A file with CRLF lines keeps them, or it would end up with both kinds.
+    let crlf = file.contains("\r\n");
+    let body = if crlf { body.replace("\r\n", "\n").replace('\n', "\r\n") } else { body.to_string() };
     // The blank line `page.create` puts after the front matter stays, and the fence ends its line.
     let gap = if head.is_empty() || body.is_empty() || body.starts_with(['\n', '\r']) {
         ""
-    } else if old.starts_with("\r\n") {
-        "\r\n"
-    } else if old.starts_with('\n') || !head.ends_with('\n') {
-        "\n"
+    } else if old.starts_with(['\r', '\n']) || !head.ends_with('\n') {
+        if crlf { "\r\n" } else { "\n" }
     } else {
         ""
     };
