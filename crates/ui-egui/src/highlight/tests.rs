@@ -164,34 +164,137 @@ fn hostile_texts_give_ordered_spans_on_character_borders() {
     }
 }
 
-#[test]
-fn a_mebibyte_on_one_line_is_read_in_one_pass() {
-    // Each of these would take minutes if a failed search were started again at each position.
-    // Each text in the language whose search it would start again.
-    let texts = [
-        ("rust", "a "),
-        ("rust", "r#"),
-        ("rust", "/*"),
-        ("rust", "'"),
-        ("js", "= /["),
-        ("js", "(/["),
-        ("md", "`"),
-        ("md", "` `` "),
-        ("sh", "<<E "),
-        ("sh", "\""),
-        ("html", "<a b='"),
-        ("html", "<"),
-        ("html", "<script></"),
-        ("yaml", "k: "),
-        ("toml", "\\"),
-        ("cpp", "R\""),
-        ("css", "a{b:"),
-        ("json", "\"a\""),
-        ("sql", "é"),
-    ];
-    for (language, bit) in texts {
-        sound(language, &bit.repeat((1 << 20) / bit.len()));
+/// A mebibyte of each thing that starts a token: a search started again at each of them would take
+/// minutes, so a test that ends is the proof. One test for each language keeps each one short.
+fn mebibytes(language: &str, starts: &[&str]) {
+    for start in ["a ", "é"].iter().chain(starts) {
+        sound(language, &start.repeat((1 << 20) / start.len()));
     }
+}
+
+macro_rules! sweeps {
+    ($($name:ident: $language:literal, $starts:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            mebibytes($language, &$starts);
+        }
+    )*};
+}
+
+sweeps! {
+    a_mebibyte_of_rust: "rust", ["//", "/*", "\"", "'", "'\\", "r#", "r\"", "br#\"", "1.", "0x"];
+    a_mebibyte_of_python: "python", ["#", "\"\"\"", "'''", "\"", "'", "rb", "rb'", "1."];
+    a_mebibyte_of_javascript: "js", ["//", "/*", "\"", "'", "`", "/", "= /[", "(/[", "return /[", "</", "/>", "\\/*", "$", "1."];
+    a_mebibyte_of_typescript: "ts", ["//", "/*", "\"", "'", "`", "(/[", "typeof /", "</a>", "$"];
+    a_mebibyte_of_json: "json", ["\"", "\"a\"", "1e+", "{[", "true "];
+    a_mebibyte_of_yaml: "yaml", ["- ", "- - ", "-\n", "\n- ", "k: ", ": ", "\"", "'", "\n'", "\"a\": ", "#", " #", "[", "{", ", ", "&a ", "!t "];
+    a_mebibyte_of_toml: "toml", ["[", "[[", "]", "\n[", "\"\"\"", "'''", "\"", "'", "#", "=", "k=", "\"a\"", "{", "\\"];
+    a_mebibyte_of_markdown: "md", ["#", "# ", "`", "``", "` `` ", "```", "\n```", "~~~", "<!--", "<!--\n-->", "\\"];
+    a_mebibyte_of_shell: "sh", ["#", "\"", "'", "`", "$'", "<<E ", "<<E\n", "<<\\E\n", "<<'", "<<<", "((", "))", "$$", "$", "\\", "-"];
+    a_mebibyte_of_html: "html", ["<", "</", "<!", "<!--", "<a ", "<a b=", "<a b='", "<a b=\"", "<a b='\n", "<script>", "<script></", "<style>", "="];
+    a_mebibyte_of_css: "css", ["/*", "\"", "'", "@", "#", "{", "}", "a{b:", "{#", "{#a ", "{a ", "--", "-", "-1", "!"];
+    a_mebibyte_of_sql: "sql", ["--", "/*", "'", "\"", "`", "'\\'", "\\'a"];
+    a_mebibyte_of_c: "c", ["//", "/*", "\"", "'", "#", "\n#", "1'", "0x"];
+    a_mebibyte_of_cpp: "cpp", ["//", "/*", "\"", "'", "#", "R\"", "R\"(", "R\"x(\n", "1'"];
+}
+
+#[test]
+fn a_quote_in_yaml_opens_a_string_only_where_a_value_starts() {
+    let code = "title: Best of the '90s\ncount: say \"hi\nok: true";
+    has("yaml", code, Kind::Text, &[]);
+    has("yaml", code, Kind::Key, &["title", "count", "ok"]);
+    has("yaml", code, Kind::Keyword, &["true"]);
+    let code = "- 'a'\n  \"b\"\nc: &x \"d\"\ne: [f, 'g', {h: 'i'}]\nj: k, 'l\nm:\n  'n'";
+    has("yaml", code, Kind::Text, &["'a'", "\"b\"", "\"d\"", "'g'", "'i'", "'n'"]);
+    // One left open colours its line only.
+    let code = "a: 'open\nb: 1";
+    has("yaml", code, Kind::Text, &["'open"]);
+    has("yaml", code, Kind::Key, &["a", "b"]);
+}
+
+#[test]
+fn shell_backslashed_here_documents_and_dollar_quotes_end_where_they_should() {
+    let code = "cat <<\\EOF\nit's\nEOF\nexit $'it\\'s'\nexit";
+    has("sh", code, Kind::Text, &["it's\n", "$'it\\'s'"]);
+    has("sh", code, Kind::Keyword, &["exit", "exit"]);
+    // A shift that looks like a here-document that never ends is not one.
+    has("sh", "let x=1<<n\nexit 'a'", Kind::Keyword, &["exit"]);
+    has("sh", "let x=1<<n\nexit 'a'", Kind::Text, &["'a'"]);
+}
+
+#[test]
+fn a_word_that_only_holds_a_keyword_is_not_one() {
+    has("sh", "echo $time ${local}\ngit config --local", Kind::Keyword, &[]);
+    has("js", "let $this = a$if", Kind::Keyword, &["let"]);
+}
+
+#[test]
+fn javascript_regular_expressions_after_keywords_and_jsx_tags() {
+    let code = "return /[`~]/.test(s); // c";
+    has("js", code, Kind::Text, &["/[`~]/"]);
+    has("js", code, Kind::Comment, &["// c"]);
+    let code = "return /\\/*$/.test(p);\nif (a) /\\/*/;\nlet b";
+    has("js", code, Kind::Comment, &[]);
+    has("js", code, Kind::Keyword, &["return", "if", "let"]);
+    has("tsx", "<li>{a}</li><li>{b}</li>\n<A x={1} /> <B y={2} />", Kind::Text, &[]);
+}
+
+#[test]
+fn toml_array_lines_are_not_table_headers() {
+    let code = "a = [\n  [1, 2],\n  [3, 4],\n]\n[t]";
+    has("toml", code, Kind::Heading, &["[t]"]);
+    has("toml", code, Kind::Number, &["1", "2", "3", "4"]);
+}
+
+#[test]
+fn css_custom_and_prefixed_properties_are_keys_and_an_id_is_not_a_colour() {
+    let code = ":root { --main-color: red; -webkit-box-shadow: none }";
+    has("css", code, Kind::Key, &["--main-color", "-webkit-box-shadow"]);
+    let code = "@media print {\n #main {}\n #add,\n a { color: #add; margin: -2px }\n}";
+    has("css", code, Kind::Number, &["#add", "2px"]);
+}
+
+#[test]
+fn doubtful_openings_do_not_colour_the_rest_of_the_block() {
+    has("md", "```x``` is inline\n# T", Kind::Heading, &["# T"]);
+    has("md", "a <!-- b\n# T", Kind::Heading, &["# T"]);
+    has("md", "a <!-- b\n# T", Kind::Comment, &[]);
+    has("sql", "'O\\'Brien' from 'C:\\' as", Kind::Text, &["'O\\'Brien'", "'C:\\'"]);
+    has("html", "<a b='x>\n<p>", Kind::Tag, &["<a", "<p"]);
+}
+
+#[test]
+fn a_span_does_not_end_inside_a_character_as_drawn() {
+    has("yaml", "a: 1\u{fe0f}\u{20e3} x", Kind::Number, &["1\u{fe0f}\u{20e3}"]);
+}
+
+#[test]
+fn too_many_pieces_are_drawn_plain_and_a_galley_is_built_once() {
+    let mut cache = Cache::default();
+    assert!(!cache.of(Language::Rust, &"1 ".repeat(SPANS_MAX)).is_empty());
+    assert!(cache.of(Language::Rust, &"1 ".repeat(SPANS_MAX + 1)).is_empty());
+    let ctx = egui::Context::default();
+    let mut galleys = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        for text in ["1", "2"] {
+            galleys.push(ui.painter().layout_no_wrap(text.to_owned(), egui::FontId::monospace(10.0), Color32::WHITE));
+        }
+    });
+    output.textures_delta.clear();
+    let (plain, other) = (galleys.first().unwrap(), galleys.last().unwrap());
+    let mut builds = 0;
+    let mut draw = |plain: &Arc<Galley>, ink| {
+        cache.drawn(Language::Rust, plain, [ink; 7], |_| {
+            builds += 1;
+            Arc::clone(plain)
+        });
+        cache.next_frame();
+    };
+    draw(plain, Color32::RED);
+    draw(plain, Color32::RED);
+    draw(plain, Color32::BLUE);
+    draw(other, Color32::BLUE);
+    assert_eq!(builds, 3, "once, then for a new theme and a new text");
 }
 
 #[test]
@@ -205,9 +308,11 @@ fn a_text_is_read_once_for_as_long_as_it_is_drawn() {
     cache.of(Language::Rust, "fn b2() {}");
     assert!(Arc::ptr_eq(&first, &cache.of(Language::Rust, &a)));
     assert!(!Arc::ptr_eq(&first, &cache.of(Language::Cpp, &a)), "the language is part of the key");
+    let kept = Arc::downgrade(&first);
+    drop(first);
     cache.next_frame();
     cache.next_frame();
-    assert!(!Arc::ptr_eq(&first, &cache.of(Language::Rust, &a)), "what is no longer drawn is forgotten");
+    assert!(kept.upgrade().is_none(), "what is no longer drawn is forgotten");
 }
 
 #[test]
@@ -220,7 +325,7 @@ fn every_kind_has_the_contrast_of_text_on_the_background_of_code_in_every_appear
                 let surface = tokens.color(ColorToken::SurfaceSunken);
                 for (kind, colour) in KINDS.iter().zip(inks(|t| tokens.color(t), contrast)) {
                     let ratio = contrast_ratio(Rgba::rgb(colour.r(), colour.g(), colour.b()), surface);
-                    assert!(ratio >= text_contrast_min(contrast) - 0.05, "{kind:?} {ratio} {mode:?} {contrast:?} {}", theme.id.as_str());
+                    assert!(ratio >= text_contrast_min(contrast), "{kind:?} {ratio} {mode:?} {contrast:?} {}", theme.id.as_str());
                 }
             }
         }

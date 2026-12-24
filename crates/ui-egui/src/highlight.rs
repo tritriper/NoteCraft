@@ -544,7 +544,7 @@ const CPP: Table = Table {
 
 /// The coloured pieces of `code`: in order, apart from each other, on character borders.
 pub(crate) fn spans(language: Language, code: &str) -> Vec<(Range<usize>, Kind)> {
-    let mut scan = Scan { code, at: 0, found: Vec::new() };
+    let mut scan = Scan { code, at: 0, found: Vec::new(), unclosed: Vec::new(), sql: language == Language::Sql };
     match language {
         Language::Markdown => scan.markdown(),
         Language::Html => scan.html(),
@@ -558,7 +558,21 @@ struct Scan<'a> {
     code: &'a str,
     at: usize,
     found: Vec<(Range<usize>, Kind)>,
+    /// Closing marks already searched for up to the end of the text, and not found there: no
+    /// search for them is started again, which keeps the walk linear.
+    unclosed: Vec<&'a str>,
+    /// `\'` before a letter or a digit does not close a string (one SQL dialect's escape).
+    sql: bool,
 }
+
+/// Whether `c` is drawn as part of the character before it.
+fn extends(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}' | '\u{200c}' | '\u{200d}' | '\u{20d0}'..='\u{20ff}'
+        | '\u{fe00}'..='\u{fe0f}' | '\u{fe20}'..='\u{fe2f}' | '\u{1f3fb}'..='\u{1f3ff}' | '\u{e0020}'..='\u{e007f}' | '\u{e0100}'..='\u{e01ef}')
+}
+
+/// After this many words whose here-document never ended, no other one is looked for.
+const HEREDOCS_LOST: usize = 8;
 
 impl<'a> Scan<'a> {
     fn rest(&self) -> &'a str {
@@ -606,6 +620,15 @@ impl<'a> Scan<'a> {
 
     /// Records what was walked from `from`.
     fn mark(&mut self, from: usize, kind: Kind) {
+        // A piece does not end inside a character as drawn.
+        while self.at > from
+            && let Some(c) = self.peek().filter(|c| extends(*c))
+        {
+            self.at += c.len_utf8();
+            if c == '\u{200d}' {
+                self.bump();
+            }
+        }
         if self.at > from && self.found.last().is_none_or(|(r, _)| r.end <= from) {
             self.found.push((from..self.at, kind));
         }
@@ -630,19 +653,42 @@ impl<'a> Scan<'a> {
         self.mark(from, Kind::Comment);
     }
 
-    /// The rest of a string whose opening mark was walked.
-    fn string(&mut self, q: &Quote) {
+    /// The rest of a string whose opening mark was walked. False when nothing closed it.
+    fn string(&mut self, q: &Quote) -> bool {
         while self.at < self.code.len() {
             if self.next_is(q.mark) {
                 self.skip(q.mark);
-                return;
+                return true;
             }
             if !q.lines && self.next_is("\n") {
-                return;
+                return false;
             }
-            if self.bump() == Some('\\') && q.escape && (q.lines || !self.next_is("\n")) {
-                self.bump();
+            match self.bump() {
+                Some('\\') if q.escape && (q.lines || !self.next_is("\n")) => {
+                    self.bump();
+                }
+                Some('\\') if self.sql && q.mark == "'" => {
+                    let mut ahead = self.rest().chars();
+                    if ahead.next() == Some('\'') && ahead.next().is_some_and(char::is_alphanumeric) {
+                        self.bump();
+                    }
+                }
+                _ => {}
             }
+        }
+        false
+    }
+
+    /// The same for a string that, left open, is coloured to the end of its line only.
+    fn string_or_line(&mut self, q: &Quote) {
+        let start = self.at;
+        let line = Quote { lines: false, ..*q };
+        if self.unclosed.contains(&q.mark) {
+            self.string(&line);
+        } else if !self.string(q) {
+            self.unclosed.push(q.mark);
+            self.at = start;
+            self.string(&line);
         }
     }
 
@@ -661,11 +707,14 @@ impl<'a> Scan<'a> {
         let mut depth = 0_usize;
         let mut sums = 0_usize;
         let mut heredocs: Vec<&str> = Vec::new();
+        // Whether a value of YAML may start here: only there does a quote open a string.
+        let mut value = true;
         while let Some(c) = self.peek() {
             let from = self.at;
             if c == '\n' {
                 self.bump();
                 line_start = true;
+                value = true;
                 if !heredocs.is_empty() {
                     self.heredocs(&heredocs);
                     heredocs.clear();
@@ -679,7 +728,7 @@ impl<'a> Scan<'a> {
             let first = line_start;
             line_start = false;
             // A key opens a line of YAML or TOML.
-            if first && matches!(language, L::Yaml | L::Toml) && self.key(language) {
+            if first && (language == L::Yaml || language == L::Toml && depth == 0) && self.key(language) {
                 line_start = language == L::Yaml && self.code.get(from..self.at) == Some("-");
                 last = self.code.get(from..self.at).and_then(|s| s.chars().next_back());
                 continue;
@@ -691,25 +740,45 @@ impl<'a> Scan<'a> {
                 L::Shell => !spaced && !matches!(last, Some(';' | '(' | '&' | '|')),
                 _ => false,
             };
+            // In JavaScript, `\/*` and `\//` belong to a regular expression that was not told apart.
+            let inside_word = inside_word || matches!(language, L::JavaScript | L::TypeScript) && last == Some('\\');
             if !inside_word && table.line.iter().any(|m| self.next_is(m)) {
                 self.line();
                 self.mark(from, Kind::Comment);
                 continue;
             }
             if let Some((open, close)) = table.block
+                && !inside_word
                 && self.next_is(open)
             {
                 self.comment(open, close, table.nested);
                 continue;
             }
-            // A quote in a plain YAML value is a letter of it.
-            let letter = language == L::Yaml && !spaced && !matches!(last, Some('[' | '{' | ',' | ':'));
-            if !letter && let Some(q) = table.quotes.iter().find(|q| self.next_is(q.mark)) {
-                if language == L::Rust && q.mark == "'" {
+            let starts_value = std::mem::take(&mut value);
+            if language == L::Shell && c == '$' {
+                // `$$` is a name; `$'…'` is a string with escapes.
+                if self.next_is("$$") {
+                    self.skip("$$");
+                    last = Some('0');
                     continue;
                 }
+                if self.next_is("$'") {
+                    self.skip("$'");
+                    self.string(&quote("'", true, true));
+                    self.mark(from, Kind::Text);
+                    last = Some('"');
+                    continue;
+                }
+            }
+            // A quote in a plain YAML value is a letter of it.
+            let letter = language == L::Yaml && !starts_value;
+            if !letter && let Some(q) = table.quotes.iter().find(|q| self.next_is(q.mark)) {
                 self.skip(q.mark);
-                self.string(q);
+                if language == L::Yaml {
+                    self.string_or_line(q);
+                } else {
+                    self.string(q);
+                }
                 let is_key = language == L::Json && self.code.get(self.at..).is_some_and(|r| r.trim_start().starts_with(':'));
                 self.mark(from, if is_key { Kind::Key } else { Kind::Text });
                 last = Some('"');
@@ -720,7 +789,8 @@ impl<'a> Scan<'a> {
                 last = Some('\'');
                 continue;
             }
-            if c.is_alphabetic() || c == '_' || table.word.contains(&c) && !c.is_ascii_punctuation() {
+            let joins = table.word.contains(&c) && !self.rest().chars().nth(1).is_some_and(|d| d.is_ascii_digit() || d == '.');
+            if c.is_alphabetic() || c == '_' || joins {
                 last = Some(self.word(language, from, first, last, depth));
                 continue;
             }
@@ -733,7 +803,10 @@ impl<'a> Scan<'a> {
                 continue;
             }
             match (language, c) {
-                (L::JavaScript | L::TypeScript, '/') if from >= no_regex && last.is_none_or(|p| "(,=:[!&|?{};+-*%<>~^".contains(p)) => {
+                // Not after `<` nor before `>`: those are the tags of JSX.
+                (L::JavaScript | L::TypeScript, '/')
+                    if from >= no_regex && !self.next_is("/>") && last.is_none_or(|p| "(,=:[!&|?{};+-*%>~^".contains(p)) =>
+                {
                     if !self.regex() {
                         no_regex = from + self.code.get(from..).map_or(0, |r| r.find('\n').unwrap_or(r.len()));
                     }
@@ -755,7 +828,7 @@ impl<'a> Scan<'a> {
                     last = Some('@');
                     continue;
                 }
-                (L::Css, '#') if depth > 0 => {
+                (L::Css, '#') if depth > 0 && !matches!(last, Some('{' | ';' | '}')) && self.hex_colour() => {
                     self.bump();
                     self.take_while(|c| c.is_ascii_alphanumeric());
                     self.mark(from, Kind::Number);
@@ -764,6 +837,22 @@ impl<'a> Scan<'a> {
                 }
                 (L::Css, '{') => depth = depth.saturating_add(1),
                 (L::Css, '}') => depth = depth.saturating_sub(1),
+                // The lines of a TOML array are no tables and hold no keys.
+                (L::Toml, '[' | '{') => depth = depth.saturating_add(1),
+                (L::Toml, ']' | '}') => depth = depth.saturating_sub(1),
+                (L::Yaml, '[' | '{') if starts_value || depth > 0 => {
+                    depth = depth.saturating_add(1);
+                    value = true;
+                }
+                (L::Yaml, ']' | '}') => depth = depth.saturating_sub(1),
+                (L::Yaml, ',') => value = depth > 0,
+                (L::Yaml, ':') => value = depth > 0 || self.rest().chars().nth(1).is_none_or(char::is_whitespace),
+                // A tag or an anchor before the value.
+                (L::Yaml, '&' | '!') if starts_value => {
+                    self.take_while(|c| !c.is_whitespace() && !matches!(c, ',' | '[' | ']' | '{' | '}'));
+                    value = true;
+                    continue;
+                }
                 // `\'` and the like outside quotes open nothing.
                 (L::Shell, '\\') => {
                     self.bump();
@@ -776,6 +865,8 @@ impl<'a> Scan<'a> {
                 (L::Shell, '<') if self.next_is("<<") => {
                     if let Some(end) = self.heredoc()
                         && sums == 0
+                        && self.unclosed.len() < HEREDOCS_LOST
+                        && !self.unclosed.contains(&end)
                     {
                         heredocs.push(end);
                     }
@@ -821,8 +912,15 @@ impl<'a> Scan<'a> {
             _ => {}
         }
         let keyword = if table.any_case { table.keywords.iter().any(|k| k.eq_ignore_ascii_case(word)) } else { table.keywords.contains(&word) };
-        if keyword {
+        // `$time` and `${local}` are names.
+        let named = language == L::Shell && self.code.get(..from).is_some_and(|b| b.ends_with('$') || b.ends_with("${"));
+        if keyword && !named {
             self.mark(from, Kind::Keyword);
+            // After these words an expression starts, so a `/` opens a regular expression.
+            let opens = ["await", "case", "delete", "do", "else", "in", "instanceof", "new", "of", "return", "throw", "typeof", "void", "yield"];
+            if matches!(language, L::JavaScript | L::TypeScript) && opens.contains(&word) && last != Some('.') {
+                return '(';
+            }
         }
         end
     }
@@ -830,6 +928,14 @@ impl<'a> Scan<'a> {
     /// Whether a `{` comes before the next `;` or `}`, close by: what was read is of a selector.
     fn opens_block(&self) -> bool {
         self.rest().bytes().take(200).find(|b| matches!(b, b'{' | b';' | b'}' | b'\n')) == Some(b'{')
+    }
+
+    /// Whether the `#` that is next starts a colour: 3, 4, 6 or 8 hexadecimal digits, and no rule
+    /// opens after them.
+    fn hex_colour(&self) -> bool {
+        let after = self.rest().get(1..).unwrap_or("");
+        let name = after.find(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).unwrap_or(after.len());
+        matches!(name, 3 | 4 | 6 | 8) && after.bytes().take(name).all(|b| b.is_ascii_hexdigit()) && !self.opens_block()
     }
 
     fn number(&mut self) {
@@ -938,6 +1044,8 @@ impl<'a> Scan<'a> {
         self.skip("<<");
         self.skip("-");
         self.take_while(|c| c == ' ' || c == '\t');
+        // `<<\EOF` quotes the word too.
+        self.skip("\\");
         let quote = self.peek().filter(|c| matches!(c, '"' | '\''));
         if quote.is_some() {
             self.bump();
@@ -952,11 +1060,17 @@ impl<'a> Scan<'a> {
         Some(word)
     }
 
-    /// The lines of the here-documents, one after the other, up to each closing word.
-    fn heredocs(&mut self, ends: &[&str]) {
+    /// The lines of the here-documents, one after the other, up to each closing word. One whose word
+    /// never comes is no here-document (`1<<n`): its lines are read as the shell's own.
+    fn heredocs(&mut self, ends: &[&'a str]) {
         for end in ends {
             let from = self.at;
-            while self.at < self.code.len() {
+            loop {
+                if self.at == self.code.len() {
+                    self.unclosed.push(end);
+                    self.at = from;
+                    return;
+                }
                 let body = self.at;
                 if self.line().trim() == *end {
                     let after = self.at;
@@ -967,9 +1081,6 @@ impl<'a> Scan<'a> {
                     break;
                 }
                 self.skip("\n");
-                if self.at == self.code.len() {
-                    self.mark(from, Kind::Text);
-                }
             }
         }
     }
@@ -979,6 +1090,11 @@ impl<'a> Scan<'a> {
     fn key(&mut self, language: Language) -> bool {
         let from = self.at;
         let rest = self.rest();
+        // A list mark is told from its first characters: a line of them is not read again for each.
+        if language == Language::Yaml && rest.strip_prefix('-').is_some_and(|r| r.is_empty() || r.starts_with([' ', '\n', '\r'])) {
+            self.at += 1;
+            return true;
+        }
         let line = rest.split('\n').next().unwrap_or("");
         if language == Language::Toml && line.starts_with('[') {
             let end = line.rfind(']').map_or(line.len(), |i| i + 1);
@@ -986,14 +1102,8 @@ impl<'a> Scan<'a> {
             self.mark(from, Kind::Heading);
             return true;
         }
-        if language == Language::Yaml {
-            if line == "-" || line.starts_with("- ") {
-                self.at += 1;
-                return true;
-            }
-            if line.starts_with(['#', '[', '{']) {
-                return false;
-            }
+        if language == Language::Yaml && line.starts_with(['#', '[', '{']) {
+            return false;
         }
         // Past a quoted key, then the sign that ends it.
         let quoted = line.chars().next().filter(|c| matches!(c, '"' | '\''));
@@ -1024,13 +1134,18 @@ impl<'a> Scan<'a> {
             let line = self.rest().split('\n').next().unwrap_or("");
             let bare = line.trim_start();
             let run = bare.chars().next().filter(|c| matches!(c, '`' | '~')).map(|c| (c, bare.chars().take_while(|d| *d == c).count()));
-            if let Some((mark, count)) = fence {
+            // What follows a comment that ran over lines is not the start of a line.
+            let starts_line = self.code.get(..from).is_none_or(|b| b.is_empty() || b.ends_with('\n'));
+            if !starts_line && fence.is_none() {
+                self.inline_markdown(from + line.len());
+            } else if let Some((mark, count)) = fence {
                 self.at += line.len();
                 self.mark(from, Kind::Text);
                 if run.is_some_and(|(c, n)| c == mark && n >= count) && bare.trim_end().chars().all(|c| c == mark) {
                     fence = None;
                 }
-            } else if let Some(opened) = run.filter(|r| r.1 >= 3) {
+            // A fence of backticks holds no backtick after them.
+            } else if let Some(opened) = run.filter(|r| r.1 >= 3 && (r.0 != '`' || !bare.get(r.1..).is_some_and(|t| t.contains('`')))) {
                 fence = Some(opened);
                 self.at += line.len();
                 self.mark(from, Kind::Text);
@@ -1053,7 +1168,7 @@ impl<'a> Scan<'a> {
         let mut unclosed: Vec<usize> = Vec::new();
         while self.at < end {
             let from = self.at;
-            if self.next_is("<!--") {
+            if self.next_is("<!--") && self.comment_closes() {
                 self.comment("<!--", "-->", false);
             } else if self.next_is("\\") {
                 self.bump();
@@ -1077,6 +1192,18 @@ impl<'a> Scan<'a> {
                 self.bump();
             }
         }
+    }
+
+    /// In Markdown, a `<!--` that nothing closes is text.
+    fn comment_closes(&mut self) -> bool {
+        if self.unclosed.contains(&"-->") {
+            return false;
+        }
+        let closes = self.rest().get(4..).is_some_and(|r| r.contains("-->"));
+        if !closes {
+            self.unclosed.push("-->");
+        }
+        closes
     }
 
     fn html(&mut self) {
@@ -1130,8 +1257,7 @@ impl<'a> Scan<'a> {
                     match self.peek() {
                         Some(q @ ('"' | '\'')) => {
                             self.bump();
-                            self.take_while(|c| c != q);
-                            self.bump();
+                            self.string_or_line(&quote(if q == '"' { "\"" } else { "'" }, false, true));
                         }
                         _ => {
                             self.take_while(|c| !c.is_whitespace() && c != '>' && c != '<');
@@ -1166,11 +1292,24 @@ fn closing_run(tail: &str, count: usize) -> Option<usize> {
     (run == count).then_some(tail.len())
 }
 
-/// The pieces of the code blocks drawn: what was not asked for since the last frame is forgotten,
-/// and a text is read once for as long as it stays.
+/// The pieces and galleys of the code blocks drawn: what was not asked for since the last frame is
+/// forgotten. A text is read once for as long as it stays, and a galley built once for as long as
+/// its plain galley (text and width) and its colours stay.
 #[derive(Debug, Default)]
 pub(crate) struct Cache {
     read: HashMap<Language, HashMap<String, (Pieces, bool)>>,
+    /// By the address of the plain galley, which is held so that the address stays its own.
+    drawn: HashMap<(Language, usize), Drawn>,
+}
+
+#[derive(Debug)]
+struct Drawn {
+    plain: Arc<Galley>,
+    inks: [Color32; 7],
+    galley: Arc<Galley>,
+    /// Held so that a change of width does not read the text again.
+    _pieces: Pieces,
+    used: bool,
 }
 
 type Pieces = Arc<[(Range<usize>, Kind)]>;
@@ -1182,20 +1321,44 @@ impl Cache {
             *used = true;
             return Arc::clone(found);
         }
-        let found: Pieces = spans(language, code).into();
+        let mut found = spans(language, code);
+        if found.len() > SPANS_MAX {
+            found = Vec::new();
+        }
+        let found: Pieces = found.into();
         read.insert(code.to_owned(), (Arc::clone(&found), true));
         found
     }
 
+    fn drawn(
+        &mut self,
+        language: Language,
+        plain: &Arc<Galley>,
+        inks: [Color32; 7],
+        build: impl FnOnce(&[(Range<usize>, Kind)]) -> Arc<Galley>,
+    ) -> Arc<Galley> {
+        let key = (language, Arc::as_ptr(plain).addr());
+        if let Some(drawn) = self.drawn.get_mut(&key).filter(|d| d.inks == inks && Arc::ptr_eq(&d.plain, plain)) {
+            drawn.used = true;
+            return Arc::clone(&drawn.galley);
+        }
+        let pieces = self.of(language, &plain.job.text);
+        let galley = build(&pieces);
+        self.drawn.insert(key, Drawn { plain: Arc::clone(plain), inks, galley: Arc::clone(&galley), _pieces: pieces, used: true });
+        galley
+    }
+
     pub(crate) fn next_frame(&mut self) {
+        self.drawn.retain(|_, d| std::mem::take(&mut d.used));
         for read in self.read.values_mut() {
-            read.retain(|_, (_, used)| std::mem::take(used));
+            read.retain(|_, (pieces, used)| std::mem::take(used) || Arc::strong_count(pieces) > 1);
         }
     }
 }
 
 /// A longer block is drawn without colours: each of its pieces would be laid out again.
 const DRAWN_MAX: usize = 512 * 1024;
+const SPANS_MAX: usize = 50_000;
 
 /// The colour of each kind, in the order of [`KINDS`], with the contrast of text on the
 /// background of code.
@@ -1219,9 +1382,7 @@ fn inks(token: impl Fn(ColorToken) -> Rgba, contrast: Contrast) -> [Color32; 7] 
 pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, rect: Rect, plain: Arc<Galley>) -> Arc<Galley> {
     let Some(block) = block.filter(|b| b.kind == BlockType::Code && b.text.len() <= DRAWN_MAX) else { return plain };
     let Some(language) = Language::named(&block.info).filter(|_| ui.is_rect_visible(rect)) else { return plain };
-    let found = app.editor.colours.borrow_mut().of(language, &block.text);
-    let [whole] = plain.job.sections.as_slice() else { return plain };
-    if found.is_empty() || plain.job.text != block.text {
+    if plain.job.text != block.text {
         return plain;
     }
     let inks = inks(
@@ -1231,6 +1392,15 @@ pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, rect:
         },
         Contrast::Standard,
     );
+    app.editor.colours.borrow_mut().drawn(language, &plain, inks, |found| painted(ui, &plain, found, inks))
+}
+
+/// `plain` laid out again with each piece in the colour of its kind.
+fn painted(ui: &Ui, plain: &Arc<Galley>, found: &[(Range<usize>, Kind)], inks: [Color32; 7]) -> Arc<Galley> {
+    let [whole] = plain.job.sections.as_slice() else { return Arc::clone(plain) };
+    if found.is_empty() {
+        return Arc::clone(plain);
+    }
     let section = |range: Range<usize>, colour: Option<Color32>| {
         let mut format = whole.format.clone();
         format.color = colour.unwrap_or(format.color);
@@ -1238,7 +1408,7 @@ pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, rect:
     };
     let mut sections = Vec::with_capacity(found.len() * 2 + 1);
     let mut at = 0;
-    for (range, kind) in found.iter() {
+    for (range, kind) in found {
         if at < range.start {
             sections.push(section(at..range.start, None));
         }
@@ -1246,11 +1416,10 @@ pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, rect:
         sections.push(section(range.clone(), colour));
         at = range.end;
     }
-    if at < block.text.len() {
-        sections.push(section(at..block.text.len(), None));
+    if at < plain.job.text.len() {
+        sections.push(section(at..plain.job.text.len(), None));
     }
-    let job = LayoutJob { sections, ..(*plain.job).clone() };
-    ui.painter().layout_job(job)
+    ui.painter().layout_job(LayoutJob { sections, ..(*plain.job).clone() })
 }
 
 #[cfg(test)]

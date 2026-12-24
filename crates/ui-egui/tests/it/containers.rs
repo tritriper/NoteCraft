@@ -4,7 +4,7 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
-use crate::editor::{Page, blocks};
+use crate::editor::Page;
 use crate::shell::press;
 
 /// Ctrl: the test window says it runs on Linux on every machine.
@@ -105,8 +105,8 @@ fn at_l1_05_b_the_language_is_picked_by_keyboard() {
     assert_eq!(p.body(), "intro\n\n```rust\nx\n```\n");
 }
 
-/// The colour each character of the drawn text `code` is painted in.
-fn painted(p: &Page, code: &str) -> Vec<egui::Color32> {
+/// The galley the drawn text `code` is painted with.
+fn painted(p: &Page, code: &str) -> std::sync::Arc<egui::Galley> {
     fn find<'a>(shape: &'a egui::Shape, code: &str) -> Option<&'a egui::epaint::TextShape> {
         match shape {
             egui::Shape::Text(t) if t.galley.job.text == code => Some(t),
@@ -114,30 +114,49 @@ fn painted(p: &Page, code: &str) -> Vec<egui::Color32> {
             _ => None,
         }
     }
-    let drawn = p.h.output().shapes.iter().find_map(|s| find(&s.shape, code)).expect("the code is drawn");
-    let sections = &drawn.galley.job.sections;
-    code.char_indices()
+    p.h.output().shapes.iter().find_map(|s| find(&s.shape, code)).expect("the code is drawn").galley.clone()
+}
+
+/// The colour each character is painted in.
+fn colours(galley: &egui::Galley) -> Vec<egui::Color32> {
+    let sections = &galley.job.sections;
+    galley
+        .job
+        .text
+        .char_indices()
         .map(|(i, _)| sections.iter().find(|s| s.byte_range.start.0 <= i && i < s.byte_range.end.0).expect("a section").format.color)
         .collect()
 }
 
+/// Where every row, glyph and caret place of a galley is.
+fn geometry(galley: &egui::Galley) -> String {
+    let rows: Vec<_> =
+        galley.rows.iter().map(|r| (r.pos, r.row.size, r.row.glyphs.iter().map(|g| (g.chr, g.pos, g.advance_width)).collect::<Vec<_>>())).collect();
+    let carets: Vec<_> = (0..=galley.job.text.chars().count()).map(|i| galley.pos_from_cursor(egui::text::CCursor::new(i))).collect();
+    format!("{:?} {rows:?} {carets:?}", galley.size())
+}
+
 #[test]
 fn at_l1_05_b_once_rust_is_picked_its_keywords_are_drawn_in_another_colour_than_its_names() {
-    let code = "let a = \"b\"; // c";
+    // A line long enough to wrap.
+    let code = format!("let a = \"b\"; // c\nfn f() {{ {} }}", "let x = 1; ".repeat(20));
     let mut p = Page::new("colours", &format!("intro\n\n```\n{code}\n```\n"));
-    let plain = painted(&p, code);
-    assert!(plain.iter().all(|c| *c == plain[0]), "plain text has one colour");
-    let size = blocks(&p.h)[1].rect.size();
+    let plain = painted(&p, &code);
+    assert!(colours(&plain).windows(2).all(|w| w[0] == w[1]), "plain text has one colour");
+    assert!(plain.rows.len() > 2, "the long line wraps");
     walk(&mut p, 1);
     press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
     p.key(Key::Tab);
     p.key(Key::Enter);
     assert_eq!(p.body(), format!("intro\n\n```rust\n{code}\n```\n"));
-    let drawn = painted(&p, code);
+    let coloured = painted(&p, &code);
+    let drawn = colours(&coloured);
     let (keyword, name, string, comment) = (drawn[0], drawn[4], drawn[8], drawn[13]);
-    assert_eq!(name, plain[0], "a name keeps the colour of text");
+    assert_eq!(name, colours(&plain)[0], "a name keeps the colour of text");
     assert!(keyword != name && string != name && comment != name && keyword != string, "{drawn:?}");
-    assert_eq!(blocks(&p.h)[1].rect.size(), size, "only the colour changes");
+    assert_eq!(geometry(&coloured), geometry(&plain), "only the colour changes");
+    p.h.step();
+    assert!(std::sync::Arc::ptr_eq(&coloured, &painted(&p, &code)), "nothing is built again");
 }
 
 #[test]
