@@ -15,6 +15,7 @@ mod control;
 mod desktop;
 mod editor;
 mod error;
+mod highlight;
 mod host;
 mod links;
 mod metrics;
