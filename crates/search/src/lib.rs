@@ -13,4 +13,5 @@ mod query;
 
 pub use fold::fold;
 pub use index::{Doc, Hit, Index, Options, Outcome, Work};
+pub use plain::plain_line;
 pub use query::Query;

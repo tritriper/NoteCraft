@@ -128,6 +128,28 @@ fn rel(path: &str) -> Result<notecraft_store::RelPath, FileError> {
     })
 }
 
+/// The most entries of the workspace folder itself that are listed.
+const ROOT_MAX: usize = 100_000;
+
+/// The entries of the workspace folder itself, which the store does not list: names and kinds, no
+/// link followed.
+fn root_entries(dir: &std::path::Path, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+    let fail = |e: std::io::Error| FileError { path: folder.to_string(), message: e.to_string() };
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).map_err(fail)?.take(ROOT_MAX) {
+        let entry = entry.map_err(fail)?;
+        let Ok(name) = entry.file_name().into_string() else { continue };
+        let kind = match entry.file_type() {
+            Ok(t) if t.is_file() => EntryKind::File,
+            Ok(t) if t.is_dir() => EntryKind::Dir,
+            _ => EntryKind::Other,
+        };
+        out.push(DirEntry { name, kind });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
 impl Files for DiskFiles {
     fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
         self.0.read(&rel(path)?).map_err(|e| file_error(path, &e))
@@ -142,6 +164,9 @@ impl Files for DiskFiles {
     }
 
     fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        if folder.is_empty() {
+            return root_entries(self.0.dir(), folder);
+        }
         let entries = self.0.list(&rel(folder)?).map_err(|e| file_error(folder, &e))?;
         Ok(entries
             .into_iter()

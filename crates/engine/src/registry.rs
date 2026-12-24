@@ -98,6 +98,7 @@ impl Registry {
             .chain(commands::tree::specs())
             .chain(commands::duplicate::specs())
             .chain(commands::search::specs())
+            .chain(commands::link::specs())
         {
             // Built-in ids are valid and distinct (a unit test checks it).
             let _ = r.register(spec);
@@ -173,7 +174,8 @@ mod tests {
             + commands::page::specs().len()
             + commands::tree::specs().len()
             + commands::duplicate::specs().len()
-            + commands::search::specs().len();
+            + commands::search::specs().len()
+            + commands::link::specs().len();
         assert_eq!(r.list().len(), expected);
     }
 }

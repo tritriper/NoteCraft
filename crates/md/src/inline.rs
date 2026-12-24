@@ -1100,6 +1100,11 @@ fn meets(r: &Range<usize>, from: usize, to: usize) -> bool {
     if from < to { r.start < to && from < r.end } else { r.start < from && from < r.end }
 }
 
+/// The links of a block's text: the bytes each takes and where it goes.
+pub fn links_in(text: &str, defs: &str) -> Vec<(Range<usize>, Link)> {
+    scan(text, defs).map_or_else(Vec::new, |s| s.model.links.into_iter().map(|l| (l.whole, l.link)).collect())
+}
+
 /// The first link under the selection, or the one around the caret.
 pub fn link_at(text: &str, from: usize, to: usize) -> Option<Link> {
     link_at_in(text, "", from, to)

@@ -32,6 +32,7 @@ mod workspace;
 
 pub use adopted::adopted_id;
 pub use blocks::{Selection, cluster_end, cluster_start};
+pub use commands::link::LinkTarget;
 pub use ctx::Ctx;
 pub use error::{CmdError, CmdResult, ErrorCode};
 pub use files::{DirEntry, EntryKind, FileError, Files};

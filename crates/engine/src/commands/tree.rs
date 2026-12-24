@@ -20,7 +20,7 @@ use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
-use crate::linkpath::{self, Dest};
+use crate::linkpath::{self, Dest, Named, Resolver, token_of};
 use crate::mentions::Mentions;
 use crate::pages::{Adopted, Page, ROOT, Tree, case_folded, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
@@ -30,7 +30,7 @@ use crate::session::Session;
 /// The most pages one `page.list` returns.
 const LIST_MAX_ITEMS: usize = 100_000;
 /// The most links one page may hold for a move to look at (the rewrite refuses beyond).
-const LINKS_MAX: usize = 100_000;
+pub(super) const LINKS_MAX: usize = 100_000;
 /// The largest file a move reads or rewrites (file-format §10: the page file limit).
 pub(super) const FILE_MAX: usize = 10 << 20;
 /// The most bytes one move reads.
@@ -183,70 +183,27 @@ impl Plan {
     }
 }
 
-/// What a link's path names (file-format §4.6): the page whose short id ends the file name, else
-/// the page at that exact path.
-enum Target<'a> {
-    Page(&'a Page),
-    /// Not a page: the path as written.
-    Unknown(String),
-    /// More than one page claims the short id and none is at the path: not touched.
-    Ambiguous,
-}
+/// The pages of the tree as links name them.
+pub(super) type Pages<'a> = Resolver<'a, &'a Page>;
 
-pub(super) struct Resolver<'a> {
-    by_path: HashMap<&'a str, &'a Page>,
-    by_token: HashMap<String, Vec<&'a Page>>,
-}
-
-impl<'a> Resolver<'a> {
-    pub(super) fn new(tree: &'a Tree) -> Resolver<'a> {
-        let mut by_path = HashMap::new();
-        let mut by_token: HashMap<String, Vec<&Page>> = HashMap::new();
-        for page in &tree.pages {
-            by_path.insert(page.path.as_str(), page);
-            // An adopted file's name has no short id (file-format §2.1): it resolves by path.
-            if page.adopted.is_some() {
-                continue;
-            }
-            let token = token_of(&page.path);
-            if token.len() >= 8 && page.id.to_string().to_ascii_lowercase().ends_with(&token) {
-                by_token.entry(token).or_default().push(page);
-            }
-        }
-        Resolver { by_path, by_token }
+pub(super) fn resolver(tree: &Tree) -> Pages<'_> {
+    let mut resolver = Resolver::new();
+    for page in &tree.pages {
+        resolver.add(&page.path, page.id, page.adopted.is_some(), page);
     }
-
-    fn find(&self, path: &str) -> Target<'a> {
-        if strip_md(path).is_none() {
-            return Target::Unknown(path.to_string());
-        }
-        if let Some(candidates) = self.by_token.get(&token_of(path)) {
-            return match candidates.as_slice() {
-                [one] => Target::Page(one),
-                many => many.iter().find(|p| p.path == path).map_or(Target::Ambiguous, |p| Target::Page(p)),
-            };
-        }
-        self.by_path.get(path).map_or_else(|| Target::Unknown(path.to_string()), |p| Target::Page(p))
-    }
-}
-
-/// The last dash-separated part of a file name without `.md`, lower case.
-fn token_of(path: &str) -> String {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    let stem = strip_md(name).unwrap_or(name);
-    stem.rsplit('-').next().unwrap_or(stem).to_ascii_lowercase()
+    resolver
 }
 
 /// The new destination for the link `raw` written in the file that sits at `from_old` now and at
 /// `from_new` after the move; `None` when it stays as it is. A link changes when its file or its
 /// target moves: it then names the target's new place, relative to the file's new place.
-fn retarget(raw: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Option<String> {
+fn retarget(raw: &str, from_old: &str, from_new: &str, resolver: &Pages<'_>, plan: &Plan) -> Option<String> {
     let Dest { path, encoded, fragment } = linkpath::parse(raw)?;
     let named = linkpath::join(linkpath::folder_of(from_old), &path)?;
     let target_old = match resolver.find(&named) {
-        Target::Ambiguous => return None,
-        Target::Page(page) => page.path.clone(),
-        Target::Unknown(path) => path,
+        Named::Ambiguous => return None,
+        Named::Item(page) => page.path.clone(),
+        Named::Unknown => named,
     };
     let target_new = plan.map(&target_old);
     if from_old == from_new && target_new.is_none() {
@@ -272,7 +229,7 @@ fn link_limit(path: &str) -> CmdError {
 /// that carry a query, or that the parser reads differently from their bytes, whose target moves
 /// while the file does not, or the other way round. Autolinks and absolute URLs never need
 /// rewriting.
-fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Result<usize, CmdError> {
+fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolver: &Pages<'_>, plan: &Plan) -> Result<usize, CmdError> {
     let found = destinations(text, LINKS_MAX).map_err(|_| link_limit(from_old))?;
     let file_moves = from_old != from_new;
     let mut count = 0usize;
@@ -283,9 +240,9 @@ fn unrewritten(ctx: &Ctx<'_>, text: &str, from_old: &str, from_new: &str, resolv
         let Some(path) = linkpath::plain_path(&d.dest) else { continue };
         let Some(named) = linkpath::join(linkpath::folder_of(from_old), &path) else { continue };
         let target = match resolver.find(&named) {
-            Target::Ambiguous => continue,
-            Target::Page(page) => page.path.clone(),
-            Target::Unknown(path) => path,
+            Named::Ambiguous => continue,
+            Named::Item(page) => page.path.clone(),
+            Named::Unknown => named,
         };
         // A target that is not a readable file (a folder, say) is no file of the workspace: not counted.
         let broken = if plan.map(&target).is_some() { !file_moves } else { file_moves && matches!(ctx.peek(&target, 1), Ok(Some(_))) };
@@ -305,7 +262,7 @@ fn notice(path: &str, count: usize) -> Value {
     })
 }
 
-fn conflicted(path: &str) -> CmdError {
+pub(super) fn conflicted(path: &str) -> CmdError {
     CmdError::new(ErrorCode::Conflict, format!("{path} has conflict markers; a command that must rewrite its links is refused"))
         .with_detail("reason", "conflicted")
         .with_detail("path", path)
@@ -313,13 +270,13 @@ fn conflicted(path: &str) -> CmdError {
 
 /// The text with its links rewritten for a file moving from `from_old` to `from_new`; `None` when
 /// no link changes.
-fn rewrite(text: &str, from_old: &str, from_new: &str, resolver: &Resolver<'_>, plan: &Plan) -> Result<Option<String>, CmdError> {
+fn rewrite(text: &str, from_old: &str, from_new: &str, resolver: &Pages<'_>, plan: &Plan) -> Result<Option<String>, CmdError> {
     rewrite_link_destinations(text, LINKS_MAX, &mut |raw| retarget(raw, from_old, from_new, resolver, plan)).map_err(|_| link_limit(from_old))
 }
 
 /// The text of a copy made at `to` of the file at `from`, whose links by path still reach what
 /// they reached: nothing else moves. `None` when no link changes. The same rewrite as a move.
-pub(super) fn rewrite_copy(text: &str, from: &str, to: &str, resolver: &Resolver<'_>) -> Result<Option<String>, CmdError> {
+pub(super) fn rewrite_copy(text: &str, from: &str, to: &str, resolver: &Pages<'_>) -> Result<Option<String>, CmdError> {
     rewrite(text, from, to, resolver, &Plan::still())
 }
 
@@ -362,7 +319,7 @@ fn cycle(page: &Page, target: &Page) -> CmdError {
 
 /// What the pages that stay need while a move looks at their links.
 struct Stay<'a, 'b> {
-    resolver: &'a Resolver<'a>,
+    resolver: &'a Pages<'a>,
     plan: &'a Plan,
     mentions: &'a Mentions,
     ops: usize,
@@ -536,12 +493,12 @@ fn relocate(
     ops: usize,
 ) -> Result<Relocated, CmdError> {
     let moving = plan.new_page != page.path;
-    let resolver = Resolver::new(tree);
+    let resolver = resolver(tree);
     let moved: HashSet<&str> = files.iter().map(String::as_str).collect();
     let mut mentions = Mentions::new();
     for f in files.iter().filter(|_| moving) {
         let token = token_of(f);
-        let short_id = resolver.by_path.get(f.as_str()).is_some_and(|p| p.adopted.is_none()) && token.len() >= 8;
+        let short_id = resolver.at(f).is_some_and(|(_, adopted)| !adopted) && token.len() >= 8;
         mentions.add(f, short_id.then_some(token));
     }
     let mut notices: Vec<Value> = Vec::new();
@@ -551,7 +508,7 @@ fn relocate(
 
     for old in files {
         let new = if moving { plan.map(old).unwrap_or_else(|| old.clone()) } else { old.clone() };
-        let known = resolver.by_path.get(old.as_str()).copied();
+        let known = resolver.at(old).map(|(page, _)| page);
         let is_root = *old == page.path;
         // Per file: a page whose file ends in `.MD` can be renamed and keep its child folder, and a
         // file whose path stays must never be removed.
