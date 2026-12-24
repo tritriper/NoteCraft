@@ -3,6 +3,7 @@
 //! None of it is written to disk.
 
 use notecraft_model::Id;
+use notecraft_store::Actor;
 
 /// The most page versions whose block ids are remembered.
 const TABLE_MAX: usize = 512;
@@ -60,11 +61,28 @@ pub(crate) struct Coalesce {
     pub undo_len: usize,
 }
 
+/// Marks armed at a caret for the text typed next (SPEC §5.1.5): in memory only, nothing is
+/// written until the text comes. A change of the caret, another command that changes something,
+/// another client or a change of the file drops them.
+#[derive(Debug, Clone)]
+pub(crate) struct Armed {
+    pub page: Id,
+    pub block: Id,
+    pub at: usize,
+    /// The revision of the page they were armed in.
+    pub rev: String,
+    pub actor: Actor,
+    /// Each mark by the name `text.toggleMark` takes, and whether the typed text gets it (`false`:
+    /// the text around the caret has it and the typed text is to be without).
+    pub marks: Vec<(&'static str, bool)>,
+}
+
 /// The editing state a failed command must not change.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct EditState {
     pub selection: Option<Selection>,
     pub coalesce: Option<Coalesce>,
+    pub armed: Option<Armed>,
 }
 
 /// What a `text.insert` tells the session about its undo step.

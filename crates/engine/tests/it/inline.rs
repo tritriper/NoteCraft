@@ -207,13 +207,10 @@ fn at_l1_14_c_bold_inside_italic_is_the_same_after_reopening() {
 }
 
 #[test]
-fn marks_need_a_selection_and_bad_input_changes_nothing() {
+fn marks_need_a_caret_and_bad_input_changes_nothing() {
     let mut w = W::new("some text\n\n> quote\n");
     let e = w.run("text.toggleMark", json!({ "mark": "bold" })).unwrap_err();
     assert_eq!(e.code, ErrorCode::Disabled, "{e}");
-    w.select(0, 2, 2);
-    let e = w.run("text.toggleMark", json!({ "mark": "bold" })).unwrap_err();
-    assert_eq!(e.details["reason"], "no_selection", "{e}");
     w.select_text(0, "text");
     for params in [json!({ "mark": "underline" }), json!({})] {
         assert_eq!(w.run("text.toggleMark", params).unwrap_err().code, ErrorCode::InvalidParams);
@@ -274,4 +271,112 @@ fn a_reference_link_defined_elsewhere_on_the_page_is_changed_not_doubled() {
     w.select_text(0, "do");
     w.link(json!("https://e.example"));
     assert_eq!(w.body(), "read [docs](https://e.example) now\n\n[1]: https://d.example\n");
+}
+
+fn type_text(w: &mut W, text: &str) {
+    for c in text.chars() {
+        w.ok("text.insert", json!({ "text": c.to_string() }));
+    }
+}
+
+#[test]
+fn at_l1_14_d_a_mark_at_a_caret_is_armed_for_the_next_typed_text() {
+    let mut w = W::new("one  end\n");
+    w.select(0, 4, 4);
+    let before = w.body();
+    let r = w.mark("bold");
+    assert_eq!(r["armed"], true, "{r}");
+    assert!(r["rev"].is_string());
+    assert_eq!(w.body(), before, "nothing is written");
+    assert!(!w.s.can_undo() || w.s.history().iter().all(|h| h.command != "text.toggleMark"));
+    assert!(!w.s.armed_marks().is_empty());
+    type_text(&mut w, "two words");
+    assert_eq!(w.body(), "one **two words** end\n");
+    assert!(w.s.armed_marks().is_empty(), "carried once");
+}
+
+#[test]
+fn several_marks_can_be_armed_and_a_second_press_disarms_one() {
+    let mut w = W::new("x \n");
+    w.select(0, 1, 1);
+    assert_eq!(w.mark("bold")["armed"], true);
+    assert_eq!(w.mark("italic")["armed"], true);
+    assert_eq!(w.mark("strike")["armed"], true);
+    assert_eq!(w.mark("strike")["armed"], false);
+    type_text(&mut w, "y");
+    let text = w.text(0);
+    assert!(text.contains('y') && text.contains("**") && !text.contains("~~"), "{text}");
+    w.select_text(0, "y");
+    w.mark("bold");
+    w.mark("italic");
+    assert_eq!(w.text(0), "xy ", "both marks were on it");
+    // Inside marked text the same press turns the mark off for what is typed next.
+    let mut w = W::new("**ab**\n");
+    w.select(0, 4, 4);
+    assert_eq!(w.mark("bold")["armed"], true);
+    assert_eq!(w.s.armed_marks(), [("bold", false)]);
+    type_text(&mut w, "c");
+    assert_eq!(w.body(), "**ab**c\n");
+}
+
+#[test]
+fn an_armed_mark_is_dropped_by_a_caret_move_another_command_or_another_client() {
+    let plain = |drop: &dyn Fn(&mut W)| {
+        let mut w = W::new("one two\n\nlast\n");
+        w.select(0, 3, 3);
+        w.mark("bold");
+        drop(&mut w);
+        assert!(w.s.armed_marks().is_empty());
+        w.select(0, 3, 3);
+        type_text(&mut w, "Z");
+        assert!(!w.body().contains("**"), "{}", w.body());
+    };
+    // Moved away and back: still dropped, and nothing was written by arming.
+    plain(&|w| {
+        w.select(0, 1, 1);
+        w.select(0, 3, 3);
+    });
+    plain(&|w| {
+        let block = w.blocks()[1]["block"].clone();
+        w.ok("block.setText", json!({ "page": w.page, "block": block, "markdown": "changed" }));
+    });
+    plain(&|w| {
+        let other = Actor::mcp(Some("other"));
+        w.s.run("page.create", &json!({ "title": "O" }), &other).unwrap();
+    });
+    // Another client's text at the caret does not take the mark.
+    let mut w = W::new("one two\n");
+    w.select(0, 3, 3);
+    w.mark("bold");
+    w.s.run("text.insert", &json!({ "text": "Z" }), &Actor::mcp(None)).unwrap();
+    assert_eq!(w.body(), "oneZ two\n");
+    // Changed outside: the caret is no longer in the text it was armed in.
+    let mut w = W::new("one two\n");
+    w.select(0, 3, 3);
+    w.mark("bold");
+    std::fs::write(w.ws.join(&w.path), format!("{}one two three\n", w.head)).unwrap();
+    w.ok("workspace.rescan", json!({}));
+    assert!(w.s.armed_marks().is_empty());
+    // A read, and the same selection set again, keep it.
+    let mut w = W::new("one two\n");
+    w.select(0, 3, 3);
+    w.mark("bold");
+    w.ok("link.list", json!({}));
+    w.select(0, 3, 3);
+    type_text(&mut w, "Z");
+    assert_eq!(w.body(), "one**Z** two\n");
+}
+
+#[test]
+fn a_space_keeps_the_mark_armed_for_the_word_after_it() {
+    let mut w = W::new("a\n");
+    w.select(0, 1, 1);
+    w.mark("bold");
+    type_text(&mut w, " b");
+    assert_eq!(w.body(), "a **b**\n");
+    let mut w = W::new("a \n");
+    w.select(0, 1, 1);
+    w.mark("code");
+    type_text(&mut w, "b");
+    assert!(w.body().contains("`b`"), "{}", w.body());
 }

@@ -9,7 +9,7 @@
 use notecraft_md::frontmatter;
 use notecraft_md::{
     BlockKind, Changed, Document, ListItem, ListKind, MAX_LIST_DEPTH, Marks, Origin, Slot, TextBlock, TextError, TextKind, block_holds,
-    reference_definitions, render_text, rewrite_list, same_reading, set_link_in, toggle_mark_in,
+    reference_definitions, render_text, rewrite_list, runs_in, same_reading, set_link_in, toggle_mark_in,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -20,7 +20,7 @@ use std::ops::Range;
 use super::tree::FILE_MAX;
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::section::{HEADING_MAX, find, sections};
-use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
+use crate::blocks::{Armed, PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -1203,6 +1203,7 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let mut state = ctx.session().edit_state().borrow_mut();
     if state.selection != Some(sel) {
         state.coalesce = None;
+        state.armed = None;
     }
     state.selection = Some(sel);
     Ok(json!({}))
@@ -1276,6 +1277,10 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         // Nothing typed, nothing selected: no write, no step, and the typing state stays.
         return Ok(json!({ "rev": rev_of(c.open.text.as_bytes()), "changed": false }));
     }
+    // Marks armed at this caret, by this client, in this version of the page; used once.
+    let armed = ctx.session().edit_state().borrow_mut().armed.take().filter(|a| {
+        c.from == c.to && a.page == c.open.page.id && a.block == c.block && a.at == c.from && a.actor == *ctx.actor() && a.rev == rev_of(c.open.text.as_bytes())
+    });
     let ins: Vec<char> = typed.chars().collect();
     let page = c.open.page.id;
     // One undo step with the previous typing?
@@ -1327,9 +1332,67 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")?, "converted": name }));
     }
+    let mut caret_at = caret_at;
+    // The marks still to carry: white space takes none (but code), so they wait for the word.
+    let mut kept = Vec::new();
+    let mut lost = false;
+    if let Some(armed) = &armed {
+        let defs = definitions(&c);
+        let (mut text, mut from, mut to) = (c.node()?.text().unwrap_or_default().to_string(), c.from, caret_at);
+        for (name, on) in &armed.marks {
+            let Some(mark) = mark_named(name) else { continue };
+            if from >= to || has_mark(&text, &defs, from, to, mark) == *on {
+                continue;
+            }
+            match toggle_mark_in(&text, &defs, from, to, mark) {
+                Ok(Some(changed)) if block_holds(text_kind(&c.content), &changed.text, &defs) => {
+                    (text, from, to) = (changed.text, changed.from, changed.to);
+                }
+                Ok(None) => kept.push((*name, *on)),
+                _ => lost = true,
+            }
+        }
+        c.node()?.set_text(text);
+        caret_at = to;
+    }
     set_selection(ctx, page, c.block, caret_at, caret_at);
     ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: caret_at, typed_to: caret_at, converted: false });
-    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
+    let rev = stage(ctx, &mut c.open, "text")?;
+    if let Some(armed) = armed.filter(|_| !kept.is_empty()) {
+        ctx.session().edit_state().borrow_mut().armed = Some(Armed { at: caret_at, rev: rev.clone(), marks: kept, ..armed });
+    }
+    let mut out = json!({ "rev": rev });
+    if lost && let Some(o) = out.as_object_mut() {
+        let message = "Markdown cannot hold a mark here: the text was written without it";
+        o.insert("notices".to_string(), json!([{ "code": "mark_not_applied", "message": message }]));
+    }
+    Ok(out)
+}
+
+/// The mark `text.toggleMark` calls `name`.
+fn mark_named(name: &str) -> Option<Marks> {
+    Some(match name {
+        "bold" => Marks::BOLD,
+        "italic" => Marks::ITALIC,
+        "strike" => Marks::STRIKE,
+        "code" => Marks::CODE,
+        _ => return None,
+    })
+}
+
+/// Whether the characters `[from, to)` of `text` that can show `mark` all have it.
+fn has_mark(text: &str, defs: &str, from: usize, to: usize, mark: Marks) -> bool {
+    let byte = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    let (from, to) = (byte(from), byte(to));
+    runs_in(text, defs).iter().filter(|r| !r.markup && r.range.start < to && from < r.range.end).all(|r| r.marks.has(mark))
+}
+
+/// The kind a block's text is written as.
+fn text_kind(content: &Content) -> TextKind {
+    match content {
+        Content::Text(t) => t.kind,
+        _ => TextKind::Paragraph,
+    }
 }
 
 fn unchanged(ctx: &mut Ctx<'_>, c: &mut Caret) -> CmdResult {
@@ -1463,11 +1526,7 @@ fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Chan
         return unchanged(ctx, &mut c);
     }
     // The block writer must not turn a link or an image of the text into literal text.
-    let kind = match &c.content {
-        Content::Text(t) => t.kind,
-        _ => TextKind::Paragraph,
-    };
-    if !block_holds(kind, &change.text, defs) {
+    if !block_holds(text_kind(&c.content), &change.text, defs) {
         return Err(not_held());
     }
     c.node()?.set_text(change.text);
@@ -1480,17 +1539,34 @@ fn definitions(c: &Caret) -> String {
     reference_definitions(frontmatter::split_front_matter(&c.open.text).1)
 }
 
+/// Arms `mark` at the caret, or disarms it: nothing is written.
+fn arm(ctx: &mut Ctx<'_>, c: &Caret, name: &'static str, mark: Marks) -> Value {
+    let (page, rev) = (c.open.page.id, rev_of(c.open.text.as_bytes()));
+    let here = |a: &Armed| a.page == page && a.block == c.block && a.at == c.from && a.rev == rev && a.actor == *ctx.actor();
+    let mut state = ctx.session().edit_state().borrow_mut();
+    let mut marks = state.armed.take().filter(here).map_or_else(Vec::new, |a| a.marks);
+    let armed = !marks.iter().any(|(n, _)| *n == name);
+    if armed {
+        // Whether text typed here would already have the mark: the press then turns it off.
+        let typed = collect(&spliced(&c.chars, c.from, c.from, &['x']));
+        marks.push((name, !has_mark(&typed, &definitions(c), c.from, c.from + 1, mark)));
+    } else {
+        marks.retain(|(n, _)| *n != name);
+    }
+    if !marks.is_empty() {
+        state.armed = Some(Armed { page, block: c.block, at: c.from, rev: rev.clone(), actor: ctx.actor().clone(), marks });
+    }
+    json!({ "rev": rev, "armed": armed })
+}
+
 fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let mark = match p.get("mark").and_then(Value::as_str) {
-        Some("bold") => Marks::BOLD,
-        Some("italic") => Marks::ITALIC,
-        Some("strike") => Marks::STRIKE,
-        Some("code") => Marks::CODE,
-        _ => return Err(invalid("mark", "bold, italic, strike or code")),
+    let name = p.get("mark").and_then(Value::as_str).unwrap_or("");
+    let (Some(name), Some(mark)) = (["bold", "italic", "strike", "code"].into_iter().find(|n| *n == name), mark_named(name)) else {
+        return Err(invalid("mark", "bold, italic, strike or code"));
     };
     let c = caret(ctx, "text.toggleMark")?;
     if c.from == c.to {
-        return Err(CmdError::disabled("text.toggleMark", "no_selection"));
+        return Ok(arm(ctx, &c, name, mark));
     }
     let defs = definitions(&c);
     let change = toggle_mark_in(&collect(&c.chars), &defs, c.from, c.to, mark).map_err(|_| not_held())?;
