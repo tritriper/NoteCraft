@@ -55,7 +55,9 @@ impl NotecraftApp {
     /// Watches the open workspace's folder with watchers made by `factory` (the desktop window
     /// passes [`disk_watcher`]; without one nothing is watched).
     pub fn set_folder_watcher(&mut self, factory: WatcherFactory) {
-        self.watcher = FolderWatcher { factory: Some(factory), ..FolderWatcher::default() };
+        self.watcher.stop();
+        self.watcher.factory = Some(factory);
+        self.watcher.restart();
     }
 
     /// One frame of the watcher: follows the open workspace, and runs the rescan that is due.
