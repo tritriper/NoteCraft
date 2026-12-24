@@ -58,7 +58,7 @@ fn ancestor(blocks: &[Block], from: usize, depth: usize) -> Option<usize> {
         let d = blocks.get(i)?.depth;
         if d < level {
             if d <= depth {
-                return Some(i).filter(|_| d == depth);
+                return (d == depth).then_some(i);
             }
             level = d;
         }
