@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use notecraft_engine::{CmdResult, CommandSpec, Handler, ParamsSchema, Registry, Roots, Session};
+use notecraft_engine::{CmdResult, CommandInfo, CommandSpec, Handler, ParamsSchema, Registry, Roots, Session};
 use serde_json::{Map, Value, json};
 
 use crate::support::*;
@@ -352,8 +353,6 @@ struct Report {
     visited: BTreeSet<String>,
     calls: usize,
     ok: usize,
-    /// Paths changed by calls that returned Ok.
-    changed_by_ok: BTreeSet<String>,
 }
 
 fn check_outcome(id: &str, label: &str, r: &CmdResult) {
@@ -366,56 +365,35 @@ fn check_outcome(id: &str, label: &str, r: &CmdResult) {
     }
 }
 
-/// Calls every command of `registry` with every hostile value, each on a fresh session over the
-/// sample workspace.
-fn sweep(registry: &Registry, sample: &Sample) -> Report {
-    let before_all = hash_tree(&sample.project);
-    let mut report = Report::default();
-    let mut create_n = 0usize;
-    for info in registry.list() {
-        let id = info.id;
-        report.visited.insert(id.to_string());
-        if SKIPPED.contains(&id) {
-            continue;
+/// Calls every command of `registry` with every hostile value, each on a fresh session. Each command
+/// has a sample workspace of its own, so what one creates does not slow the next ones down, and the
+/// commands are shared out among a few threads.
+fn sweep(registry: &Registry) -> Report {
+    let commands = registry.list();
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(2, 8);
+    let mut report = std::thread::scope(|scope| {
+        let work = || {
+            let mut mine = Report::default();
+            while let Some(info) = commands.get(next.fetch_add(1, Ordering::Relaxed)) {
+                sweep_command(registry, info, &mut mine);
+            }
+            mine
+        };
+        let running: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let mut all = Report::default();
+        for r in running {
+            let mine = r.join().expect("a command failed the sweep, see above");
+            all.visited.extend(mine.visited);
+            all.calls += mine.calls;
+            all.ok += mine.ok;
         }
-        let path_base = if id.starts_with("workspace.") { sample.project.to_string_lossy().into_owned() } else { "pages/a.md".to_string() };
-        for (label, mut params) in cases(&info.params, &path_base) {
-            // `workspace.create` needs an empty folder to be able to succeed.
-            if id == "workspace.create" && params.get("path").and_then(Value::as_str) == Some(path_base.as_str()) {
-                create_n += 1;
-                let fresh = sample.root.join(format!("created-{create_n}"));
-                let _ = std::fs::create_dir_all(&fresh);
-                if let Some(o) = params.as_object_mut() {
-                    o.insert("path".into(), json!(fresh.to_string_lossy()));
-                }
-            }
-            let mut s = fresh_session(registry, sample);
-            let before = hash_tree(&sample.project);
-            let Ok(r) = catch_unwind(AssertUnwindSafe(|| s.run(id, &params, &notecraft_engine::Actor::app()))) else {
-                panic!("{id} panicked on {label}")
-            };
-            check_outcome(id, &label, &r);
-            // The session still answers.
-            let Ok(again) = catch_unwind(AssertUnwindSafe(|| s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app()))) else {
-                panic!("{id} {label}: the session panicked afterwards")
-            };
-            check_outcome("workspace.info", "after a hostile call", &again);
-            report.calls += 1;
-            if r.is_ok() {
-                report.ok += 1;
-            }
-            let diff = changed(&before, &hash_tree(&sample.project));
-            if !diff.is_empty() {
-                assert!(r.is_ok(), "{id} {label}: failed but changed {diff:?}");
-                assert!(info.mutates, "{id} {label}: a read-only command changed {diff:?}");
-                report.changed_by_ok.extend(diff);
-            }
-            drop(s);
-            dispose(params);
-        }
-    }
+        all
+    });
     // Unknown and malformed command ids.
-    let mut s = fresh_session(registry, sample);
+    let sample = sample();
+    let before = hash_tree(&sample.project);
+    let mut s = fresh_session(registry, &sample);
     let mut ids: Vec<String> = ["", ".", "a", "a.", ".b", "edit", "edit.", "edit.Undo", "ui.nothing", "x.y", "edit.undo\0", "edit.undo ", "é.é"]
         .iter()
         .map(|s| s.to_string())
@@ -429,18 +407,66 @@ fn sweep(registry: &Registry, sample: &Sample) -> Report {
         check_outcome("<id>", "hostile command id", &r);
         report.calls += 1;
     }
-    // The sweep as a whole changed nothing but what Ok calls changed.
-    let diff = changed(&before_all, &hash_tree(&sample.project));
-    assert!(diff.is_subset(&report.changed_by_ok), "unexplained changes: {:?}", diff.difference(&report.changed_by_ok).collect::<Vec<_>>());
+    assert_eq!(changed(&before, &hash_tree(&sample.project)), BTreeSet::new(), "a hostile command id changed files");
     report
+}
+
+fn sweep_command(registry: &Registry, info: &CommandInfo, report: &mut Report) {
+    let id = info.id;
+    report.visited.insert(id.to_string());
+    if SKIPPED.contains(&id) {
+        return;
+    }
+    let sample = sample();
+    let before_all = hash_tree(&sample.project);
+    // Paths changed by calls that returned Ok.
+    let mut changed_by_ok: BTreeSet<String> = BTreeSet::new();
+    let mut create_n = 0usize;
+    let path_base = if id.starts_with("workspace.") { sample.project.to_string_lossy().into_owned() } else { "pages/a.md".to_string() };
+    for (label, mut params) in cases(&info.params, &path_base) {
+        // `workspace.create` needs an empty folder to be able to succeed.
+        if id == "workspace.create" && params.get("path").and_then(Value::as_str) == Some(path_base.as_str()) {
+            create_n += 1;
+            let fresh = sample.root.join(format!("created-{create_n}"));
+            let _ = std::fs::create_dir_all(&fresh);
+            if let Some(o) = params.as_object_mut() {
+                o.insert("path".into(), json!(fresh.to_string_lossy()));
+            }
+        }
+        let mut s = fresh_session(registry, &sample);
+        let before = hash_tree(&sample.project);
+        let Ok(r) = catch_unwind(AssertUnwindSafe(|| s.run(id, &params, &notecraft_engine::Actor::app()))) else {
+            panic!("{id} panicked on {label}")
+        };
+        check_outcome(id, &label, &r);
+        // The session still answers.
+        let Ok(again) = catch_unwind(AssertUnwindSafe(|| s.run("workspace.info", &json!({}), &notecraft_engine::Actor::app()))) else {
+            panic!("{id} {label}: the session panicked afterwards")
+        };
+        check_outcome("workspace.info", "after a hostile call", &again);
+        report.calls += 1;
+        if r.is_ok() {
+            report.ok += 1;
+        }
+        let diff = changed(&before, &hash_tree(&sample.project));
+        if !diff.is_empty() {
+            assert!(r.is_ok(), "{id} {label}: failed but changed {diff:?}");
+            assert!(info.mutates, "{id} {label}: a read-only command changed {diff:?}");
+            changed_by_ok.extend(diff);
+        }
+        drop(s);
+        dispose(params);
+    }
+    // The command as a whole changed nothing but what its Ok calls changed.
+    let diff = changed(&before_all, &hash_tree(&sample.project));
+    assert!(diff.is_subset(&changed_by_ok), "{id}: unexplained changes: {:?}", diff.difference(&changed_by_ok).collect::<Vec<_>>());
 }
 
 // AT-L0-08-a and AT-L0-08-b
 #[test]
 fn at_l0_08_a_b_every_command_survives_every_hostile_value_and_files_only_change_by_ok_calls() {
-    let sample = sample();
     let registry = registry();
-    let report = sweep(&registry, &sample);
+    let report = sweep(&registry);
     for info in registry.list() {
         assert!(report.visited.contains(info.id), "{} was not visited", info.id);
     }
@@ -459,7 +485,6 @@ fn dummy_run(_: &mut notecraft_engine::Ctx<'_>, _: &Map<String, Value>) -> CmdRe
 // AT-L0-08-c
 #[test]
 fn at_l0_08_c_a_newly_registered_command_is_swept_without_changing_the_sweep() {
-    let sample = sample();
     let mut registry = registry();
     registry
         .register(CommandSpec {
@@ -473,7 +498,7 @@ fn at_l0_08_c_a_newly_registered_command_is_swept_without_changing_the_sweep() {
             run: Handler::Apply(dummy_run),
         })
         .unwrap();
-    let report = sweep(&registry, &sample);
+    let report = sweep(&registry);
     assert!(report.visited.contains("zzdummy.added"));
     assert_eq!(report.visited.len(), registry.list().len());
 }
