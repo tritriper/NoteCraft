@@ -2,7 +2,7 @@
 //! a list" and §8): an item that did not change keeps its bytes, a changed one keeps its marker, a
 //! new one takes the marker and the blank lines of its neighbours; numbered items are renumbered.
 
-use crate::list::{content_start, found, item_source, read_list, render_list};
+use crate::list::{content_start, found, item_source, push_indented, read_list, render_list};
 use crate::{BlockKind, Document, ListItem, ListKind, MAX_LIST_DEPTH, TextError};
 
 /// An item of a new list, with the item it was read from: (which source, which item of it).
@@ -74,6 +74,15 @@ fn written_items(src: &str) -> Option<Vec<Written>> {
         let rest = chunk.get(own_end..)?;
         let gap = rest.strip_prefix('\n').unwrap_or(rest);
         let indent = blanks(own);
+        if item.kind == ListKind::Block {
+            let column = width(0, indent);
+            let depth = usize::from(item.depth);
+            columns.truncate(depth);
+            let parent_column = columns.last().copied().unwrap_or(0);
+            let (indent_len, own, gap) = (indent.len(), own.to_string(), gap.to_string());
+            out.push(Written { item, own, gap, column, parent_column, indent_len, marker_len: 0, symbol: '-', spaces: 0 });
+            continue;
+        }
         let marker = own.get(indent.len()..)?;
         let digits = marker.len() - marker.trim_start_matches(|c: char| c.is_ascii_digit()).len();
         let symbol = marker.get(digits..)?.chars().next()?;
@@ -107,8 +116,27 @@ impl Sources {
     fn gap_after(&self, origin: Origin) -> Option<&str> {
         let (s, i) = origin?;
         let list = self.0.get(s)?.as_ref()?;
-        list.get(i + 1)?;
+        // The blank lines around a child block say nothing about the spacing of the items.
+        let block = |w: &Written| w.item.kind == ListKind::Block;
+        if block(list.get(i + 1)?) || block(list.get(i)?) {
+            return None;
+        }
         Some(&list.get(i)?.gap)
+    }
+
+    /// The blank lines to put between new items `at` and `at + 1` when one is a child block:
+    /// those there were when the two followed each other, else one before a block.
+    fn block_gap(&self, items: &[(ListItem, Origin)], at: usize) -> Option<&str> {
+        let next = items.get(at + 1)?;
+        let block = |x: &(ListItem, Origin)| x.0.kind == ListKind::Block;
+        if !block(next) && !items.get(at).is_some_and(block) {
+            return None;
+        }
+        let adjacent = items.get(at).and_then(|x| x.1).zip(next.1).filter(|((a, i), (b, j))| a == b && i + 1 == *j);
+        if let Some(((s, i), _)) = adjacent {
+            return Some(&self.0.get(s)?.as_ref()?.get(i)?.gap);
+        }
+        Some(if block(next) { "\n" } else { "" })
     }
 
     /// The blank lines to put between new items `at` and `at + 1`: those the sources had there,
@@ -128,7 +156,7 @@ impl Sources {
     fn model(&self, items: &[(ListItem, Origin)], at: usize) -> Option<&Written> {
         let (item, _) = items.get(at)?;
         let numbered = item.kind == ListKind::Numbered;
-        let fits = |x: &(ListItem, Origin)| self.get(x.1).filter(|w| w.numbered() == numbered);
+        let fits = |x: &(ListItem, Origin)| self.get(x.1).filter(|w| w.numbered() == numbered && w.item.kind != ListKind::Block);
         let sibling = |x: &&(ListItem, Origin)| x.0.depth >= item.depth;
         let same = |x: &(ListItem, Origin)| if x.0.depth == item.depth { fits(x) } else { None };
         items
@@ -136,7 +164,7 @@ impl Sources {
             .and_then(|b| b.iter().rev().take_while(sibling).find_map(same))
             .or_else(|| items.get(at + 1..).and_then(|a| a.iter().take_while(sibling).find_map(same)))
             .or_else(|| items.iter().find_map(fits))
-            .or_else(|| self.0.iter().flatten().flatten().find(|w| w.numbered() == numbered))
+            .or_else(|| self.0.iter().flatten().flatten().find(|w| w.numbered() == numbered && w.item.kind != ListKind::Block))
     }
 }
 
@@ -214,6 +242,28 @@ fn patched(sources: &Sources, items: &[(ListItem, Origin)], empty: &str) -> Resu
         if depth > columns.len() || item.depth >= MAX_LIST_DEPTH {
             return Err(TextError::Unrepresentable);
         }
+        if item.kind == ListKind::Block {
+            columns.truncate(depth);
+            numbers.truncate(depth);
+            let column = *columns.last().ok_or(TextError::Unrepresentable)?;
+            let old = sources.get(*origin).filter(|w| w.item.kind == ListKind::Block);
+            if at > 0 {
+                out.push('\n');
+                out.push_str(sources.block_gap(items, at - 1).unwrap_or("\n"));
+            }
+            match old.filter(|w| w.item.text == item.text) {
+                Some(w) => {
+                    let lines: Vec<String> = w.own.split('\n').map(|l| shifted(l, w.column, column)).collect();
+                    out.push_str(&lines.join("\n"));
+                }
+                None => {
+                    let mut own = String::new();
+                    push_indented(&mut own, &item.text, column);
+                    out.push_str(own.get(1..).unwrap_or(""));
+                }
+            }
+            continue;
+        }
         let sibling = columns.get(depth).copied();
         columns.truncate(depth);
         numbers.resize(depth + 1, 0);
@@ -240,7 +290,7 @@ fn patched(sources: &Sources, items: &[(ListItem, Origin)], empty: &str) -> Resu
         };
         if at > 0 {
             out.push('\n');
-            out.push_str(sources.gap(items, at - 1));
+            out.push_str(sources.block_gap(items, at - 1).unwrap_or_else(|| sources.gap(items, at - 1)));
         }
         out.push_str(&own);
         columns.push(column + marker.len() + spaces);

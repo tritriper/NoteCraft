@@ -87,8 +87,6 @@ fn item_text_that_would_read_as_something_else_is_escaped_and_reads_back() {
 #[test]
 fn forms_the_model_cannot_hold_stay_raw() {
     for source in [
-        "- a\n\n  second paragraph\n",
-        "- a\n\n      code\n",
         "- ```\n  code\n  ```\n",
         "- > quote\n",
         "- # heading\n",

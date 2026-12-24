@@ -9,6 +9,7 @@
 //! US-L1-04); blocks can be inserted, removed and rearranged.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod container;
 pub mod frontmatter;
 mod headings;
 mod inline;
@@ -17,6 +18,7 @@ mod list;
 mod patch;
 mod text;
 
+pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
 pub use headings::{Heading, headings, marks};
 pub use inline::{
     Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, links_in as inline_links, pieces,
@@ -185,6 +187,63 @@ fn list_span(body: &str, span: Range<usize>, floor: usize) -> Range<usize> {
     start..end
 }
 
+/// Joins the blocks from a `<details>` with its summary to the matching `</details>` into one
+/// toggle block (the parser ends an HTML block at the first blank line). Only the outermost pair
+/// of nested ones is joined; a `<details>` written any other way joins nothing.
+fn with_toggles(source: &str, parsed: Vec<Block>) -> Vec<Block> {
+    // Each open tag: the block that starts a joinable toggle, else none.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, block) in parsed.iter().enumerate() {
+        if !matches!(block.kind, BlockKind::Html | BlockKind::Toggle) {
+            continue;
+        }
+        let text = source.get(block.span.clone()).unwrap_or("").trim_end();
+        let mut lines = text.lines();
+        let strict = lines.next() == Some("<details>")
+            && lines.next().is_some_and(|l| l.starts_with("<summary>") && l.ends_with("</summary>"))
+            && lines.next().is_none();
+        if strict {
+            open.push(Some(i));
+        } else if text == "</details>" {
+            if let Some(Some(first)) = open.pop() {
+                while pairs.last().is_some_and(|p| p.0 >= first) {
+                    pairs.pop();
+                }
+                pairs.push((first, i));
+            }
+        } else if !text.starts_with("<!--") {
+            let lower = text.to_ascii_lowercase();
+            let opens = lower.matches("<details").count();
+            let closes = lower.matches("</details").count();
+            open.extend(std::iter::repeat_n(None, opens.saturating_sub(closes)));
+            open.truncate(open.len().saturating_sub(closes.saturating_sub(opens)));
+        }
+    }
+    let mut pairs = pairs.into_iter().peekable();
+    let mut out: Vec<Block> = Vec::with_capacity(parsed.len());
+    let mut until = None;
+    for (i, block) in parsed.into_iter().enumerate() {
+        if let Some(last) = until {
+            if let Some(joined) = out.last_mut() {
+                joined.span.end = block.span.end;
+            }
+            if i == last {
+                until = None;
+            }
+            continue;
+        }
+        match pairs.next_if(|p| p.0 == i) {
+            Some((_, last)) => {
+                until = Some(last);
+                out.push(Block { kind: BlockKind::Toggle, span: block.span });
+            }
+            None => out.push(block),
+        }
+    }
+    out
+}
+
 /// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
 fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
     let mut out = Vec::with_capacity(parsed.len());
@@ -262,6 +321,18 @@ impl Document {
         // A byte order mark is not part of any block; the parser must not see it, or it would
         // not recognise a front matter after it.
         let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+        Self::read(source, bom, options())
+    }
+
+    /// As [`Document::parse`], for the Markdown inside a container: it has no front matter and no
+    /// byte order mark, so a `---` there is a divider or a heading mark.
+    pub fn parse_fragment(source: &str) -> Self {
+        let mut options = options();
+        options.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+        Self::read(source, 0, options)
+    }
+
+    fn read(source: &str, bom: usize, options: Options) -> Self {
         let body = source.get(bom..).unwrap_or("");
         let mut parsed: Vec<Block> = Vec::new();
         let mut depth = 0usize;
@@ -276,7 +347,7 @@ impl Document {
                 parsed.push(Block { kind, span: start + bom..end + bom });
             }
         };
-        for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
+        for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
             match event {
                 Event::Start(tag) => {
                     if depth == 0 {
@@ -290,6 +361,7 @@ impl Document {
                 _ => {}
             }
         }
+        let parsed = with_toggles(source, parsed);
         let blocks = with_raw_gaps(source, bom, parsed);
         let items = blocks.iter().enumerate().map(|(i, b)| Item { orig: Some(i), kind: b.kind, edit: None }).collect();
         Self { source: source.to_owned(), blocks, items, dirty: false }
