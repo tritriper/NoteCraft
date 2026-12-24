@@ -167,13 +167,30 @@ fn hostile_texts_give_ordered_spans_on_character_borders() {
 #[test]
 fn a_mebibyte_on_one_line_is_read_in_one_pass() {
     // Each of these would take minutes if a failed search were started again at each position.
-    let bits = ["a ", "\"", "/*", "= /[", "(/[", "`", "` `` ", "r#", "<<E ", "<a b='", "<", "'", "\\", "é", "k: ", "<script></"];
-    for (n, bit) in bits.iter().enumerate() {
-        let code = bit.repeat((1 << 20) / bit.len());
-        // Each text in a few languages, so that each language meets several.
-        for language in LANGUAGES.iter().skip(n % 3).step_by(3) {
-            sound(language, &code);
-        }
+    // Each text in the language whose search it would start again.
+    let texts = [
+        ("rust", "a "),
+        ("rust", "r#"),
+        ("rust", "/*"),
+        ("rust", "'"),
+        ("js", "= /["),
+        ("js", "(/["),
+        ("md", "`"),
+        ("md", "` `` "),
+        ("sh", "<<E "),
+        ("sh", "\""),
+        ("html", "<a b='"),
+        ("html", "<"),
+        ("html", "<script></"),
+        ("yaml", "k: "),
+        ("toml", "\\"),
+        ("cpp", "R\""),
+        ("css", "a{b:"),
+        ("json", "\"a\""),
+        ("sql", "é"),
+    ];
+    for (language, bit) in texts {
+        sound(language, &bit.repeat((1 << 20) / bit.len()));
     }
 }
 

@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 38 of 143.
+Covered: 39 of 144.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,7 +31,7 @@ Covered: 38 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (32 of 48 covered)
+## L1 — Pages (33 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
@@ -46,7 +46,7 @@ Covered: 38 of 143.
 - [x] F-BL-04 — To-dos (P)
 - [x] F-BL-05 — Quote (P)
 - [x] F-BL-06 — Callout (kind and optional emoji) (P)
-- [ ] F-BL-07 — Code block with language and highlighting (P) — not yet: a code block takes a language, but it is shown as plain text: there is no highlighter yet
+- [x] F-BL-07 — Code block with language and highlighting (P)
 - [x] F-BL-08 — Divider (P)
 - [x] F-BL-09 — Toggle (collapsible block with children) (P)
 - [ ] F-BL-10 — Image (copied into the workspace) (P)
@@ -140,8 +140,9 @@ Covered: 38 of 143.
 - [ ] F-IO-07 — Export to HTML (P)
 - [ ] F-IO-08 — Export to PDF (P)
 
-## L5 — Backlog (0 of 28 covered)
+## L5 — Backlog (0 of 29 covered)
 
+- [ ] F-BL-23 — Toggle headings (P) — not yet: toggle headings are US-L5-31; until then they are kept and shown as source
 - [ ] F-GT-12 — Integrity check after a merge — V2 (all)
 - [ ] F-GT-13 — Conflict inbox and in-app resolution — V2 (all)
 - [ ] F-TK-03 — Link a task to a project item — backlog (T)
