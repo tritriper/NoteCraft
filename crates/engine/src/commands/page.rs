@@ -1,5 +1,5 @@
-//! `page.create`, `page.rename`, `page.trash`, `page.restore`, `page.delete` and
-//! `page.emptyTrash` (commands.md §3, ADR 0014). Each reads the page tree, stages file changes
+//! `page.create`, `page.rename`, `page.setMarkdown`, `page.trash`, `page.restore`, `page.delete`
+//! and `page.emptyTrash` (commands.md §3, ADR 0014). Each reads the page tree, stages file changes
 //! and returns; the session commits them as one transaction and one undo step.
 
 use std::collections::HashSet;
@@ -44,6 +44,16 @@ static RENAME_FIELDS: [Field; 3] = [
         required: false,
         description: "refuse when the page changed since this revision",
     },
+];
+static SET_MARKDOWN_FIELDS: [Field; 3] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field {
+        name: "text",
+        kind: Kind::Text { max_bytes: MARKDOWN_MAX },
+        required: true,
+        description: "the whole file, front matter and body (at most 10 MiB)",
+    },
+    Field { name: "expectedRev", kind: Kind::String { max_len: 64 }, required: true, description: "the revision of the file the text was made from" },
 ];
 static PAGE_FIELD: [Field; 1] = [Field { name: "page", kind: Kind::Id, required: true, description: "the page" }];
 static DELETE_FIELDS: [Field; 2] = [
@@ -128,17 +138,23 @@ pub(super) fn unsupported_order() -> CmdError {
 /// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
 /// front matter that is not oversized.
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
+    let (text, bytes) = read_source(ctx, page)?;
+    if frontmatter::has_conflict_markers(&text) {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
+            .with_detail("reason", "conflicted")
+            .with_detail("path", page.path.as_str()));
+    }
+    Ok((text, bytes))
+}
+
+/// The whole file of a page, conflict markers included.
+pub(super) fn read_source(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
     let bytes = ctx.read(&page.path)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
         CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
             .with_detail("path", page.path.as_str())
             .with_detail("reason", "utf8")
     })?;
-    if frontmatter::has_conflict_markers(&text) {
-        return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
-            .with_detail("reason", "conflicted")
-            .with_detail("path", page.path.as_str()));
-    }
     Ok((text, bytes))
 }
 
@@ -288,6 +304,85 @@ fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "page": id.to_string(), "rev": rev, "updatedMentions": [] }))
 }
 
+fn invalid_text(line: usize, what: &str) -> CmdError {
+    CmdError::invalid(Some("text"), format!("text, line {line}: {what}; nothing was written")).with_detail("line", line as u64)
+}
+
+/// The line of the first conflict marker.
+fn marker_line(text: &str) -> usize {
+    text.lines().position(|l| l.starts_with("<<<<<<<")).map_or(1, |i| i + 1)
+}
+
+/// Checks the front matter of `text`, a new content of `page`, and returns how the page stands
+/// with it: `None` when the text carries its id, else what the first write has to add
+/// (file-format §4.1). A page that has an id of its own keeps it.
+fn check_front_matter(tree: &Tree, page: &Page, text: &str) -> Result<(Id, Option<Adopted>), CmdError> {
+    let own = page.adopted.is_none();
+    let id_missing = || invalid_text(1, "the front matter must keep the id of this page");
+    match frontmatter::fence_state(text) {
+        frontmatter::FenceState::Absent if own => return Err(id_missing()),
+        frontmatter::FenceState::Absent => return Ok((page.id, Some(Adopted::NoFrontMatter))),
+        frontmatter::FenceState::TooLarge => return Err(invalid_text(1, "the front matter is over 64 KiB or 1,000 keys")),
+        frontmatter::FenceState::Unreadable => return Err(invalid_text(frontmatter::error_line(text), "the front matter cannot be read")),
+        frontmatter::FenceState::Closed => {}
+    }
+    let Some(line) = frontmatter::key_line(text, "id") else {
+        return if own { Err(id_missing()) } else { Ok((page.id, Some(Adopted::NoId))) };
+    };
+    // The whole entry, read as the scan reads it: more than a scalar there is no id.
+    let entries = frontmatter::read_entries(text).ok().unwrap_or_default();
+    let given = entries.iter().find(|e| e.key == "id").and_then(|e| match &e.value {
+        frontmatter::Value::Scalar(s) => Id::parse(s).ok(),
+        _ => None,
+    });
+    let Some(given) = given else { return Err(invalid_text(line, "the id is not an id")) };
+    if given == page.id {
+        return Ok((given, None));
+    }
+    // While a front matter cannot be read the page goes by an id derived from its path, so the
+    // id the repaired file holds is its own, unless another page has it.
+    if page.unreadable().is_some() && tree.find(given).is_empty() {
+        return Ok((given, None));
+    }
+    Err(invalid_text(line, "the id is not the id of this page"))
+}
+
+/// `page.setMarkdown`: the whole file is replaced (commands.md §3). Writing a file that holds
+/// conflict markers arrives with US-L1-13.
+fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let given = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (old, bytes) = read_text(ctx, page)?;
+    let current = rev_of(&bytes);
+    let want = p.get("expectedRev").and_then(Value::as_str).unwrap_or("");
+    if want != current {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since revision {want}; nothing was written", page.path))
+            .with_detail("currentRev", current)
+            .with_detail("path", page.path.as_str()));
+    }
+    let new = p.get("text").and_then(Value::as_str).unwrap_or("");
+    if new == old {
+        return Ok(json!({ "page": id.to_string(), "rev": current, "conflicted": false }));
+    }
+    if frontmatter::has_conflict_markers(new) {
+        return Err(CmdError::new(ErrorCode::Unsupported, "a text with conflict markers cannot be saved yet; nothing was written")
+            .with_detail("reason", "conflicted")
+            .with_detail("line", marker_line(new) as u64));
+    }
+    let (new_id, adopted) = check_front_matter(&tree, page, new)?;
+    let text = match adopted {
+        None => new.to_string(),
+        Some(kind) => {
+            let target = Page { adopted: Some(kind), ..page.clone() };
+            keyed_text(ctx, &target, new, "id", Some(&new_id.to_string()))?
+        }
+    };
+    ctx.write(&page.path, text.as_bytes());
+    Ok(json!({ "page": new_id.to_string(), "rev": rev_of(text.as_bytes()), "conflicted": false }))
+}
+
 fn trash(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
@@ -419,7 +514,7 @@ fn empty_trash(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "deleted": deleted }))
 }
 
-pub(crate) fn specs() -> [CommandSpec; 6] {
+pub(crate) fn specs() -> [CommandSpec; 7] {
     let spec = |id, label, location, params, run| CommandSpec { id, label, location, shortcut: None, params, mutates: true, enabled, run };
     [
         CommandSpec {
@@ -427,6 +522,7 @@ pub(crate) fn specs() -> [CommandSpec; 6] {
             ..spec("page.create", "New page", "Page › New page", ParamsSchema(&CREATE_FIELDS), Handler::Apply(create))
         },
         spec("page.rename", "Rename page", "Page › Rename", ParamsSchema(&RENAME_FIELDS), Handler::Apply(rename)),
+        spec("page.setMarkdown", "Set page Markdown", "Page › Source", ParamsSchema(&SET_MARKDOWN_FIELDS), Handler::Apply(set_markdown)),
         spec("page.trash", "Move page to trash", "Page › Move to trash", ParamsSchema(&PAGE_FIELD), Handler::Apply(trash)),
         spec("page.restore", "Restore page", "Trash › Restore", ParamsSchema(&PAGE_FIELD), Handler::Apply(restore)),
         spec("page.delete", "Delete page permanently", "Trash › Delete permanently", ParamsSchema(&DELETE_FIELDS), Handler::Apply(delete)),

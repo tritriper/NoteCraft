@@ -11,9 +11,10 @@ use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR};
+use crate::commands::{UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::shortcut;
+use crate::source;
 use crate::tree::{Key as TreeKey, Row, Step};
 
 /// Where the regions of the last frame stand, for tests and automation.
@@ -115,9 +116,11 @@ impl NotecraftApp {
         }
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
+        // While the source text has focus, keys such as Enter or `Mod+Z` are the editor's.
+        let typing = ui.ctx().memory(|m| m.focused()) == Some(source::editor_id());
         for (id, mods, key, params) in bound {
             // The text commands' keys (Enter) belong to the focused block, not to the window.
-            if id.starts_with("text.") {
+            if id.starts_with("text.") || (typing && !id.starts_with("ui.")) {
                 continue;
             }
             let ready = self
@@ -360,6 +363,11 @@ impl NotecraftApp {
 
     fn page_ui(&mut self, ui: &mut Ui) {
         let m = self.metrics;
+        // The one switch between the block view and source mode (`source.rs`).
+        if self.source.is_some() {
+            self.source_ui(ui);
+            return;
+        }
         let Some(title) = self.page.as_ref().map(|p| shown(&p.title)) else {
             ui.label(tr("Select a page in the sidebar to read it."));
             return;
@@ -385,6 +393,7 @@ impl NotecraftApp {
         if self.workspace.as_ref().is_some_and(|w| w.read_only) {
             ui.label(tr("This workspace is read-only: the page cannot be edited."));
         }
+        let source = ui.button(tr("Source")).clicked();
         ui.add_space(m.gap);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.page.as_ref().map(|p| &p.body) {
             Some(Body::Missing(why)) => {
@@ -392,6 +401,9 @@ impl NotecraftApp {
             }
             _ => self.blocks_ui(ui, focus),
         });
+        if source {
+            let _ = self.run_command(UI_SOURCE_MODE, &json!({ "on": true }));
+        }
     }
 
     fn trash_ui(&mut self, ui: &mut Ui) {
@@ -509,7 +521,8 @@ impl NotecraftApp {
         let pages = self.tree.len();
         st.label(if pages == 1 { tr("1 page").to_owned() } else { format!("{pages} {}", tr("pages")) });
         st.label(if self.notices == 1 { tr("1 notice").to_owned() } else { format!("{} {}", self.notices, tr("notices")) });
-        st.label(if read_only { tr("Read-only workspace") } else { tr("Saved") });
+        let saved = if self.source_dirty() { tr("Not saved") } else { tr("Saved") };
+        st.label(if read_only { tr("Read-only workspace") } else { saved });
         if !self.status.is_empty() {
             let said = st.label(&self.status);
             // A change of the message is announced without moving focus.
@@ -740,6 +753,7 @@ impl NotecraftApp {
     fn focus_pass(&mut self, ctx: &egui::Context) {
         let id_of = |f: Focus, app: &NotecraftApp| match f {
             Focus::Tree => app.tree.cursor.as_deref().map(row_id),
+            Focus::Page if app.source.is_some() => Some(source::editor_id()),
             Focus::Page => Some(app.caret_widget().unwrap_or_else(page_id)),
             Focus::Status => Some(status_id()),
             Focus::Palette => Some(palette_input_id()),

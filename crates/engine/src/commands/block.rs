@@ -11,7 +11,7 @@ use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
 
-use super::page::{invalid, keyed_text, read_text, required_id, rev_of, unreadable};
+use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -25,7 +25,12 @@ const MARKDOWN_MAX: usize = 1 << 20;
 
 static PAGE_GET_FIELDS: [Field; 2] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
-    Field { name: "format", kind: Kind::Enum(&["markdown", "blocks"]), required: false, description: "markdown (default) or blocks" },
+    Field {
+        name: "format",
+        kind: Kind::Enum(&["markdown", "blocks", "source"]),
+        required: false,
+        description: "markdown (default: the body), blocks, or source (the whole file, as markdown)",
+    },
 ];
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
@@ -268,27 +273,34 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let id = tree.resolve(&r, "page")?;
     let page = locate(&tree, id, false)?;
     let parent = page.parent.and_then(|i| tree.pages.get(i)).map(|q| q.id.to_string());
-    let open = open_page(ctx, page, false)?;
     let mut out = json!({
-        "page": open.page.id.to_string(),
-        "title": open.page.meta.title,
+        "page": page.id.to_string(),
+        "title": page.meta.title,
         "parent": parent,
-        "order": open.page.meta.order,
-        "icon": open.page.meta.icon,
-        "created": open.page.meta.created,
-        "trashed": tree.is_hidden(&open.page),
-        "path": open.page.path,
-        "rev": rev_of(open.text.as_bytes()),
+        "order": page.meta.order,
+        "icon": page.meta.icon,
+        "created": page.meta.created,
+        "trashed": tree.is_hidden(&page),
+        "path": page.path,
     });
-    let blocks = p.get("format").and_then(Value::as_str) == Some("blocks");
-    if let Some(o) = out.as_object_mut() {
-        if blocks {
+    let format = p.get("format").and_then(Value::as_str);
+    let (rev, key, content) = if format == Some("source") {
+        // The file as it is, conflicted or unreadable included: nothing is parsed.
+        let (text, bytes) = read_source(ctx, &page)?;
+        (rev_of(&bytes), "markdown", json!(text))
+    } else {
+        let open = open_page(ctx, page, false)?;
+        let rev = rev_of(open.text.as_bytes());
+        if format == Some("blocks") {
             let list: Vec<Value> = (0..open.ids.len()).map(|i| block_json(&open, i)).collect();
-            o.insert("blocks".to_string(), Value::Array(list));
+            (rev, "blocks", Value::Array(list))
         } else {
-            let body = frontmatter::split_front_matter(&open.text).1;
-            o.insert("markdown".to_string(), json!(body));
+            (rev, "markdown", json!(frontmatter::split_front_matter(&open.text).1))
         }
+    };
+    if let Some(o) = out.as_object_mut() {
+        o.insert("rev".to_string(), json!(rev));
+        o.insert(key.to_string(), content);
     }
     Ok(out)
 }
