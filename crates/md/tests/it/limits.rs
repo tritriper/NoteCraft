@@ -2,7 +2,7 @@
 //! limit and just past it.
 
 use notecraft_md::frontmatter::{self, FenceState, FrontMatterError, MAX_BYTES, MAX_KEYS, MAX_LIST, Value};
-use notecraft_md::{Document, MAX_LINE_BYTES, TextError, TextKind, render_text};
+use notecraft_md::{Code, Document, MAX_LINE_BYTES, TextError, TextKind, Wrap, read_code, read_container, render_text, write_code, write_container};
 
 /// A page whose closing fence starts `at` bytes into the file.
 fn front_matter(at: usize) -> String {
@@ -65,6 +65,19 @@ fn a_line_over_1_mib_is_kept_as_raw_text() {
     let item = |n: usize| format!("- {}\n", line(n));
     assert!(Document::parse(&item(MAX_LINE_BYTES - 2)).list_items(0).is_some());
     assert!(Document::parse(&item(MAX_LINE_BYTES - 1)).list_items(0).is_none());
+}
+
+#[test]
+fn quotes_toggles_and_code_with_a_line_over_1_mib_are_raw_text_and_none_is_written() {
+    let long = "a".repeat(MAX_LINE_BYTES + 1);
+    assert!(read_container(&format!("> {long}")).is_none());
+    assert!(read_container(&format!("<details>\n<summary>t</summary>\n\n{long}\n\n</details>")).is_none());
+    assert!(read_code(&format!("```\n{long}\n```")).is_none());
+    assert_eq!(write_code(&Code { language: String::new(), code: long.clone() }, None), Err(TextError::LineTooLong));
+    assert_eq!(write_container(&Wrap::Quote, &long, None), Err(TextError::LineTooLong));
+    let fits = "a".repeat(MAX_LINE_BYTES - 2);
+    assert!(read_container(&format!("> {fits}")).is_some());
+    assert!(read_code(&format!("```\n{fits}\n```")).is_some());
 }
 
 #[test]

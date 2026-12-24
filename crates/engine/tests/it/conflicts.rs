@@ -200,6 +200,7 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
         "block.outdent" => vec![block(4, json!({}))],
         "block.insert" => vec![json!({ "page": C, "type": "paragraph", "markdown": "x" })],
         "block.setChecked" => vec![block(2, json!({ "checked": true }))],
+        "block.setProps" => vec![block(0, json!({ "props": { "level": 3 } }))],
         "block.setText" => vec![block(1, json!({ "markdown": "x" }))],
         "block.turnInto" => vec![block(1, json!({ "type": "heading", "level": 1 }))],
         "page.duplicate" => vec![page.clone(), json!({ "page": C, "withChildren": true })],
@@ -210,6 +211,7 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
         "section.replace" => vec![json!({ "page": C, "heading": "Notes", "markdown": "x" })],
         // They act on the selection, made before the file became conflicted.
         "text.delete" => vec![json!({ "direction": "backward" })],
+        "text.indentLines" | "text.outdentLines" => vec![json!({})],
         "text.insert" => vec![json!({ "text": "x" })],
         "text.splitBlock" => vec![json!({})],
         "text.toggleMark" => vec![json!({ "mark": "bold" })],

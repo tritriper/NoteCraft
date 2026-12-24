@@ -9,6 +9,7 @@
 //! US-L1-04); blocks can be inserted, removed and rearranged.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod container;
 pub mod frontmatter;
 mod headings;
 mod inline;
@@ -17,7 +18,8 @@ mod list;
 mod patch;
 mod text;
 
-pub use headings::{Heading, headings, marks};
+pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
+pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
 pub use inline::{
     Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, links_in as inline_links, pieces,
     reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
@@ -94,15 +96,27 @@ pub struct Document {
     blocks: Vec<Block>,
     items: Vec<Item>,
     dirty: bool,
+    apart: bool,
+    /// The inside of a container: the blank lines at its end stay whatever block ends it.
+    fragment: bool,
 }
 
 fn options() -> Options {
-    Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+    Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM
+}
+
+/// Where the front matter at the head of `body` ends; 0 when there is none. Only the head of a file
+/// is front matter (file-format §4.0): everything that reads Markdown takes it from here and then
+/// parses the rest without metadata blocks, or a later pair of `---` lines (two dividers, one in a
+/// quote) would swallow what stands between them.
+pub(crate) fn front_end(body: &str) -> usize {
+    if !body.starts_with("---") {
+        return 0;
+    }
+    match Parser::new_ext(body, options() | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter().next() {
+        Some((Event::Start(Tag::MetadataBlock(_)), span)) if span.start == 0 => span.end,
+        _ => 0,
+    }
 }
 
 /// Where the block whose content starts at `start` begins: at the start of its line when only
@@ -189,6 +203,63 @@ fn list_span(body: &str, span: Range<usize>, floor: usize) -> Range<usize> {
     start..end
 }
 
+/// Joins the blocks from a `<details>` with its summary to the matching `</details>` into one
+/// toggle block (the parser ends an HTML block at the first blank line). Only the outermost pair
+/// of nested ones is joined; a `<details>` written any other way joins nothing.
+fn with_toggles(source: &str, parsed: Vec<Block>) -> Vec<Block> {
+    // Each open tag: the block that starts a joinable toggle, else none.
+    let mut open: Vec<Option<usize>> = Vec::new();
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (i, block) in parsed.iter().enumerate() {
+        if !matches!(block.kind, BlockKind::Html | BlockKind::Toggle) {
+            continue;
+        }
+        let text = source.get(block.span.clone()).unwrap_or("").trim_end();
+        let mut lines = text.lines();
+        let strict = lines.next() == Some("<details>")
+            && lines.next().is_some_and(|l| l.starts_with("<summary>") && l.ends_with("</summary>"))
+            && lines.next().is_none();
+        if strict {
+            open.push(Some(i));
+        } else if text == "</details>" {
+            if let Some(Some(first)) = open.pop() {
+                while pairs.last().is_some_and(|p| p.0 >= first) {
+                    pairs.pop();
+                }
+                pairs.push((first, i));
+            }
+        } else if !text.starts_with("<!--") {
+            let lower = text.to_ascii_lowercase();
+            let opens = lower.matches("<details").count();
+            let closes = lower.matches("</details").count();
+            open.extend(std::iter::repeat_n(None, opens.saturating_sub(closes)));
+            open.truncate(open.len().saturating_sub(closes.saturating_sub(opens)));
+        }
+    }
+    let mut pairs = pairs.into_iter().peekable();
+    let mut out: Vec<Block> = Vec::with_capacity(parsed.len());
+    let mut until = None;
+    for (i, block) in parsed.into_iter().enumerate() {
+        if let Some(last) = until {
+            if let Some(joined) = out.last_mut() {
+                joined.span.end = block.span.end;
+            }
+            if i == last {
+                until = None;
+            }
+            continue;
+        }
+        match pairs.next_if(|p| p.0 == i) {
+            Some((_, last)) => {
+                until = Some(last);
+                out.push(Block { kind: BlockKind::Toggle, span: block.span });
+            }
+            None => out.push(block),
+        }
+    }
+    out
+}
+
 /// Adds a raw `Other` block for every non-blank stretch between (and around) the parsed blocks.
 fn with_raw_gaps(source: &str, bom: usize, parsed: Vec<Block>) -> Vec<Block> {
     let mut out = Vec::with_capacity(parsed.len());
@@ -216,6 +287,23 @@ pub fn same_reading(a: &str, b: &str) -> bool {
     let unix = |s: &str| format!("{}\n", s.replace("\r\n", "\n").replace('\r', "\n").trim_end_matches('\n'));
     let (a, b) = (unix(a), unix(b));
     said(&a) == said(&b)
+}
+
+/// Whether the lines of a quote mean inside it what `inner` means on its own.
+pub(crate) fn same_inside(quote: &str, inner: &str) -> bool {
+    let unix = |s: &str| format!("{}\n", s.replace("\r\n", "\n").trim_end_matches('\n'));
+    let (quote, inner) = (unix(quote), unix(inner));
+    let (definitions, mut outer) = said(&quote);
+    // The quote itself: its start first, its end before the end of the text.
+    let end = outer.len().checked_sub(2);
+    if !matches!(outer.first(), Some((_, Some(Event::Start(Tag::BlockQuote(_)))))) {
+        return false;
+    }
+    if let Some(end) = end.filter(|e| matches!(outer.get(*e), Some((_, Some(Event::End(_)))))) {
+        outer.remove(end);
+        outer.remove(0);
+    }
+    (definitions, outer) == said(&inner)
 }
 
 /// What [`same_reading`] compares: the link reference definitions (they have no event), and each
@@ -266,6 +354,19 @@ impl Document {
         // A byte order mark is not part of any block; the parser must not see it, or it would
         // not recognise a front matter after it.
         let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
+        let front = front_end(source.get(bom..).unwrap_or(""));
+        Self::read(source, bom, (front > 0).then_some(front))
+    }
+
+    /// As [`Document::parse`], for the Markdown inside a container: it has no front matter and no
+    /// byte order mark, so a `---` there is a divider or a heading mark.
+    pub fn parse_fragment(source: &str) -> Self {
+        let mut doc = Self::read(source, 0, None);
+        doc.fragment = true;
+        doc
+    }
+
+    fn read(source: &str, bom: usize, front: Option<usize>) -> Self {
         let body = source.get(bom..).unwrap_or("");
         let mut parsed: Vec<Block> = Vec::new();
         let mut depth = 0usize;
@@ -280,7 +381,12 @@ impl Document {
                 parsed.push(Block { kind, span: start + bom..end + bom });
             }
         };
-        for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
+        if let Some(end) = front {
+            push(BlockKind::FrontMatter, 0..end);
+        }
+        let after = front.unwrap_or(0);
+        for (event, span) in Parser::new_ext(body.get(after..).unwrap_or(""), options()).into_offset_iter() {
+            let span = span.start + after..span.end + after;
             match event {
                 Event::Start(tag) => {
                     if depth == 0 {
@@ -294,9 +400,10 @@ impl Document {
                 _ => {}
             }
         }
+        let parsed = with_toggles(source, parsed);
         let blocks = with_raw_gaps(source, bom, parsed);
         let items = blocks.iter().enumerate().map(|(i, b)| Item { orig: Some(i), kind: b.kind, edit: None }).collect();
-        Self { source: source.to_owned(), blocks, items, dirty: false }
+        Self { source: source.to_owned(), blocks, items, dirty: false, apart: false, fragment: false }
     }
 
     /// The top-level blocks as parsed, in source order.
@@ -422,8 +529,10 @@ impl Document {
                         return false;
                     }
                     let old = from.and_then(|p| self.block_text(p));
+                    // A block written over another ends as it did: with no line ending of its own, the
+                    // text after it brings one.
                     let ending =
-                        old.and_then(|o| ["\r\n", "\n", "\r"].into_iter().find(|e| o.ends_with(e))).unwrap_or(if crlf { "\r\n" } else { "\n" });
+                        old.map_or(if crlf { "\r\n" } else { "\n" }, |o| ["\r\n", "\n", "\r"].into_iter().find(|e| o.ends_with(e)).unwrap_or(""));
                     let block_crlf = crlf || old.is_some_and(|o| o.contains("\r\n"));
                     let orig = from.and_then(|p| self.items.get(p)).and_then(|i| i.orig);
                     Item { orig, kind, edit: Some(Self::shaped(&source, ending, block_crlf)) }
@@ -448,6 +557,12 @@ impl Document {
         item.edit.is_some() && (item.kind == BlockKind::List || item.orig.and_then(|o| self.blocks.get(o)).is_some_and(|b| b.kind == BlockKind::List))
     }
 
+    /// Writes a blank line around every changed block, for neighbours that would otherwise be
+    /// read as one with it.
+    pub fn keep_apart(&mut self) {
+        self.apart = true;
+    }
+
     /// The file text: the source with edited blocks replaced and everything else untouched. A
     /// document that was not changed is returned as it was read. After a change, blocks that
     /// followed each other as read keep the text between them; any other neighbours are separated
@@ -464,6 +579,7 @@ impl Document {
         let mut prev: Option<usize> = None;
         // Whether the block before is a list that was rewritten.
         let mut after_list = false;
+        let mut after_edit = false;
         for (n, item) in self.items.iter().enumerate() {
             if n > 0 {
                 match (prev, item.orig) {
@@ -476,7 +592,8 @@ impl Document {
                         // A rewritten list and its neighbour need a blank line between them, or
                         // one could read as part of the other.
                         let breaks = gap.matches('\n').count() + usize::from(out.ends_with("\n\n") || out.ends_with("\n\r\n"));
-                        if (after_list || self.rewritten_list(item)) && breaks == 0 {
+                        let apart = after_list || self.rewritten_list(item) || (self.apart && (after_edit || item.edit.is_some()));
+                        if apart && breaks == 0 {
                             out.push_str(eol);
                         }
                     }
@@ -494,11 +611,17 @@ impl Document {
             out.push_str(self.block_text(n).unwrap_or(""));
             prev = item.orig;
             after_list = self.rewritten_list(item);
+            after_edit = item.edit.is_some();
         }
-        if let (Some(p), Some(last)) = (prev, self.blocks.last())
-            && p + 1 == self.blocks.len()
+        if let Some(last) = self.blocks.last()
+            && (prev.is_some_and(|p| p + 1 == self.blocks.len()) || (self.fragment && !self.items.is_empty()))
         {
-            out.push_str(self.source.get(last.span.end..).unwrap_or(""));
+            let tail = self.source.get(last.span.end..).unwrap_or("");
+            // The last block may have gone elsewhere, with its line ending.
+            if prev.is_none_or(|p| p + 1 != self.blocks.len()) && !out.ends_with(['\n', '\r']) {
+                out.push_str(eol);
+            }
+            out.push_str(tail);
         }
         if !out.is_empty() && !out.ends_with('\n') && !out.ends_with('\r') {
             out.push_str(eol);

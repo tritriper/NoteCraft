@@ -92,11 +92,14 @@ impl Lines<'_> {
 
 /// The links of the page at `path`, one for each file they name; `None` when it holds more than
 /// the graph does.
-fn outgoing(path: &str, body: &str) -> Option<Vec<Out>> {
+/// The body starts at byte `from` of `text`; the whole file is read, so that two rules at the head of
+/// the body are not taken for front matter.
+fn outgoing(path: &str, text: &str, from: usize) -> Option<Vec<Out>> {
+    let body = text.get(from..)?;
     let folder = linkpath::folder_of(path);
     let mut seen = HashSet::new();
     let mut lines = Lines { body, start: 0, end: 0, plain: None };
-    let links = text_links(body, LINKS_MAX).ok()?;
+    let links = text_links(text, LINKS_MAX).ok()?;
     Some(
         links
             .into_iter()
@@ -104,7 +107,7 @@ fn outgoing(path: &str, body: &str) -> Option<Vec<Out>> {
                 let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
                 strip_md(&named)?;
                 let words = link.text.as_deref().unwrap_or("");
-                seen.insert(named.clone()).then(|| Out { snippet: lines.snippet(link.at, words), target: named })
+                seen.insert(named.clone()).then(|| Out { snippet: lines.snippet(link.at.saturating_sub(from), words), target: named })
             })
             .collect(),
     )
@@ -167,7 +170,7 @@ impl SearchState {
         let (_, body) = frontmatter::split_front_matter(&text);
         let title = meta.title.clone().unwrap_or_default();
         self.index.upsert(path, Doc { title: &title, body, modified });
-        let links = outgoing(path, body);
+        let links = outgoing(path, &text, text.len() - body.len());
         let info = Info {
             unchecked: cut || links.is_none(),
             id,

@@ -14,7 +14,6 @@ pub mod catalog;
 mod commands;
 mod conflicts;
 mod ctx;
-mod emoji;
 mod error;
 mod feed;
 mod files;

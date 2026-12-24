@@ -6,6 +6,7 @@ pub(crate) mod duplicate;
 pub(crate) mod edit;
 pub(crate) mod link;
 pub(crate) mod page;
+mod page_blocks;
 pub(crate) mod search;
 pub(crate) mod section;
 pub(crate) mod tree;

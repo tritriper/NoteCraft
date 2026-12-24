@@ -247,7 +247,7 @@ impl NotecraftApp {
         let id = page.id.clone();
         let mut dests: Vec<String> = Vec::new();
         if let Body::Blocks(blocks) | Body::Cut(blocks) = &page.body {
-            for b in blocks.iter().filter(|b| b.kind != BlockType::Raw) {
+            for b in blocks.iter().filter(|b| !matches!(b.kind, BlockType::Raw | BlockType::Code)) {
                 dests.extend(self.spans_of(&b.text).iter().map(|s| s.dest.clone()));
             }
         }
@@ -400,6 +400,10 @@ impl NotecraftApp {
     /// `ui.linkMenu`: the menu of the link at the caret.
     pub(crate) fn link_menu_at_caret(&mut self) -> bool {
         let Some((n, from, _)) = self.caret() else { return false };
+        // What code holds is code, whatever it looks like.
+        if self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| b.kind == BlockType::Code) {
+            return false;
+        }
         let Some(text) = self.block_text(n) else { return false };
         let Some(span) = self.spans_of(&text).iter().find(|s| s.whole.start <= from && from <= s.whole.end).cloned() else { return false };
         self.open_menu(n, &span);

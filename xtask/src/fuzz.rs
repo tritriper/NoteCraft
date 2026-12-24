@@ -364,6 +364,18 @@ fn written_reads_back(doc: &Document) -> Result<(), String> {
             )?;
         }
         let _ = doc.list_symbol(pos);
+        if let Some(source) = doc.block_text(pos).filter(|t| t.len() <= MAX_BLOCK).map(|t| t.trim_end_matches(['\r', '\n'])) {
+            if let Some(code) = notecraft_md::read_code(source)
+                && let Ok(written) = notecraft_md::write_code(&code, Some(source))
+            {
+                check(notecraft_md::read_code(&written) == Some(code), "a code block does not read back")?;
+            }
+            if let Some(held) = notecraft_md::read_container(source)
+                && let Ok(written) = notecraft_md::write_container(&held.wrap, &held.inner, Some(source))
+            {
+                check(notecraft_md::read_container(&written).is_some_and(|c| c.wrap == held.wrap), "a container does not read back")?;
+            }
+        }
         if let Some(items) = doc.list_items(pos).filter(|i| i.len() <= 64) {
             if let Ok(source) = notecraft_md::render_list(&items) {
                 check(Document::parse(&format!("{source}\n")).list_items(0).as_ref() == Some(&items), "a list does not read back")?;

@@ -2,6 +2,7 @@
 //! byte-identical. The corpus is generated here (our own work, deterministic), so line endings
 //! never depend on a checkout's conversion settings.
 
+mod containers;
 mod headings;
 mod inline;
 mod limits;
