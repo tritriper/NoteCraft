@@ -203,7 +203,7 @@ fn at_l1_04_f_enter_then_tab_at_the_end_of_a_list_keeps_the_other_bytes() {
     }
 }
 
-/// Tab still leaves a paragraph (no trap), and says why it did not nest.
+/// Tab stays in a paragraph (SPEC §5.1.4) and says why it did not nest.
 #[test]
 fn tab_on_a_paragraph_says_there_is_nothing_to_indent_under() {
     let mut p = Page::new("para", "one\n\ntwo\n");
@@ -211,7 +211,7 @@ fn tab_on_a_paragraph_says_there_is_nothing_to_indent_under() {
     p.key(Key::Tab);
     assert_eq!(p.body(), "one\n\ntwo\n");
     assert!(p.h.state().status().contains("Nothing to indent under"), "{:?}", p.h.state().status());
-    assert!(blocks(&p.h).iter().all(|b| !b.focused));
+    assert!(blocks(&p.h)[1].focused);
 }
 
 #[test]

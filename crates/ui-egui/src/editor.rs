@@ -92,6 +92,8 @@ pub(crate) struct EditorState {
     /// that end and the start of the next row (egui's `prefer_next_row`); anywhere else, and
     /// whenever this does not match the session's caret, the caret is on the next row.
     row_end: Option<(usize, usize)>,
+    /// Escape left the text and the focus is still on the page itself.
+    left: bool,
 }
 
 /// Where a block is drawn.
@@ -126,18 +128,33 @@ pub(crate) fn block_widget(page: &str, n: usize) -> Id {
 enum Input {
     Text(String),
     Key(Key, Modifiers),
+    /// The shortcut of heading 1 to 3.
+    Heading(u8),
     /// Something the editor does not do yet, and what to tell the person.
     NotYet(&'static str),
 }
 
-/// `tab`: the focused block is a list item, where Tab and Shift+Tab nest and unnest it.
+/// The heading a key press asks for (SPEC §5.1.4): `Cmd+Alt+1…3` on macOS, `Ctrl+Shift+1…3`
+/// elsewhere, by the place of the digit key whatever the layout types there.
+fn heading_chord(digit: Key, mods: Modifiers, mac: bool) -> Option<u8> {
+    let held = if mac { mods.alt && !mods.shift && !mods.ctrl } else { mods.shift && !mods.alt };
+    let level = match digit {
+        Key::Num1 => 1,
+        Key::Num2 => 2,
+        Key::Num3 => 3,
+        _ => return None,
+    };
+    (mods.command && held).then_some(level)
+}
+
+/// `tab`: the focused block is in the text where Tab stays: a list item, which it nests, or a
+/// paragraph.
 fn takes_key(key: Key, mods: Modifiers, tab: bool) -> bool {
     match key {
         Key::Tab => tab && !mods.command && !mods.ctrl && !mods.alt,
         Key::Enter | Key::Backspace | Key::Delete | Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => true,
         // Space would also count as a click on the block; its text arrives as text.
         Key::Home | Key::End | Key::Escape | Key::Space => true,
-        Key::Num1 | Key::Num2 | Key::Num3 => mods.command && mods.alt,
         _ => false,
     }
 }
@@ -145,6 +162,7 @@ fn takes_key(key: Key, mods: Modifiers, tab: bool) -> bool {
 /// Removes from the frame's events those the editor handles, in order.
 fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
     let mut out = Vec::new();
+    let mac = ui.ctx().os().is_mac();
     ui.input_mut(|i| {
         i.events.retain(|e| match e {
             Event::Copy | Event::Cut => {
@@ -163,8 +181,14 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
                 out.push(Input::Text(t.clone()));
                 false
             }
-            Event::Key { key, pressed: true, modifiers, .. } if takes_key(*key, *modifiers, tab) => {
-                out.push(Input::Key(*key, *modifiers));
+            Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                if let Some(level) = heading_chord(physical_key.unwrap_or(*key), *modifiers, mac) {
+                    out.push(Input::Heading(level));
+                } else if takes_key(*key, *modifiers, tab) {
+                    out.push(Input::Key(*key, *modifiers));
+                } else {
+                    return true;
+                }
                 false
             }
             _ => true,
@@ -330,12 +354,15 @@ impl NotecraftApp {
             return None;
         };
         let before = self.editor.focused;
+        // The mark of an Escape lasts as long as the focus stays on the page itself.
+        self.editor.left &= now == page_region;
         if now == page_region {
             self.editor.focused = None;
             // From the page itself, Enter goes into the text.
             let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
             let n = self.entry_block().filter(|_| enter)?;
             self.enter_block(n);
+            self.editor.left = false;
             ui.ctx().request_repaint();
             return Some(n);
         }
@@ -359,20 +386,12 @@ impl NotecraftApp {
         }
         // Only a block that already had the focus takes Tab: a Tab that brought the focus here
         // must not also indent.
-        let tab = known.is_some() && self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(Block::is_item);
-        // In a paragraph Tab leaves the editor (no trap); say why nothing was nested
-        // (SPEC §5.1.4: paragraphs nest only under blocks a later version adds).
-        if known.is_some() && self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| b.kind == BlockType::Paragraph) {
-            if ui.input(|i| i.key_pressed(Key::Tab) && i.modifiers.is_none()) {
-                self.status = tr("Nothing to indent under.").to_owned();
-            } else if ui.input(|i| i.key_pressed(Key::Tab) && i.modifiers.shift_only()) {
-                self.status = tr("Already at the top level.").to_owned();
-            }
-        }
+        let tab = known.is_some() && self.tab_stays(n);
         for input in take_input(ui, tab) {
             if !self.edit_key(ui, input) {
                 ui.memory_mut(|m| m.request_focus(page_region));
                 self.editor.focused = None;
+                self.editor.left = true;
                 ui.ctx().request_repaint();
                 return None;
             }
@@ -442,10 +461,16 @@ impl NotecraftApp {
                     let _ = self.run_command("text.delete", &json!({ "direction": direction, "unit": unit }));
                 }
             }
-            Input::Key(Key::Tab, mods) => self.nest(n, !mods.shift),
-            Input::Key(Key::Num1, _) => self.turn_into_heading(n, 1),
-            Input::Key(Key::Num2, _) => self.turn_into_heading(n, 2),
-            Input::Key(Key::Num3, _) => self.turn_into_heading(n, 3),
+            Input::Key(Key::Tab, mods) => {
+                if self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(Block::is_item) {
+                    self.nest(n, !mods.shift);
+                } else {
+                    // Paragraphs nest only under blocks a later version adds (SPEC §5.1.4).
+                    let why = if mods.shift { "Already at the top level." } else { "Nothing to indent under." };
+                    self.status = tr(why).to_owned();
+                }
+            }
+            Input::Heading(level) => self.turn_into_heading(n, level),
             Input::Key(Key::Space, _) | Input::NotYet(_) => {}
             Input::Key(key, mods) => self.move_caret(ui, n, key, mods),
         }
@@ -467,6 +492,11 @@ impl NotecraftApp {
             o.insert("block".to_owned(), json!(block));
         }
         let _ = self.run_command(command, &extra);
+    }
+
+    /// Whether Tab stays in block `n`: a list item, a paragraph or the empty line where one starts.
+    fn tab_stays(&self, n: usize) -> bool {
+        self.blocks().is_some_and(|(_, b)| b.get(n).is_none_or(|b| b.is_item() || b.kind == BlockType::Paragraph))
     }
 
     fn nest(&mut self, n: usize, deeper: bool) {
@@ -601,7 +631,8 @@ impl NotecraftApp {
             let rect = Rect::from_min_max(pos2((row.min.x + indent(self, block)).min(row.max.x), row.min.y), row.max);
             let id = block_widget(&page, n);
             let mut sense = if editable && !raw { Sense::CLICK } else { Sense::hover() };
-            if roving == Some(n) {
+            // After Escape, Tab goes on past the text instead of straight back into it.
+            if roving == Some(n) && !self.editor.left {
                 sense |= Sense::FOCUSABLE;
             }
             let resp = ui.interact(rect, id, sense);
@@ -612,9 +643,9 @@ impl NotecraftApp {
             }
             let focused = ui.memory(|mem| mem.has_focus(id));
             if focused {
-                // Arrows and Escape are the editor's. Tab leaves the block, except in a list item,
-                // where it nests it; Escape and F6 leave from there.
-                let tab = editable && block.is_some_and(Block::is_item);
+                // Arrows and Escape are the editor's, and Tab in the text of a list item or a
+                // paragraph; Escape and F6 leave from there.
+                let tab = editable && self.tab_stays(n);
                 let filter = EventFilter { tab, horizontal_arrows: true, vertical_arrows: true, escape: true };
                 ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
             }
