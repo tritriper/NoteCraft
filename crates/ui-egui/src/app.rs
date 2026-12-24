@@ -380,6 +380,10 @@ impl NotecraftApp {
     /// [`run_command`](Self::run_command) for `actor`. After a command that may have changed the
     /// workspace the window reloads what it shows; an error is said in the status line.
     pub fn run_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
+        // Marks chosen on the empty line go as armed ones do: with any change, whoever makes it.
+        if self.registry.get(id).is_some_and(|s| s.mutates) {
+            self.editor.pending = None;
+        }
         let kept = self.kept_caret();
         let shown = self.page.as_ref().map(|p| p.id.clone());
         let selected = self.session.selection();
@@ -390,6 +394,7 @@ impl NotecraftApp {
         let outside = self.session.external_changes();
         if std::mem::replace(&mut self.seen_outside, outside) != outside && id != RESCAN {
             self.refresh();
+            self.editor.pending = None;
             // A command that placed the caret, or that opened another page, has the last word on it.
             if self.session.selection() == selected
                 && self.page.as_ref().map(|p| &p.id) == shown.as_ref()
@@ -705,9 +710,11 @@ impl NotecraftApp {
         if self.source.is_some() && self.page.as_ref().is_none_or(|p| p.id != id) {
             self.leave_source()?;
         }
-        // What is open under a block belongs to its page.
+        // What is open under a block belongs to its page, and so do the marks chosen at its caret.
         if self.page.as_ref().is_none_or(|p| p.id != id) {
             self.editor.close_panels();
+            self.editor.pending = None;
+            self.session.disarm();
         }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);
