@@ -20,6 +20,8 @@ pub const UI_SIDEBAR: &str = "ui.sidebar";
 pub const UI_PALETTE: &str = "ui.palette";
 /// Shows the whole file of a page as text, or goes back to its blocks.
 pub const UI_SOURCE_MODE: &str = "ui.sourceMode";
+/// Opens the menu of the link at the caret.
+pub const UI_LINK_MENU: &str = "ui.linkMenu";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
 /// Moves focus to the next region (tree, page, status line).
@@ -75,7 +77,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 11] {
+fn specs() -> [CommandSpec; 12] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -95,6 +97,7 @@ fn specs() -> [CommandSpec; 11] {
         spec(UI_SIDEBAR, "Show or hide the sidebar", ParamsSchema(&SIDEBAR_FIELDS)),
         CommandSpec { shortcut: Some("Mod+Shift+P"), ..spec(UI_PALETTE, "Command palette", ParamsSchema(&PALETTE_FIELDS)) },
         spec(UI_SOURCE_MODE, "Source mode", ParamsSchema(&SOURCE_MODE_FIELDS)),
+        CommandSpec { shortcut: Some("Alt+Enter"), ..spec(UI_LINK_MENU, "Link options", ParamsSchema::NONE) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
         CommandSpec { shortcut: Some("Shift+F6"), ..spec(UI_FOCUS_PREVIOUS, "Focus previous region", ParamsSchema::NONE) },

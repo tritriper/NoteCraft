@@ -9,13 +9,14 @@ use egui::text_selection::CCursorRange;
 use egui::{
     Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
-use notecraft_engine::{Actor, cluster_end, cluster_start};
-use notecraft_md::{Marks, link_at, runs};
+use notecraft_engine::{Actor, LinkTarget, cluster_end, cluster_start};
+use notecraft_md::{Marks, link_at_in, runs_in};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
+use crate::links::{LinkAct, Menu, PageList, Picker};
 
 /// What a block of the open page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,7 +104,18 @@ pub(crate) struct EditorState {
     /// The open link field.
     link: Option<LinkField>,
     /// The block to give the focus back to.
-    refocus: Option<usize>,
+    pub(crate) refocus: Option<usize>,
+    /// The menu of a link.
+    pub(crate) menu: Option<Menu>,
+    /// The page picker.
+    pub(crate) picker: Option<Picker>,
+}
+
+impl EditorState {
+    /// Closes what is open under a block.
+    pub(crate) fn close_panels(&mut self) {
+        (self.link, self.menu, self.picker) = (None, None, None);
+    }
 }
 
 /// The link field (SPEC §5.1.5), for the selection of a block.
@@ -112,7 +124,10 @@ struct LinkField {
     block: String,
     from: usize,
     to: usize,
-    url: String,
+    /// The link's address as the field was opened.
+    was: String,
+    /// The address, or the title of a page to look for.
+    pages: PageList,
     /// It has not been given the focus yet.
     new: bool,
 }
@@ -330,10 +345,20 @@ fn styled(app: &NotecraftApp, ui: &Ui, block: &Block, wrap: f32, bold_only: bool
     let muted = app.colour(C::TextMuted, normal);
     let link = app.colour(C::AccentText, normal);
     let mut job = LayoutJob { wrap: TextWrapping { max_width: wrap, ..TextWrapping::default() }, ..LayoutJob::default() };
-    for run in runs(&block.text) {
+    let spans = app.spans_of(&block.text);
+    for run in runs_in(&block.text, app.links.defs()) {
         let Some(part) = block.text.get(run.range.clone()) else { continue };
         let code = run.marks.has(Marks::CODE);
-        let colour = if run.markup {
+        // What the link this run belongs to points at.
+        let target = if run.link && !run.markup {
+            let at = block.text.get(..run.range.start).map_or(0, |s| s.chars().count());
+            spans.iter().find(|s| s.holds(at)).and_then(|s| app.links.target(&s.dest))
+        } else {
+            None
+        };
+        let broken = target == Some(&LinkTarget::Broken);
+        let gone = broken || matches!(target, Some(LinkTarget::Page { trashed: true, .. }));
+        let colour = if run.markup || gone {
             muted
         } else if run.link {
             link
@@ -346,10 +371,10 @@ fn styled(app: &NotecraftApp, ui: &Ui, block: &Block, wrap: f32, bold_only: bool
             format.background = app.colour(C::SurfaceControl, ui.visuals().code_bg_color);
         }
         format.italics = run.marks.has(Marks::ITALIC);
-        if run.marks.has(Marks::STRIKE) {
+        if run.marks.has(Marks::STRIKE) || broken {
             format.strikethrough = Stroke::new(m.stroke_thin, colour);
         }
-        if run.link {
+        if run.link && !broken {
             format.underline = Stroke::new(m.stroke_thin, colour);
         }
         if bold_only {
@@ -384,7 +409,7 @@ fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<
 
 impl NotecraftApp {
     /// The open page's id and blocks, when its text can be shown.
-    fn blocks(&self) -> Option<(&str, &[Block])> {
+    pub(crate) fn blocks(&self) -> Option<(&str, &[Block])> {
         let page = self.page.as_ref()?;
         match &page.body {
             Body::Blocks(b) => Some((page.id.as_str(), b.as_slice())),
@@ -425,7 +450,7 @@ impl NotecraftApp {
     }
 
     /// The session's selection as (position, from, to), when it lies in a block of the open page.
-    fn caret(&self) -> Option<(usize, usize, usize)> {
+    pub(crate) fn caret(&self) -> Option<(usize, usize, usize)> {
         let (page, blocks) = self.blocks()?;
         let sel = self.session.selection()?;
         if sel.page.to_string() != page {
@@ -457,7 +482,7 @@ impl NotecraftApp {
         self.blocks().is_some_and(|(page, blocks)| (0..=blocks.len()).any(|n| block_widget(page, n) == id))
     }
 
-    fn select(&mut self, n: usize, from: usize, to: usize) -> bool {
+    pub(crate) fn select(&mut self, n: usize, from: usize, to: usize) -> bool {
         let Some((page, blocks)) = self.blocks() else { return false };
         let Some(block) = blocks.get(n) else { return false };
         let params = json!({ "page": page, "block": block.id, "from": from, "to": to });
@@ -583,7 +608,9 @@ impl NotecraftApp {
         match input {
             Input::Text(text) => {
                 if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
-                    let _ = self.run_command("text.insert", &json!({ "text": text }));
+                    if self.run_command("text.insert", &json!({ "text": text })).is_ok() {
+                        self.picker_trigger(&text);
+                    }
                 }
             }
             Input::Key(Key::Escape, _) => return false,
@@ -704,9 +731,11 @@ impl NotecraftApp {
     fn open_link_field(&mut self) {
         let Some((n, from, to)) = self.caret() else { return };
         let Some(text) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.text.clone()) else { return };
-        let url = link_at(&text, from, to).map_or_else(String::new, |l| l.dest);
+        let url = link_at_in(&text, self.links.defs(), from, to).map_or_else(String::new, |l| l.dest);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.id.clone()) else { return };
-        self.editor.link = Some(LinkField { block, from, to, url, new: true });
+        let pages = PageList::new(url.clone());
+        self.editor.close_panels();
+        self.editor.link = Some(LinkField { block, from, to, was: url, pages, new: true });
     }
 
     /// The link field under its block: Enter links the selection (an empty field removes the
@@ -719,19 +748,29 @@ impl NotecraftApp {
         let enter = had && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         // egui drops the focus on Escape before the widgets are drawn.
         let escape = !field.new && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let label = ui.label(tr("Link address"));
-        let resp = ui.add(egui::TextEdit::singleline(&mut field.url).id(id).desired_width(f32::INFINITY)).labelled_by(label.id);
+        let label = ui.label(tr("Link address or page title"));
+        let keys = ui.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::ArrowDown), i.consume_key(Modifiers::NONE, Key::ArrowUp)));
+        let resp = ui.add(egui::TextEdit::singleline(&mut field.pages.query).id(id).desired_width(f32::INFINITY)).labelled_by(label.id);
         if field.new {
             resp.request_focus();
             resp.scroll_to_me(None);
             field.new = false;
-        } else if !escape && !had && !resp.has_focus() {
-            // The focus went elsewhere: the field is given up.
+        } else if !escape && !had && !resp.has_focus() && ui.memory(|m| m.focused()).is_some_and(|f| self.is_block_widget(f)) {
+            // The focus went back into the text: the field is given up.
             return;
         }
+        // A text that is not an address looks for pages by title.
+        let typed = field.pages.query.trim();
+        let address = ["://", "/", "#"].iter().any(|s| typed.contains(s)) || typed.starts_with("mailto:") || typed.starts_with("www.");
+        let search = !typed.is_empty() && !address && field.pages.query != field.was;
+        let page = if search { self.page_list(ui, &mut field.pages, keys, false) } else { None };
+        // Enter takes the page marked, when the text finds one.
+        let marked = if search && enter { field.pages.marked() } else { None };
         let mut done = escape;
-        if enter {
-            let url = field.url.trim();
+        if let Some(page) = page.or(marked) {
+            done = self.select(n, field.from, field.to) && self.run_command("text.setLink", &json!({ "page": page })).is_ok();
+        } else if enter {
+            let url = field.pages.query.trim();
             let url = if url.is_empty() { Value::Null } else { json!(url) };
             // The selection the field was opened for, whatever ran since.
             done = self.select(n, field.from, field.to) && self.run_command("text.setLink", &json!({ "url": url })).is_ok();
@@ -895,6 +934,7 @@ impl NotecraftApp {
             self.editor.link = None;
         }
         let mut ticked: Option<usize> = None;
+        let mut acts: Vec<LinkAct> = Vec::new();
         for n in 0..blocks.len() + extra {
             let block = blocks.get(n);
             let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
@@ -962,6 +1002,8 @@ impl NotecraftApp {
                 .filter(|b| !raw && b.text.contains(['*', '_']))
                 .map(|b| ui.painter().layout_job(styled(self, ui, b, (wrap - lead(self, block)).max(1.0), true)));
             let moved = caret != self.editor.seen;
+            let text = block.filter(|_| !raw);
+            let drawn = text.map(|_| galley.clone());
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
             if let Some(bold) = bold {
                 ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
@@ -972,9 +1014,23 @@ impl NotecraftApp {
             {
                 ticked = Some(n);
             }
+            if let Some((b, galley)) = text.zip(drawn) {
+                self.link_widgets(ui, n, id, &b.text, (&galley, origin, rect), &mut acts);
+            }
             self.link_field(ui, n);
+            self.link_menu(ui, n);
+            self.picker_ui(ui, n);
         }
         self.editor.seen = caret;
+        for act in acts {
+            match act {
+                LinkAct::Follow(n, span) => self.follow(n, &span),
+                LinkAct::Menu(n, span) => self.open_menu(n, &span),
+                LinkAct::Extend(n, at) => pointed = Some((n, Pointer::Click(Some(at), true))),
+                LinkAct::OpenPage(_) => {}
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some(n) = ticked {
             self.editor.focused = Some(n);
             if self.caret().is_none_or(|c| c.0 != n) {
@@ -984,6 +1040,7 @@ impl NotecraftApp {
             ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
             ui.ctx().request_repaint();
         } else if let Some((n, what)) = pointed {
+            self.editor.close_panels();
             self.editor.focused = Some(n);
             let chars: Vec<char> = blocks.get(n).map_or_else(Vec::new, |b| b.text.chars().collect());
             match what {

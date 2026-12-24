@@ -14,10 +14,11 @@ use serde_json::{Value, json};
 use crate::b64;
 use crate::capture;
 use crate::commands::{
-    UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR,
-    UI_SOURCE_MODE, UI_TRASH,
+    UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT,
+    UI_SIDEBAR, UI_SOURCE_MODE, UI_TRASH,
 };
 use crate::editor::{Block, EditorState};
+use crate::links::LinkView;
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
 use crate::shell::ShellLayout;
@@ -122,6 +123,7 @@ pub struct NotecraftApp {
     /// How many texts source mode has taken from disk; each one starts its own undo history.
     pub(crate) source_loads: u64,
     pub(crate) editor: EditorState,
+    pub(crate) links: LinkView,
 }
 
 impl NotecraftApp {
@@ -158,6 +160,7 @@ impl NotecraftApp {
             source: None,
             source_loads: 0,
             editor: EditorState::default(),
+            links: LinkView::default(),
         };
         app.resolve_theme();
         app
@@ -238,7 +241,7 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_SCREENSHOT | UI_INSPECT | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -291,10 +294,11 @@ impl NotecraftApp {
         let mac = ui.ctx().os().is_mac();
         ui.input_mut(|i| shortcut::text_first(&mut i.events, mac));
         // The index is built on its own thread; a frame only looks whether it has ended.
-        if self.session.poll_index()
-            && let Some(p) = self.palette.as_mut()
-        {
-            p.found = None;
+        if self.session.poll_index() {
+            self.links.stale = true;
+            if let Some(p) = self.palette.as_mut() {
+                p.found = None;
+            }
         }
         if self.session.index_status() == IndexStatus::Building {
             ui.ctx().request_repaint_after(INDEX_POLL);
@@ -412,6 +416,7 @@ impl NotecraftApp {
                 None => self.page = None,
             }
         }
+        self.links.stale = true;
         self.reload_page();
         self.refresh_source();
         self.reload_trash();
@@ -426,6 +431,7 @@ impl NotecraftApp {
         let body = self.load_body(&id);
         if let Some(p) = self.page.as_mut() {
             p.body = body;
+            self.links.text_changed = true;
         }
     }
 
@@ -498,6 +504,14 @@ impl NotecraftApp {
                 self.need_workspace(id)?;
                 self.source_mode(params)
             }
+            UI_LINK_MENU => {
+                self.need_workspace(id)?;
+                if self.link_menu_at_caret() {
+                    Ok(json!({ "open": true }))
+                } else {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("There is no link at the caret.")).with_detail("reason", "no_link"))
+                }
+            }
             UI_TRASH => {
                 self.need_workspace(id)?;
                 let show = params.get("show").and_then(Value::as_bool).unwrap_or(true);
@@ -565,6 +579,7 @@ impl NotecraftApp {
         let body = self.load_body(&id);
         let read_only = matches!(body, Body::Missing(_)) || !self.can_edit();
         self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
+        self.links.text_changed = true;
         self.tree.cursor = Some(id.clone());
         self.view = View::Page;
         self.sidebar_narrow = false;

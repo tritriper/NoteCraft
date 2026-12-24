@@ -1,0 +1,281 @@
+//! US-L1-09 in the window: opening a link, broken links and their menu, "Linked from", and the
+//! page picker, driven by events and read back from the files.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use egui::accesskit::Role;
+use egui::{Event, Key, Modifiers, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
+use notecraft_engine::{Actor, IndexStatus, Registry, Session};
+use notecraft_ui_egui::{NotecraftApp, UI_OPEN_PAGE};
+use serde_json::{Value, json};
+
+use crate::editor::{blocks, texts};
+use crate::shell::{Scratch, harness_sized, open, press, registry};
+
+type H = Harness<'static, NotecraftApp>;
+
+struct Made {
+    id: String,
+    /// The link destination from a page at the root.
+    dest: String,
+    file: PathBuf,
+}
+
+impl Made {
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.file).unwrap()
+    }
+
+    fn body(&self) -> String {
+        self.text().split_once("\n---\n").unwrap().1.trim_start_matches('\n').to_owned()
+    }
+}
+
+/// A workspace made as the command line makes it.
+struct Ws {
+    _scratch: Scratch,
+    project: PathBuf,
+    s: Session,
+}
+
+impl Ws {
+    fn new(tag: &str) -> Ws {
+        let scratch = Scratch::new(&format!("lk-{tag}"));
+        let project = scratch.0.join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut ws = Ws { _scratch: scratch, project, s: Session::new(Registry::builtin()) };
+        ws.run("workspace.create", json!({ "path": ws.project.to_str().unwrap() }));
+        ws
+    }
+
+    fn run(&mut self, id: &str, params: Value) -> Value {
+        self.s.run(id, &params, &Actor::cli(None)).unwrap_or_else(|e| panic!("{id}: {e:?}"))
+    }
+
+    fn page(&mut self, title: &str, markdown: &str) -> Made {
+        let r = self.run("page.create", json!({ "title": title, "markdown": markdown }));
+        let path = r["path"].as_str().unwrap();
+        let file = self.project.join("notecraft").join(path);
+        Made { id: r["page"].as_str().unwrap().to_owned(), dest: path.strip_prefix("pages/").unwrap().to_owned(), file }
+    }
+
+    /// Closes the workspace and opens it in a window showing `page`.
+    fn window(&mut self, page: &Made) -> H {
+        self.run("workspace.close", json!({}));
+        window(&self.project, &page.id)
+    }
+}
+
+fn window(project: &Path, page: &str) -> H {
+    let mut app = NotecraftApp::new(registry());
+    open(&mut app, project);
+    app.run_command(UI_OPEN_PAGE, &json!({ "page": page })).unwrap();
+    let mut h = harness_sized(app, vec2(1000.0, 640.0));
+    settle(&mut h);
+    h
+}
+
+/// Waits for the index, which the window builds off its own thread.
+fn settle(h: &mut H) {
+    for _ in 0..2_000 {
+        h.step();
+        if h.state().session().index_status() == IndexStatus::Ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.run();
+}
+
+fn type_text(h: &mut H, text: &str) {
+    h.event(Event::Text(text.to_owned()));
+    h.run();
+}
+
+fn key(h: &mut H, key: Key) {
+    press(h, Modifiers::NONE, key);
+}
+
+/// Puts the caret at the end of block `n`.
+fn at_end(h: &mut H, n: usize) {
+    let rect = blocks(h)[n].rect;
+    h.hover_at(rect.center());
+    h.drag_at(rect.center());
+    h.drop_at(rect.center());
+    h.run();
+    press(h, Modifiers::COMMAND, Key::End);
+}
+
+fn click_link(h: &mut H, words: &str) {
+    h.get_by_role_and_label(Role::Link, words).click();
+    h.run();
+}
+
+fn described(h: &H, words: &str) -> String {
+    h.get_by_role_and_label(Role::Link, words).accesskit_node().description().unwrap_or_default()
+}
+
+fn title(h: &H) -> String {
+    h.state().open_page_title().unwrap_or_default()
+}
+
+#[test]
+fn at_l1_09_a_a_page_lists_what_links_to_it_and_opens_it() {
+    let mut ws = Ws::new("a");
+    let b = ws.page("Harbour", "about\n");
+    ws.page("Script", &format!("shoot at [Harbour]({}) at dawn\n", b.dest));
+    let mut h = ws.window(&b);
+    h.get_by_label("Linked from");
+    h.get_by_label("shoot at Harbour at dawn");
+    h.get_by_role_and_label(Role::Button, "Script").click();
+    h.run();
+    assert_eq!(title(&h), "Script");
+    assert!(h.query_by_label("Linked from").is_none(), "nothing links to Script");
+}
+
+#[test]
+fn at_l1_09_b_a_renamed_page_shows_its_new_title_in_the_mention_which_still_opens_it() {
+    let mut ws = Ws::new("b");
+    let b = ws.page("Harbour", "about\n");
+    let a = ws.page("Script", &format!("see [Harbour]({})\n", b.dest));
+    let mut h = ws.window(&a);
+    h.state_mut().run_command("page.rename", &json!({ "page": b.id, "title": "Port" })).unwrap();
+    h.run();
+    assert_eq!(a.body(), format!("see [Port]({})\n", b.dest));
+    click_link(&mut h, "Port");
+    assert_eq!(title(&h), "Port");
+}
+
+#[test]
+fn at_l1_09_c_a_broken_link_says_so_and_its_menu_points_it_elsewhere_or_removes_it() {
+    let mut ws = Ws::new("c");
+    let b = ws.page("Harbour", "about\n");
+    let c = ws.page("Quay", "stone\n");
+    let a = ws.page("Script", &format!("see [Harbour]({d}) and [again]({d})\n", d = b.dest));
+    ws.run("page.trash", json!({ "page": b.id }));
+    let mut h = ws.window(&a);
+    assert!(described(&h, "Harbour").contains("In trash"), "{}", described(&h, "Harbour"));
+    h.state_mut().run_command("page.delete", &json!({ "page": b.id })).unwrap();
+    h.run();
+    assert!(described(&h, "Harbour").contains("Linked page not found"), "{}", described(&h, "Harbour"));
+    assert!(blocks(&h)[0].rect.width() > 0.0);
+    click_link(&mut h, "Harbour");
+    assert_eq!(title(&h), "Script", "a broken link opens nothing");
+    h.get_by_role_and_label(Role::Button, "Link to another page…").click();
+    h.run();
+    type_text(&mut h, "qua");
+    key(&mut h, Key::Enter);
+    assert_eq!(a.body(), format!("see [Harbour]({}) and [again]({})\n", c.dest, b.dest));
+    assert!(!described(&h, "Harbour").contains("not found"));
+    click_link(&mut h, "again");
+    h.get_by_role_and_label(Role::Button, "Remove link").click();
+    h.run();
+    assert_eq!(a.body(), format!("see [Harbour]({}) and again\n", c.dest));
+}
+
+#[test]
+fn at_l1_09_d_a_click_on_a_link_with_a_stale_path_opens_the_page() {
+    let mut ws = Ws::new("d");
+    let b = ws.page("Harbour", "about\n");
+    let short = b.dest.rsplit('-').next().unwrap();
+    let a = ws.page("Script", &format!("[there](gone/old-{short}) then more words\n"));
+    let mut h = ws.window(&a);
+    click_link(&mut h, "there");
+    assert_eq!(title(&h), "Harbour");
+}
+
+#[test]
+fn alt_enter_opens_the_menu_of_the_link_at_the_caret_by_keyboard() {
+    let mut ws = Ws::new("keys");
+    let b = ws.page("Harbour", "about\n");
+    let a = ws.page("Script", &format!("[Harbour]({})\n", b.dest));
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    press(&mut h, Modifiers::COMMAND, Key::Home);
+    key(&mut h, Key::ArrowRight);
+    press(&mut h, Modifiers::ALT, Key::Enter);
+    let open_it = h.get_by_role_and_label(Role::Button, "Open page");
+    assert!(open_it.is_focused(), "the menu takes the focus");
+    key(&mut h, Key::Escape);
+    assert!(h.query_by_role_and_label(Role::Button, "Open page").is_none());
+    assert!(blocks(&h)[0].focused, "the focus is back in the text");
+    press(&mut h, Modifiers::ALT, Key::Enter);
+    key(&mut h, Key::Enter);
+    assert_eq!(title(&h), "Harbour");
+    assert_eq!(a.body(), format!("[Harbour]({})\n", b.dest), "nothing was typed into the page");
+}
+
+#[test]
+fn at_and_two_brackets_open_the_picker_and_escape_leaves_what_was_typed() {
+    for trigger in ["@", "[["] {
+        let mut ws = Ws::new(if trigger == "@" { "at" } else { "brackets" });
+        let b = ws.page("Harbour", "about\n");
+        ws.page("Quay", "stone\n");
+        let a = ws.page("Script", "see\n");
+        let mut h = ws.window(&a);
+        at_end(&mut h, 0);
+        type_text(&mut h, " ");
+        for c in trigger.chars() {
+            type_text(&mut h, &c.to_string());
+        }
+        type_text(&mut h, "harb");
+        key(&mut h, Key::Enter);
+        assert_eq!(a.body(), format!("see [Harbour]({})\n", b.dest), "{trigger}");
+        type_text(&mut h, "!");
+        assert_eq!(a.body(), format!("see [Harbour]({})!\n", b.dest), "the caret is after the mention");
+        type_text(&mut h, " ");
+        for c in trigger.chars() {
+            type_text(&mut h, &c.to_string());
+        }
+        key(&mut h, Key::Escape);
+        type_text(&mut h, "x");
+        let want = format!("see [Harbour]({})! {trigger}x", b.dest);
+        assert_eq!(texts(&h), [want], "{trigger}");
+    }
+}
+
+#[test]
+fn an_address_typed_with_an_at_sign_opens_no_picker() {
+    let mut ws = Ws::new("mail");
+    let a = ws.page("Script", "me\n");
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    type_text(&mut h, "@");
+    type_text(&mut h, "home");
+    assert_eq!(a.body(), "me@home\n");
+}
+
+#[test]
+fn mod_k_finds_a_page_by_its_title_and_links_the_selection_to_it() {
+    let mut ws = Ws::new("modk");
+    let b = ws.page("Harbour", "about\n");
+    ws.page("Quay", "stone\n");
+    let a = ws.page("Script", "go there\n");
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    for _ in 0..5 {
+        press(&mut h, Modifiers::SHIFT, Key::ArrowLeft);
+    }
+    press(&mut h, Modifiers::COMMAND, Key::K);
+    type_text(&mut h, "harb");
+    key(&mut h, Key::Enter);
+    assert_eq!(a.body(), format!("go [there]({})\n", b.dest));
+    click_link(&mut h, "there");
+    assert_eq!(title(&h), "Harbour");
+}
+
+#[test]
+fn hostile_links_on_a_page_are_drawn_and_followed_without_failing() {
+    let mut ws = Ws::new("hostile");
+    let a =
+        ws.page("Script", &format!("[x](../../../../etc/passwd) [y](%ZZ.md) [z](<>) [w]({}.md) {}\n", "a/".repeat(3_000), "[a](b.md) ".repeat(500)));
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    press(&mut h, Modifiers::ALT, Key::Enter);
+    type_text(&mut h, "@[[");
+    key(&mut h, Key::Escape);
+    assert_eq!(title(&h), "Script");
+}
