@@ -26,6 +26,7 @@ use crate::shell::ShellLayout;
 use crate::shortcut;
 use crate::source::Source;
 use crate::tree::{DEPTH, Tree};
+use crate::watch::FolderWatcher;
 
 /// The empty state's title (the translation key is the English text).
 pub const EMPTY_STATE_TITLE: &str = "Open or create a workspace";
@@ -128,6 +129,8 @@ pub struct NotecraftApp {
     pub(crate) source_loads: u64,
     pub(crate) editor: EditorState,
     pub(crate) conflicts: Vec<Conflict>,
+    /// The folder watcher (US-L1-13).
+    pub(crate) watcher: FolderWatcher,
     /// The conflicts panel was just shown: its heading takes focus.
     pub(crate) focus_conflicts: bool,
     /// Where focus was before the conflicts panel.
@@ -174,6 +177,7 @@ impl NotecraftApp {
             source_loads: 0,
             editor: EditorState::default(),
             conflicts: Vec::new(),
+            watcher: FolderWatcher::default(),
             focus_conflicts: false,
             conflicts_return: None,
             window_focused: true,
@@ -332,6 +336,7 @@ impl NotecraftApp {
                 // What it found, or why it failed, is in the status line.
                 let _ = self.run_command(RESCAN, &json!({}));
             }
+            self.watch_folder(ui.ctx());
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
@@ -423,6 +428,10 @@ impl NotecraftApp {
                 if matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
                     self.links = LinkView::default();
                     self.editor.close_panels();
+                    // The same folder opened again is watched again.
+                    if id != "workspace.close" {
+                        self.watcher.restart();
+                    }
                 }
                 let notices = value.get("notices").and_then(Value::as_array);
                 self.notices += notices.map_or(0, Vec::len);

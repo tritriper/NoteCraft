@@ -324,7 +324,6 @@ pub const ROWS: &[Row] = &[
 /// headings (US-L1-03), lists and to-dos (US-L1-04) only.
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-DB-03", "rows are L2"),
-    ("F-GT-03", "rescan on focus and reload work; the desktop file watcher is not done (it needs a new dependency)"),
     ("F-GT-06", "the rebuildable cache is US-L2-14"),
     ("F-GT-07", "conflicted rows, schemas and views arrive with databases (L2); only pages are detected"),
     ("F-BL-05", "block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story"),

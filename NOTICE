@@ -16,3 +16,14 @@ https://github.com/storytold/egui, whose `fonts` folder holds their license text
 - emoji-icon-font and egui-icons, a subset of it, MIT License (John Slegers).
 
 Rust crate dependencies keep their own licenses; their notices ship with their sources.
+
+The desktop window watches folders with these crates, used unmodified:
+  notify 9 and notify-types (notify-types: MIT OR Apache-2.0; notify: CC0-1.0),
+  https://github.com/notify-rs/notify
+  inotify and inotify-sys (ISC), https://github.com/hannobraun/inotify-rs
+  kqueue and kqueue-sys (MIT)
+  mio (MIT), https://github.com/tokio-rs/mio
+  walkdir and same-file (Unlicense OR MIT), by Andrew Gallant
+  xxhash-rust (BSL-1.0), https://github.com/DoumanAsh/xxhash-rust
+  objc2-core-services (Zlib OR Apache-2.0 OR MIT), https://github.com/madsmtm/objc2
+  windows-sys and windows-link (MIT OR Apache-2.0), https://github.com/microsoft/windows-rs
