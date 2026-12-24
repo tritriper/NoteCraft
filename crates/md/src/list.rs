@@ -2,8 +2,8 @@
 //!
 //! A list is a flat sequence of items in file order, each with its depth, so nothing here recurses
 //! on the input. An item holds inline text, and after it child blocks (US-L1-05: paragraphs, quotes,
-//! callouts, code, dividers, toggles), each an entry of its own holding its Markdown. A list with
-//! anything else in an item (a heading, a table, a numbered to-do, more than `MAX_LIST_DEPTH`
+//! callouts, code, dividers, toggles, tables), each an entry of its own holding its Markdown. A list with
+//! anything else in an item (a heading, a numbered to-do, more than `MAX_LIST_DEPTH`
 //! levels) has no model and stays raw. A new list is written in the canonical form: `- `, `- [ ] `, `- [x] `
 //! or numbers from 1, children indented under their parent's text; a list that was read is
 //! written over its own source (`patch` module).
@@ -82,7 +82,7 @@ pub(crate) fn found(src: &str) -> Option<Vec<Found>> {
         // A block after the text of an item is a child of that item.
         let block = match &event {
             Event::Start(Tag::Paragraph) => open.last().and_then(|i| items.get(*i)).is_some_and(|item| item.paragraph || item.nested),
-            Event::Start(Tag::BlockQuote(_) | Tag::CodeBlock(_)) | Event::Rule => true,
+            Event::Start(Tag::BlockQuote(_) | Tag::CodeBlock(_) | Tag::Table(_)) | Event::Rule => true,
             Event::Start(Tag::HtmlBlock) => src.get(span.clone())?.trim_start().starts_with("<details"),
             _ => false,
         };
@@ -234,7 +234,15 @@ fn one_block(text: &str) -> bool {
     doc.len() == 1
         && matches!(
             doc.kind(0),
-            Some(BlockKind::Paragraph | BlockKind::Code | BlockKind::Quote | BlockKind::Callout | BlockKind::Divider | BlockKind::Toggle)
+            Some(
+                BlockKind::Paragraph
+                    | BlockKind::Code
+                    | BlockKind::Quote
+                    | BlockKind::Callout
+                    | BlockKind::Divider
+                    | BlockKind::Toggle
+                    | BlockKind::Table
+            )
         )
 }
 

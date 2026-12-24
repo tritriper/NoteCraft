@@ -200,6 +200,7 @@ fn list_items_hold_blocks_that_are_read_and_written() {
         item(0, ListKind::Numbered, "a"),
         item(1, ListKind::Block, "under a"),
         item(1, ListKind::Block, "> quoted\n> more"),
+        item(1, ListKind::Block, "| t | u |\n| --- | --- |\n| v |  |"),
         item(1, ListKind::Bulleted, "sub"),
         item(2, ListKind::Block, "```\ncode\n```"),
         item(1, ListKind::Block, "after sub"),
@@ -216,7 +217,7 @@ fn list_items_hold_blocks_that_are_read_and_written() {
     assert!(written.starts_with("1. a\n\n   under a\n\n   > quoted"), "{written}");
     assert!(written.contains("\n2. b\n"), "numbers run on past child blocks: {written}");
     // What the model does not keep leaves the whole list raw.
-    for raw in ["- a\n\n  # h", "- a\n\n  | t |\n  |---|", "- > q", "- a\n\n  <!-- c -->", "- a\n\n  > q\nlazy"] {
+    for raw in ["- a\n\n  # h", "- > q", "- a\n\n  <!-- c -->", "- a\n\n  > q\nlazy"] {
         assert_eq!(Document::parse(raw).list_items(0), None, "{raw:?}");
     }
 }

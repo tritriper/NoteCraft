@@ -9,6 +9,7 @@ mod links;
 mod lists;
 mod reader;
 mod roundtrip;
+mod tables;
 mod text;
 mod untouched;
 
