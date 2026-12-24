@@ -292,22 +292,34 @@ fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdE
     normalize(&mut open.nodes);
     // Each turn writes one more of the few blocks next to a deletion plainly, so this ends soon.
     // The first refusal is the one said: it names what the person sees.
-    let body = match open.render(field) {
-        Ok(body) => body,
-        Err(refused) => loop {
-            if !open.write_next_plain() {
-                return Err(refused);
-            }
-            if let Ok(body) = open.render(field) {
-                break body;
-            }
-        },
+    let body = if open.moved.is_empty() {
+        match open.render(field) {
+            Ok(body) => body,
+            Err(refused) => loop {
+                if !open.write_next_plain() {
+                    return Err(refused);
+                }
+                if let Ok(body) = open.render(field) {
+                    break body;
+                }
+            },
+        }
+    } else {
+        let body = open.render_moved(field)?;
+        // A paragraph first in a quote with no text of its own would need a placeholder.
+        if body.matches("&nbsp;").count() > open.text.matches("&nbsp;").count() {
+            let message =
+                "this cannot be done here: a paragraph would be taken for the text of the quote or callout that has none; nothing was changed";
+            return Err(invalid(field, message).with_detail("reason", "unrepresentable"));
+        }
+        body
     };
     let text = final_text(ctx, open, body)?;
     if text != open.text {
         ctx.write(&open.page.path, text.as_bytes());
     }
-    ctx.session().block_ids().borrow_mut().put(&open.page.path, &digest(text.as_bytes()), ids(open));
+    let kept = open.lasting_ids(&text);
+    ctx.session().block_ids().borrow_mut().put(&open.page.path, &digest(text.as_bytes()), kept);
     Ok(rev_of(text.as_bytes()))
 }
 
@@ -961,7 +973,7 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // The position, among the blocks as they are, it goes before, and its new depth.
     let (at, new_depth) = match place {
         Place::Delta(down) => {
-            let edge = |which: &str| invalid("delta", &format!("this block is already the {which} at its level")).with_detail("reason", "at_edge");
+            let edge = |which: &str| invalid("delta", &format!("this block is already the {which} at its level")).with_detail("reason", "atEdge");
             let at = if down {
                 Some(end).filter(|e| *e < open.nodes.len() && at_depth(&open, *e) == depth).map(|e| open.subtree_end(e))
             } else {
@@ -975,7 +987,7 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             for (field, target) in [("parent", parent), ("after", after)] {
                 if target.is_some_and(|t| (i..end).contains(&t)) {
                     let message = "a block cannot be moved into itself or into what it holds";
-                    return Err(invalid(field, message).with_detail("reason", "into_itself"));
+                    return Err(invalid(field, message).with_detail("reason", "intoItself"));
                 }
             }
             let (at, new_depth) = match (after, parent) {
@@ -992,7 +1004,7 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             let holder = parent.or_else(|| after.and_then(|a| open.parent(a)));
             if holder.and_then(|h| open.node(h)).is_some_and(|h| !h.content.holds(&content)) {
                 let field = if parent.is_some() { "parent" } else { "after" };
-                return Err(invalid(field, "a block there cannot be of this type").with_detail("reason", "not_held"));
+                return Err(invalid(field, "a block there cannot be of this type").with_detail("reason", "notHeld"));
             }
             (at, new_depth)
         }
@@ -1003,7 +1015,7 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
     let too_low = open.nodes.iter().take(end).skip(i).any(|n| n.depth.saturating_sub(depth).saturating_add(new_depth) > depth_limit(&n.content));
     if too_low {
-        return Err(too_deep("parent"));
+        return Err(invalid("parent", "blocks cannot nest deeper than 32 levels").with_detail("reason", "tooDeep"));
     }
     let moved: Vec<Node> = open
         .nodes
@@ -1013,10 +1025,8 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             n
         })
         .collect();
-    let len = moved.len();
-    let at = if at >= end { at - len } else { at };
-    // The first block after the place it left: the one that may have to change its form.
-    open.removed_at = Some(if at <= i { i + len } else { i });
+    open.moved = moved.iter().map(|n| n.id).collect();
+    let at = if at >= end { at - moved.len() } else { at };
     open.nodes.splice(at.min(open.nodes.len())..at.min(open.nodes.len()), moved);
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
@@ -1604,7 +1614,7 @@ pub(crate) fn specs() -> [CommandSpec; 18] {
         spec("block.setProps", "Set block properties", "Block › Properties", None, &SET_PROPS_FIELDS, true, enabled, set_props),
         spec("block.turnInto", "Turn block into", "Block › Turn into", Some("Mod+/"), &TURN_FIELDS, true, enabled, turn_into),
         spec("block.delete", "Delete block", "Block › Delete", None, &BLOCK_FIELDS, true, enabled, delete),
-        spec("block.move", "Move block", "Block › Move", Some("Mod+Shift+Up"), &MOVE_FIELDS, true, enabled, move_block),
+        spec("block.move", "Move block", "Block › Move", Some("Mod+Shift+Up, Mod+Shift+Down"), &MOVE_FIELDS, true, enabled, move_block),
         spec("block.indent", "Indent block", "Block › Indent", Some("Tab"), &BLOCK_FIELDS, true, enabled, indent),
         spec("block.outdent", "Outdent block", "Block › Outdent", Some("Shift+Tab"), &BLOCK_FIELDS, true, enabled, outdent),
         spec("block.setChecked", "Tick to-do", "Block › Tick to-do", Some("Mod+Enter"), &CHECK_FIELDS, true, enabled, set_checked),

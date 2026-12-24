@@ -2,10 +2,12 @@
 //! handle beside a block, dragged to a line between blocks. Every move is `block.move`.
 
 use egui::{Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
+use notecraft_md::{BlockKind as MdKind, Document};
 use serde_json::{Value, json};
 
 use crate::app::{Body, NotecraftApp, tr};
 use crate::editor::{Block, BlockType};
+use crate::shortcut;
 
 /// The drag of a block's handle.
 #[derive(Debug)]
@@ -32,21 +34,30 @@ pub(crate) struct Row {
     pub right: f32,
 }
 
-/// Which way `Mod+Shift+Up/Down` moves; `None` for another key.
-pub(crate) fn move_chord(key: Key, mods: Modifiers) -> Option<i64> {
-    let held = mods.command && mods.shift && !mods.alt && !(mods.ctrl && mods.mac_cmd);
-    match key {
-        Key::ArrowUp if held => Some(-1),
-        Key::ArrowDown if held => Some(1),
-        _ => None,
+/// Which way a key press moves, by the shortcuts of `block.move`: up, then down.
+fn chord(shortcuts: &[(Modifiers, Key)], key: Key, mods: Modifiers) -> Option<i64> {
+    if mods.alt || (mods.ctrl && mods.mac_cmd) {
+        return None;
     }
+    let way = shortcuts.iter().position(|(want, k)| *k == key && mods.matches_logically(*want))?;
+    Some(if way == 0 { -1 } else { 1 })
 }
 
-/// Whether a block of this kind holds `child`, as `block.move` sees it.
-fn holds(holder: BlockType, child: BlockType) -> bool {
-    match holder {
-        BlockType::Quote | BlockType::Callout | BlockType::Toggle => true,
-        BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_) => !matches!(child, BlockType::Heading(_)),
+/// Whether block `holder` can take `child` under it, as `block.move` sees it. `first`: as its first
+/// block, which a paragraph cannot be in a quote or callout with no text of its own.
+fn holds(holder: &Block, child: &Block, first: bool) -> bool {
+    match holder.kind {
+        BlockType::Quote | BlockType::Callout => !(first && holder.text.is_empty() && child.kind == BlockType::Paragraph),
+        BlockType::Toggle => true,
+        BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_) => match child.kind {
+            BlockType::Heading(_) => false,
+            // A table, say, is no part of an item.
+            BlockType::Raw => matches!(
+                Document::parse_fragment(&child.text).kind(0),
+                Some(MdKind::Paragraph | MdKind::Code | MdKind::Quote | MdKind::Callout | MdKind::Divider | MdKind::Toggle)
+            ),
+            _ => true,
+        },
         _ => false,
     }
 }
@@ -70,7 +81,7 @@ fn ancestor(blocks: &[Block], from: usize, depth: usize) -> Option<usize> {
 /// those of the dragged block left out), as deep as the pointer is to the right, among the depths
 /// that the blocks there allow.
 pub(crate) fn drop_target(blocks: &[Block], rows: &[Row], dragged: usize, closed: &dyn Fn(&str) -> bool, at: Pos2, indent: f32) -> Option<Target> {
-    let moved = blocks.get(dragged)?.kind;
+    let moved = blocks.get(dragged)?;
     let gap = rows.iter().filter(|r| at.y > (r.top + r.bottom) / 2.0).count();
     let above = gap.checked_sub(1).and_then(|i| rows.get(i));
     let below = rows.get(gap);
@@ -83,10 +94,13 @@ pub(crate) fn drop_target(blocks: &[Block], rows: &[Row], dragged: usize, closed
     let Some(above) = above else { return Some(Target { params: json!({ "after": null }), line: line(0) }) };
     let a = blocks.get(above.n)?;
     let min = below.and_then(|r| blocks.get(r.n)).map_or(0, |b| b.depth);
-    let max = a.depth + usize::from(holds(a.kind, moved) && !(a.kind == BlockType::Toggle && closed(&a.id)));
+    let max = a.depth + usize::from(holds(a, moved, true) && !(a.kind == BlockType::Toggle && closed(&a.id)));
     let wanted = ((at.x - above.left) / indent).floor().max(0.0) as usize;
     let depth = (min..=max)
-        .filter(|d| d.checked_sub(1).is_none_or(|up| ancestor(blocks, above.n, up).and_then(|i| blocks.get(i)).is_some_and(|b| holds(b.kind, moved))))
+        .filter(|d| {
+            let holder = |up| ancestor(blocks, above.n, up).and_then(|i| blocks.get(i));
+            d.checked_sub(1).is_none_or(|up| holder(up).is_some_and(|b| holds(b, moved, *d > a.depth)))
+        })
         .min_by_key(|d| d.abs_diff(wanted))?;
     let params = if depth > a.depth {
         json!({ "parent": a.id, "after": null })
@@ -97,6 +111,12 @@ pub(crate) fn drop_target(blocks: &[Block], rows: &[Row], dragged: usize, closed
 }
 
 impl NotecraftApp {
+    /// Which way `Mod+Shift+Up/Down` moves; `None` for another key.
+    pub(crate) fn move_chord(&self, key: Key, mods: Modifiers) -> Option<i64> {
+        let declared = self.registry.get("block.move").and_then(|s| s.shortcut).map(shortcut::parse_list).unwrap_or_default();
+        chord(&declared, key, mods)
+    }
+
     /// Why the open page's blocks cannot be moved, when they cannot.
     fn no_move(&self) -> Option<&'static str> {
         let page = self.page.as_ref()?;
@@ -125,7 +145,7 @@ impl NotecraftApp {
         }
         let pressed = ui.input_mut(|i| {
             let before = i.events.len();
-            i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if move_chord(*key, *modifiers).is_some()));
+            i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if self.move_chord(*key, *modifiers).is_some()));
             before != i.events.len()
         });
         if pressed {
@@ -143,8 +163,11 @@ impl NotecraftApp {
         self.editor.close_panels();
         self.editor.row_end = None;
         match self.run_command("block.move", &json!({ "page": page, "block": block, "delta": delta })) {
-            Ok(_) => self.said_moved(&block, if delta < 0 { tr("Block moved up") } else { tr("Block moved down") }),
-            Err(e) if e.details.get("reason") == Some(&json!("at_edge")) => {
+            Ok(_) => {
+                let what = if delta < 0 { tr("Block moved up: place {n} of {count}") } else { tr("Block moved down: place {n} of {count}") };
+                self.said_moved(&block, what);
+            }
+            Err(e) if e.details.get("reason") == Some(&json!("atEdge")) => {
                 let edge = if delta < 0 { tr("The block is already first at its level.") } else { tr("The block is already last at its level.") };
                 self.status = edge.to_owned();
             }
@@ -160,7 +183,7 @@ impl NotecraftApp {
         let level = |b: &&Block| b.depth == depth;
         let before = blocks.get(..n).unwrap_or(&[]).iter().rev().take_while(|b| b.depth >= depth).filter(level).count();
         let after = blocks.get(n + 1..).unwrap_or(&[]).iter().take_while(|b| b.depth >= depth).filter(level).count();
-        self.status = format!("{what}: {} {} {} {}", tr("place"), before + 1, tr("of"), before + 1 + after);
+        self.status = what.replace("{n}", &(before + 1).to_string()).replace("{count}", &(before + 1 + after).to_string());
     }
 
     /// The handle beside block `n`, shown while the pointer is over its row, the block has the
@@ -221,12 +244,11 @@ impl NotecraftApp {
             return;
         }
         let Some(id) = self.editor.drag.as_ref().map(|d| d.block.clone()) else { return };
-        let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b)) else {
+        let found = self.blocks().and_then(|(p, b)| Some((p.to_owned(), b, b.iter().position(|b| b.id == id)?)));
+        let Some((page, blocks, n)) = found else {
+            // A change made outside gives the blocks new ids.
             self.editor.drag = None;
-            return;
-        };
-        let Some(n) = blocks.iter().position(|b| b.id == id) else {
-            self.editor.drag = None;
+            self.status = tr("The page changed, so the move was cancelled.").to_owned();
             return;
         };
         let depth = blocks.get(n).map_or(0, |b| b.depth);
@@ -271,7 +293,7 @@ impl NotecraftApp {
             if self.places() == before {
                 self.status = tr("The block stays where it was.").to_owned();
             } else {
-                self.said_moved(&id, tr("Block moved"));
+                self.said_moved(&id, tr("Block moved: place {n} of {count}"));
             }
         }
         ui.ctx().request_repaint();

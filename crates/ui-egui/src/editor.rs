@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
 use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
-use crate::reorder::{Drag, Row, move_chord};
+use crate::reorder::{Drag, Row};
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
 /// What a block of the open page is.
@@ -797,7 +797,7 @@ impl NotecraftApp {
             self.editor.row_end = None;
         }
         let moving = match input {
-            Input::Key(key, mods) => move_chord(key, mods),
+            Input::Key(key, mods) => self.move_chord(key, mods),
             _ => None,
         };
         let not_yet = match input {

@@ -92,9 +92,9 @@ fn at_l1_08_b_the_first_and_last_places_of_a_container_are_its_edges() {
     let mut w = W::new("> q\n>\n> one\n>\n> two\n\nafter\n");
     let (first, last) = (w.id(1), w.id(2));
     let e = w.err("block.move", json!({ "block": first, "delta": -1 }));
-    assert_eq!((e.code, e.details["reason"].as_str()), (ErrorCode::InvalidParams, Some("at_edge")));
+    assert_eq!((e.code, e.details["reason"].as_str()), (ErrorCode::InvalidParams, Some("atEdge")));
     let e = w.err("block.move", json!({ "block": last, "delta": 1 }));
-    assert_eq!(e.details["reason"].as_str(), Some("at_edge"));
+    assert_eq!(e.details["reason"].as_str(), Some("atEdge"));
     let top = w.id(0);
     w.err("block.move", json!({ "block": top, "delta": -1 }));
 }
@@ -108,7 +108,7 @@ fn at_l1_08_c_a_block_is_never_moved_into_itself_or_what_it_holds() {
         let mut params = json!({ "block": ids[block] });
         params[key] = json!(ids[target]);
         let e = w.err("block.move", params);
-        assert_eq!((e.code, e.details["reason"].as_str()), (ErrorCode::InvalidParams, Some("into_itself")), "{key} {target}: {e}");
+        assert_eq!((e.code, e.details["reason"].as_str()), (ErrorCode::InvalidParams, Some("intoItself")), "{key} {target}: {e}");
     }
 }
 
@@ -143,7 +143,8 @@ fn a_move_that_cannot_be_written_or_is_badly_asked_for_writes_nothing() {
     let ids: Vec<String> = (0..3).map(|n| w.id(n)).collect();
     // A list item holds no heading; a paragraph holds nothing.
     for params in [json!({ "block": ids[1], "parent": ids[0] }), json!({ "block": ids[0], "parent": ids[2] })] {
-        assert_eq!(w.err("block.move", params).code, ErrorCode::InvalidParams);
+        let e = w.err("block.move", params);
+        assert_eq!(e.details["reason"].as_str(), Some("notHeld"), "{e}");
     }
     for params in [
         json!({ "block": ids[0] }),
@@ -160,28 +161,76 @@ fn a_move_that_cannot_be_written_or_is_badly_asked_for_writes_nothing() {
     assert_eq!(e.code, ErrorCode::Conflict);
 }
 
-/// What each block says, whatever its place.
-fn said(w: &mut W) -> Vec<String> {
-    let mut all: Vec<String> =
-        w.blocks().iter().map(|b| format!("{}:{}", b["type"].as_str().unwrap_or(""), b["markdown"].as_str().unwrap_or(""))).collect();
+/// The position after block `n` of `shape` and what is under it.
+fn end_of(shape: &[(usize, String)], n: usize) -> usize {
+    n + 1 + shape[n + 1..].iter().take_while(|b| b.0 > shape[n].0).count()
+}
+
+fn shaped(w: &mut W) -> Vec<(usize, String)> {
+    w.shape()
+        .iter()
+        .map(|s| {
+            let mut parts = s.splitn(3, ':');
+            let (kind, depth, text) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+            (depth.parse().unwrap(), format!("{kind}:{text}"))
+        })
+        .collect()
+}
+
+/// The lines that say something, as they stand in the file, sorted. A number of a list counts as
+/// any number: lists are renumbered.
+fn lines(body: &str) -> Vec<String> {
+    let mut all: Vec<String> = body
+        .lines()
+        .filter(|l| !l.trim_start_matches(['>', ' ']).is_empty())
+        .map(|l| match l.split_once(". ") {
+            Some((n, rest)) if n.parse::<u32>().is_ok() => format!("#. {rest}"),
+            _ => l.to_string(),
+        })
+        .collect();
     all.sort();
     all
 }
 
+const MIXED: &str = "# Title\n\ntext\n\n- a\n  - b\n\n  more\n- [ ] c\n\n1. one\n2. two\n\n```sh\nls\n```\n\n    indented\n\n---\n\n> q\n>\n> - x\n> - y\n\n> [!NOTE]\n> n\n>\n> tail\n\n<details>\n<summary>t</summary>\n\ninner\n\n</details>\n\n<div>raw</div>\n\n[ref]: https://example.org\n";
+
 #[test]
-fn moving_any_block_of_a_mixed_page_either_way_loses_nothing_and_undoes() {
-    let body = "# Title\n\ntext\n\n- a\n  - b\n\n  more\n- [ ] c\n\n1. one\n2. two\n\n```sh\nls\n```\n\n    indented\n\n---\n\n> q\n>\n> - x\n> - y\n\n> [!NOTE]\n> n\n>\n> tail\n\n<details>\n<summary>t</summary>\n\ninner\n\n</details>\n\n<div>raw</div>\n\n[ref]: https://example.org\n";
-    for body in [body.to_string(), body.replace('\n', "\r\n"), body.trim_end().to_string()] {
+fn moving_any_block_one_place_puts_it_there_and_changes_no_line() {
+    for body in [MIXED.to_string(), MIXED.replace('\n', "\r\n"), MIXED.trim_end().to_string()] {
         let mut w = W::new(&body);
-        let count = w.blocks().len();
-        let before = said(&mut w);
+        let before = shaped(&mut w);
         let mut moved = 0;
-        for n in 0..count {
+        // The moves after which the indented code is written fenced.
+        let mut fenced = Vec::new();
+        for n in 0..before.len() {
             for delta in [-1, 1] {
+                let depth = before[n].0;
+                let end = end_of(&before, n);
+                let other = if delta < 0 {
+                    (0..n).rev().take_while(|i| before[*i].0 >= depth).find(|i| before[*i].0 == depth)
+                } else {
+                    Some(end).filter(|e| *e < before.len() && before[*e].0 == depth)
+                };
                 let id = w.id(n);
                 match w.run("block.move", json!({ "block": id, "delta": delta })) {
                     Ok(_) => {
-                        assert_eq!(said(&mut w), before, "block {n} by {delta}: {:?}", w.body());
+                        let o = other.expect("a move past the edge is refused");
+                        let mut want = before.clone();
+                        if delta < 0 {
+                            want[o..end].rotate_left(n - o);
+                        } else {
+                            want[n..end_of(&before, o)].rotate_left(end - n);
+                        }
+                        assert_eq!(shaped(&mut w), want, "block {n} by {delta}");
+                        let now = w.body();
+                        let mut was = lines(&body);
+                        if !now.contains("    indented") {
+                            fenced.push((n, delta));
+                            was.retain(|l| l != "    indented");
+                            was.extend(["```", "```", "indented"].map(str::to_string));
+                            was.sort();
+                        }
+                        assert_eq!(lines(&now), was, "block {n} by {delta}: {now:?}");
                         w.ok("edit.undo", json!({}));
                         moved += 1;
                     }
@@ -190,6 +239,118 @@ fn moving_any_block_of_a_mixed_page_either_way_loses_nothing_and_undoes() {
                 assert_eq!(w.body(), body, "block {n} by {delta}");
             }
         }
-        assert!(moved > count, "{moved} moves of {count} blocks");
+        assert!(moved > before.len(), "{moved} moves of {} blocks", before.len());
+        // Only where the indented code ends up right after the list: the item "two" moved past the
+        // code that parted them, that code moved away either way, or the indented code moved up.
+        assert_eq!(fenced, [(7, 1), (8, -1), (8, 1), (9, -1)], "{body:?}");
     }
+}
+
+#[test]
+fn moving_any_block_after_any_other_puts_it_there_with_what_it_holds() {
+    let mut w = W::new(MIXED);
+    let before = shaped(&mut w);
+    let mut moved = 0;
+    for n in 0..before.len() {
+        let end = end_of(&before, n);
+        for t in 0..before.len() {
+            let (block, after) = (w.id(n), w.id(t));
+            match w.run("block.move", json!({ "block": block, "after": after })) {
+                Ok(_) => {
+                    let mut want = before.clone();
+                    let mut held: Vec<_> = want.drain(n..end).collect();
+                    let at = end_of(&want, if t < n { t } else { t - (end - n) });
+                    let by = before[t].0 as isize - before[n].0 as isize;
+                    for b in &mut held {
+                        b.0 = (b.0 as isize + by) as usize;
+                    }
+                    want.splice(at..at, held);
+                    assert_eq!(shaped(&mut w), want, "block {n} after {t}: {:?}", w.body());
+                    if w.body() != MIXED {
+                        w.ok("edit.undo", json!({}));
+                        moved += 1;
+                    }
+                }
+                Err(e) => assert_eq!(e.code, ErrorCode::InvalidParams, "block {n} after {t}: {e}"),
+            }
+            assert_eq!(w.body(), MIXED, "block {n} after {t}");
+        }
+    }
+    assert!(moved > 5 * before.len(), "{moved} moves of {} blocks", before.len());
+}
+
+#[test]
+fn at_l1_08_e_indented_code_moved_right_after_a_list_stays_code_written_fenced() {
+    check("    code\n\n- a\n", 0, json!({ "after": "#1" }), "- a\n\n```\ncode\n```\n");
+    check("    code\n\np1\n\np2\n\np3\n\np4\n\n- a\n", 0, json!({ "after": "#5" }), "p1\n\np2\n\np3\n\np4\n\n- a\n\n```\ncode\n```\n");
+    // Only what would read differently is rewritten.
+    check("    code\n\n  para\n\n- a\n", 0, json!({ "after": "#2" }), "  para\n\n- a\n\n```\ncode\n```\n");
+    // Where it still reads the same, it keeps its form.
+    check("    code\n\ntext\n", 0, json!({ "delta": 1 }), "text\n\n    code\n");
+}
+
+#[test]
+fn at_l1_08_e_a_list_moved_right_before_indented_code_fences_that_code_near_or_far() {
+    check("- a\n\ntext\n\n    code\n", 1, json!({ "delta": -1 }), "text\n\n- a\n\n```\ncode\n```\n");
+    check("    code\n\n- a\n", 1, json!({ "delta": -1 }), "- a\n\n```\ncode\n```\n");
+    let far = "- a\n\ntext\n\np1\n\np2\n\np3\n\np4\n\np5\n\n    far\n";
+    check(far, 1, json!({ "after": "#6" }), "- a\n\np1\n\np2\n\np3\n\np4\n\np5\n\ntext\n\n    far\n");
+    check(far, 0, json!({ "after": "#6" }), "text\n\np1\n\np2\n\np3\n\np4\n\np5\n\n- a\n\n```\nfar\n```\n");
+}
+
+#[test]
+fn a_neighbour_that_would_read_differently_takes_its_normal_form() {
+    check("- a\n\ntext\n\n  para\n", 1, json!({ "delta": -1 }), "text\n\n- a\n\npara\n");
+}
+
+#[test]
+fn a_move_is_refused_and_names_the_neighbour_that_has_no_other_form() {
+    // A list kept as written would join the list it comes to follow.
+    let body = "- ## h\n\ntext\n\n- a\n";
+    let mut w = W::new(body);
+    let text = w.id(1);
+    let e = w.err("block.move", json!({ "block": text, "delta": -1 }));
+    assert_eq!((e.code, e.details["reason"].as_str()), (ErrorCode::InvalidParams, Some("unrepresentable")), "{e}");
+    assert!(e.message.contains("## h") || e.message.contains("\"a\""), "the neighbour is named: {e}");
+}
+
+#[test]
+fn ids_stay_when_two_definitions_become_neighbours() {
+    let mut w = W::new("intro\n\n[a]: https://a.example\n\nmiddle\n\n[b]: https://b.example\n");
+    let (intro, middle) = (w.id(0), w.id(2));
+    w.ok("block.move", json!({ "block": middle, "delta": -1 }));
+    assert_eq!((w.id(0), w.id(1)), (intro, middle.clone()), "{:?}", w.body());
+    w.ok("block.move", json!({ "block": middle, "delta": -1 }));
+    assert_eq!(w.id(0), middle);
+}
+
+#[test]
+fn a_move_adds_no_placeholder_text_to_a_quote_or_callout() {
+    let body = "> [!TIP]\n> - one\n>\n> para\n";
+    let mut w = W::new(body);
+    for (n, delta) in [(2, -1), (1, 1)] {
+        let id = w.id(n);
+        let e = w.err("block.move", json!({ "block": id, "delta": delta }));
+        assert_eq!(e.details["reason"].as_str(), Some("unrepresentable"), "{e}");
+    }
+    // Moving it out, or a list item within, stays possible.
+    check(body, 2, json!({ "after": "#0" }), "> [!TIP]\n> - one\n\npara\n");
+}
+
+#[test]
+fn quote_lines_that_did_not_move_keep_their_marks() {
+    check("> t\n>\n>b\n>\n> c\n", 1, json!({ "delta": 1 }), "> t\n>\n> c\n>\n>b\n");
+}
+
+#[test]
+fn a_move_that_would_nest_too_deep_is_refused() {
+    let mut body = String::new();
+    for i in 0..32 {
+        body.push_str(&format!("{}- {i}\n", "  ".repeat(i)));
+    }
+    body.push_str("- x\n");
+    let mut w = W::new(&body);
+    let (deepest, x) = (w.id(31), w.id(32));
+    let e = w.err("block.move", json!({ "block": x, "parent": deepest }));
+    assert_eq!(e.details["reason"].as_str(), Some("tooDeep"), "{e}");
 }

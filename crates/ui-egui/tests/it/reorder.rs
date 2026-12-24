@@ -87,7 +87,7 @@ fn at_l1_08_a_the_keys_move_the_focused_block_keep_the_caret_and_one_undo_restor
     press(&mut p.h, MOVE, Key::ArrowUp);
     assert_eq!(p.body(), "two\n\none\n\nthree\n");
     assert_eq!(focused(&p), "two");
-    assert!(said(&p).contains("moved up"), "{}", said(&p));
+    assert_eq!(said(&p), "Block moved up: place 1 of 3");
     p.type_text("^");
     assert_eq!(p.body(), "t^wo\n\none\n\nthree\n", "the caret keeps its offset");
     p.undo();
@@ -151,13 +151,49 @@ fn at_l1_08_b_a_drag_to_the_right_nests_and_takes_the_children_along() {
 
 #[test]
 fn at_l1_08_c_a_block_is_not_dragged_into_its_own_child() {
-    let body = "- a\n  - b\n    - c\n- d\n";
+    let body = "- x\n- a\n  - b\n    - c\n- d\n";
     let mut p = Page::new("drag-own", body);
-    // Below its own child, further in: that place is inside the block and is skipped.
-    drag(&mut p, "a", |p, from| at(p, from, "c", true, 3.0), false);
+    // Over what it holds there is no place inside it: at the top level it stays where it is.
+    drag(&mut p, "a", |p, from| at(p, from, "c", true, 0.0), false);
     assert_eq!(p.body(), body);
-    drag(&mut p, "a", |p, from| at(p, from, "b", false, 2.0), false);
-    assert_eq!(p.body(), body);
+    assert!(said(&p).contains("stays"), "nothing was refused: {}", said(&p));
+    // Further in, the place found is under the block before it, never under its own.
+    drag(&mut p, "a", |p, from| at(p, from, "b", true, 3.0), false);
+    assert_eq!(p.body(), "- x\n  - a\n    - b\n      - c\n- d\n");
+}
+
+#[test]
+fn a_block_is_not_dropped_into_a_closed_toggle() {
+    let mut p = Page::new("drag-shut", "<details>\n<summary>t</summary>\n\nhidden\n\n</details>\n\nx\n\ny\n");
+    click(&mut p, "t");
+    press(&mut p.h, Modifiers::COMMAND, Key::Enter);
+    drag(&mut p, "y", |p, from| at(p, from, "t", true, 1.0), false);
+    assert_eq!(p.body(), "<details>\n<summary>t</summary>\n\nhidden\n\n</details>\n\ny\n\nx\n");
+    assert_eq!(texts(&p), ["t", "y", "x"], "it is in sight, after the toggle");
+}
+
+#[test]
+fn a_drag_ended_by_a_change_from_outside_says_so() {
+    let mut p = Page::new("drag-outside", "one\n\ntwo\n");
+    let from = handle(&mut p, "two");
+    p.h.drag_at(from);
+    p.h.run();
+    p.h.hover_at(from + vec2(0.0, -30.0));
+    p.h.run();
+    let text = std::fs::read_to_string(&p.file).unwrap().replace("one\n", "changed\n");
+    std::fs::write(&p.file, &text).unwrap();
+    p.h.state_mut().run_command("workspace.rescan", &serde_json::json!({})).unwrap();
+    p.h.run();
+    p.h.drop_at(from + vec2(0.0, -30.0));
+    p.h.run();
+    assert!(said(&p).contains("cancelled"), "{}", said(&p));
+    assert_eq!(std::fs::read_to_string(&p.file).unwrap(), text);
+}
+
+#[test]
+fn both_move_keys_are_declared_by_the_command() {
+    let keys = crate::shell::registry().get("block.move").and_then(|c| c.shortcut).unwrap_or_default();
+    assert_eq!(keys.split(", ").collect::<Vec<_>>(), ["Mod+Shift+Up", "Mod+Shift+Down"]);
 }
 
 #[test]
@@ -227,4 +263,28 @@ fn a_conflicted_page_says_why_blocks_do_not_move() {
     press(&mut p.h, MOVE, Key::ArrowDown);
     assert!(said(&p).contains("conflict"), "{}", said(&p));
     assert_eq!(std::fs::read_to_string(&p.file).unwrap(), text);
+}
+
+#[test]
+fn no_place_is_offered_where_the_type_of_the_block_would_refuse_it() {
+    // A table stands under no list item: further in, the drop still lands beside the item.
+    let table = "| t |\n|---|\n| 1 |";
+    let mut p = Page::new("drag-type", &format!("- a\n\nx\n\n{table}\n"));
+    p.h.hover_at(rect(&p, table).center());
+    p.h.run();
+    let from = p.h.get_by_label(&format!("Move block: {table}")).rect().center();
+    let to = at(&p, from, "a", true, 1.0);
+    p.h.drag_at(from);
+    p.h.run();
+    p.h.hover_at(to);
+    p.h.run();
+    p.h.drop_at(to);
+    p.h.run();
+    assert_eq!(p.body(), format!("- a\n\n{table}\n\nx\n"), "{}", said(&p));
+    // Nor is a paragraph offered the first place of a callout that has no text of its own.
+    let body = "> [!TIP]\n> - one\n\npara\n";
+    let mut p = Page::new("drag-first", body);
+    drag(&mut p, "para", |p, from| at(p, from, "one", false, 1.0), false);
+    assert_eq!(p.body(), body);
+    assert!(!said(&p).contains("cannot"), "nothing was tried: {}", said(&p));
 }

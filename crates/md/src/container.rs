@@ -4,6 +4,7 @@
 //! that changed change. Whatever the model cannot hold exactly is not read (it stays a raw block).
 
 use notecraft_model::emoji::is_single_emoji;
+use std::collections::{HashMap, VecDeque};
 
 use crate::{BlockKind, Document, TextError};
 
@@ -113,6 +114,11 @@ fn splice<'a>(outer: &[&'a str], old: &[&str], new: &[&str], eol: &'a str, prefi
     let same_count = old.len() == new.len();
     let kept = |i: usize| outer.get(i).map(|l| split_end(l)).map(|(t, e)| (t.to_string(), e));
     let mut out = Vec::with_capacity(new.len());
+    // A line that only changed place keeps what stood before its text there.
+    let mut elsewhere: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (j, text) in old.iter().enumerate().take(old.len() - tail).skip(head).filter(|l| !l.1.is_empty()) {
+        elsewhere.entry(text).or_default().push_back(j);
+    }
     for (i, text) in new.iter().enumerate() {
         let from = if i < head {
             Some(i)
@@ -123,6 +129,11 @@ fn splice<'a>(outer: &[&'a str], old: &[&str], new: &[&str], eol: &'a str, prefi
         };
         if let Some(line) = from.and_then(kept) {
             out.push(line);
+            continue;
+        }
+        if let Some((line, _)) = elsewhere.get_mut(text).and_then(VecDeque::pop_front).and_then(kept) {
+            let end = if same_count { outer.get(i).map_or(eol, |l| split_end(l).1) } else { eol };
+            out.push((line, end));
             continue;
         }
         let indented = text.starts_with([' ', '\t']);

@@ -12,6 +12,7 @@ use notecraft_md::{
 };
 use notecraft_model::{Id, emoji};
 use serde_json::{Map, Value};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -611,6 +612,9 @@ fn compared<'a>(blocks: impl Iterator<Item = &'a Node>) -> Vec<(usize, u8, Conte
     out
 }
 
+/// How many blocks a move may rewrite in their normal form.
+const NORMAL_FORMS: usize = 16;
+
 /// How many blocks after a deletion may be rewritten to keep them what they were.
 const NEXT_BLOCKS: usize = 4;
 
@@ -650,11 +654,15 @@ pub(super) struct Open {
     /// The blocks as read that are written without their indentation (see [`normal_form`]), with
     /// that source.
     plain: HashMap<usize, String>,
+    /// The blocks `block.move` moves, with what they hold; empty for other commands.
+    pub moved: Vec<Id>,
+    /// Where the last writing that was refused first read back differently.
+    stuck: Cell<Option<usize>>,
 }
 
 impl Open {
     pub(super) fn new(page: Page, text: String, doc: Document, nodes: Vec<Node>) -> Open {
-        Open { page, text, doc, nodes, removed_at: None, plain: HashMap::new() }
+        Open { page, text, doc, nodes, removed_at: None, plain: HashMap::new(), moved: Vec::new(), stuck: Cell::new(None) }
     }
 
     pub(super) fn node(&self, i: usize) -> Option<&Node> {
@@ -729,6 +737,7 @@ impl Open {
     }
 
     fn render_as(&self, field: &str, apart: bool) -> Result<String, CmdError> {
+        self.stuck.set(None);
         let how = Writing { apart, field };
         let body = write_blocks(&self.plain_doc(), &self.nodes, 0, None, Some(&self.doc), &how)?;
         // What stands next to a block can change what it is: read the result back.
@@ -740,10 +749,105 @@ impl Open {
             if read.len() != want.len() || !read.iter().zip(&want).all(|(a, b)| same(a, b)) {
                 let n = read.iter().zip(&want).take_while(|(a, b)| same(a, b)).count();
                 let at = want.get(n).map_or(self.nodes.len(), |w| w.0);
+                self.stuck.set(Some(at));
                 return Err(invalid(field, &self.in_the_way(at)).with_detail("reason", "unrepresentable"));
             }
         }
         Ok(body)
+    }
+
+    /// The file body after a move. A block that would read differently, moved or not and however
+    /// far from where the move was made, is written in its normal form (SPEC §5.1.7); the move is
+    /// refused when it has none. No other block is given another form.
+    pub(super) fn render_moved(&mut self, field: &str) -> Result<String, CmdError> {
+        let refused = match self.render(field) {
+            Ok(body) => return Ok(body),
+            Err(refused) => refused,
+        };
+        let Some(first) = self.stuck.get() else { return Err(refused) };
+        let mut at = first;
+        'forms: for _ in 0..NORMAL_FORMS {
+            // The block that reads differently, else the one it now runs into.
+            for i in [Some(at), at.checked_add(1), at.checked_sub(1)].into_iter().flatten() {
+                let Some(before) = self.give_normal_form(i) else { continue };
+                match self.render(field) {
+                    Ok(body) => return Ok(body),
+                    Err(_) => {
+                        if let Some(further) = self.stuck.get().filter(|s| *s > at) {
+                            at = further;
+                            continue 'forms;
+                        }
+                        if let Some(node) = self.nodes.get_mut(i) {
+                            *node = before;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        let message = format!("this cannot be done here: {} would then be read differently; nothing was changed", self.named(first));
+        Err(invalid(field, &message).with_detail("reason", "unrepresentable"))
+    }
+
+    /// Writes block `i` in its normal form, when it has one; returns the block as it was.
+    fn give_normal_form(&mut self, i: usize) -> Option<Node> {
+        let node = self.nodes.get_mut(i).filter(|n| !n.content.is_item())?;
+        let source = normal_form(block_kind(&node.content), node.old.as_deref()?)?;
+        let read = Document::parse_fragment(&source);
+        let before = node.clone();
+        match &mut node.content {
+            Content::Raw(raw) => *raw = source.trim_end_matches(['\r', '\n']).to_string(),
+            Content::Text(block) => *block = read.text_block(0)?,
+            Content::Code(code) => *code = read_code(&source)?,
+            Content::Item { .. } | Content::Box { .. } | Content::Divider => {}
+        }
+        node.old = Some(source);
+        node.read = None;
+        Some(before)
+    }
+
+    /// What to call the block at or next to `at` that did not move.
+    fn named(&self, at: usize) -> String {
+        let near = [Some(at), at.checked_sub(1), at.checked_add(1)];
+        let Some(node) = near.into_iter().flatten().filter_map(|i| self.node(i)).find(|n| !self.moved.contains(&n.id)) else {
+            return "the text".to_string();
+        };
+        let fenced = node.old.as_deref().is_some_and(|o| o.trim_start().starts_with(['`', '~']));
+        let what = match &node.content {
+            Content::Code(_) if fenced => "the code block",
+            Content::Code(_) => "the indented code",
+            Content::Raw(_) => "the block kept as written",
+            Content::Item { .. } => "the list item",
+            Content::Text(t) if t.kind == TextKind::Paragraph => "the paragraph",
+            Content::Text(_) => "the heading",
+            Content::Box { .. } => "the quote, callout or toggle",
+            Content::Divider => return "the divider".to_string(),
+        };
+        let text = match &node.content {
+            Content::Raw(raw) => raw.as_str(),
+            _ => node.text().unwrap_or(""),
+        };
+        let line: String = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(40).collect();
+        format!("{what} \"{line}\"")
+    }
+
+    /// The ids of the blocks as they are read back from `text`. Link reference definitions that
+    /// became neighbours read as one block, which keeps the id of the one that moved, else of the
+    /// first.
+    pub(super) fn lasting_ids(&self, text: &str) -> Vec<Id> {
+        let all: Vec<Id> = self.nodes.iter().map(|n| n.id).collect();
+        let runs = compared(self.nodes.iter());
+        if runs.len() == all.len() || contents(&Document::parse(text)).len() != runs.len() {
+            return all;
+        }
+        let ends = runs.iter().skip(1).map(|r| r.0).chain(std::iter::once(all.len()));
+        runs.iter()
+            .zip(ends)
+            .filter_map(|(run, end)| {
+                let held = all.get(run.0..end)?;
+                held.iter().find(|id| self.moved.contains(id)).or_else(|| held.first()).copied()
+            })
+            .collect()
     }
 
     /// The document with the blocks that are written plainly in that form.

@@ -18,6 +18,11 @@ pub fn parse(text: &str) -> Option<(Modifiers, Key)> {
     key.map(|k| (mods, k))
 }
 
+/// The shortcuts of a command that has one for each way, listed as `Mod+Shift+Up, Mod+Shift+Down`.
+pub fn parse_list(text: &str) -> Vec<(Modifiers, Key)> {
+    text.split(", ").filter_map(parse).collect()
+}
+
 /// Text comes first (SPEC §12.3): takes out of a frame's events the key presses that typed a
 /// character, so no shortcut runs for them. Off macOS that is every Ctrl+Alt press too: it is how
 /// some systems report AltGr, and NoteCraft binds none. Elsewhere in the window nothing but this
