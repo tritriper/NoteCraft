@@ -8,8 +8,8 @@
 
 use notecraft_md::frontmatter;
 use notecraft_md::{
-    BlockKind, Changed, Document, ListItem, ListKind, MAX_LIST_DEPTH, Marks, Origin, Slot, TextBlock, TextError, TextKind, render_text, rewrite_list,
-    same_reading, set_link, toggle_mark,
+    BlockKind, Changed, Document, ListItem, ListKind, MAX_LIST_DEPTH, Marks, Origin, Slot, TextBlock, TextError, TextKind, block_holds,
+    reference_definitions, render_text, rewrite_list, same_reading, set_link_in, toggle_mark_in,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -1353,15 +1353,28 @@ fn not_held() -> CmdError {
 }
 
 /// Writes an inline change of the caret's block; `None`: there was nothing to change.
-fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, change: Option<Changed>) -> CmdResult {
+fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Changed>) -> CmdResult {
     let Some(change) = change else { return unchanged(ctx, &mut c) };
     let page = c.open.page.id;
     if change.text == collect(&c.chars) {
         return unchanged(ctx, &mut c);
     }
+    // The block writer must not turn a link or an image of the text into literal text.
+    let kind = match &c.content {
+        Content::Text(t) => t.kind,
+        _ => TextKind::Paragraph,
+    };
+    if !block_holds(kind, &change.text, defs) {
+        return Err(not_held());
+    }
     c.node()?.set_text(change.text);
     set_selection(ctx, page, c.block, change.from, change.to);
     Ok(json!({ "rev": stage(ctx, &mut c.open, "block")? }))
+}
+
+/// The reference definitions of the caret's page: what makes `[text][label]` a link.
+fn definitions(c: &Caret) -> String {
+    reference_definitions(frontmatter::split_front_matter(&c.open.text).1)
 }
 
 fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -1376,8 +1389,9 @@ fn text_toggle_mark(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     if c.from == c.to {
         return Err(CmdError::disabled("text.toggleMark", "no_selection"));
     }
-    let change = toggle_mark(&collect(&c.chars), c.from, c.to, mark).map_err(|_| not_held())?;
-    apply_inline(ctx, c, change)
+    let defs = definitions(&c);
+    let change = toggle_mark_in(&collect(&c.chars), &defs, c.from, c.to, mark).map_err(|_| not_held())?;
+    apply_inline(ctx, c, &defs, change)
 }
 
 /// `url` as it is written as a link destination: white space, angle brackets, backslashes and
@@ -1441,8 +1455,9 @@ fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
         None => (url.clone(), url.unwrap_or_default()),
     };
-    let change = set_link(&collect(&c.chars), c.from, c.to, dest.as_deref(), &label).map_err(|_| not_held())?;
-    apply_inline(ctx, c, change)
+    let defs = definitions(&c);
+    let change = set_link_in(&collect(&c.chars), &defs, c.from, c.to, dest.as_deref(), &label).map_err(|_| not_held())?;
+    apply_inline(ctx, c, &defs, change)
 }
 
 pub(crate) fn specs() -> [CommandSpec; 14] {

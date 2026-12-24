@@ -242,3 +242,36 @@ fn a_mark_that_markdown_cannot_hold_is_refused_and_nothing_changes() {
     assert_eq!(e.details["reason"], "unrepresentable", "{e}");
     assert_eq!(w.body(), "a ![img](x.png) b\n\n![i](y.png) c\n");
 }
+
+#[test]
+fn a_whole_paragraph_link_to_an_address_holding_attachments_stays_a_link() {
+    let mut w = W::new("report\n");
+    w.select_text(0, "report");
+    w.link(json!("https://example.com/attachments/report.pdf"));
+    assert_eq!(w.body(), "[report](https://example.com/attachments/report.pdf)\n");
+    assert_eq!(w.blocks()[0]["type"], "paragraph");
+}
+
+#[test]
+fn a_change_that_would_leave_a_link_or_an_image_as_literal_text_writes_nothing() {
+    for (body, change) in [("**![i](a.png) caption**\n", None), ("report\n", Some("../attachments/report.pdf"))] {
+        let mut w = W::new(body);
+        let len = w.text(0).chars().count();
+        w.select(0, 0, len);
+        let e = match change {
+            Some(url) => w.run("text.setLink", json!({ "url": url })),
+            None => w.run("text.toggleMark", json!({ "mark": "bold" })),
+        }
+        .unwrap_err();
+        assert_eq!(e.details["reason"], "unrepresentable", "{body:?} {e}");
+        assert_eq!(w.body(), body);
+    }
+}
+
+#[test]
+fn a_reference_link_defined_elsewhere_on_the_page_is_changed_not_doubled() {
+    let mut w = W::new("read [docs][1] now\n\n[1]: https://d.example\n");
+    w.select_text(0, "do");
+    w.link(json!("https://e.example"));
+    assert_eq!(w.body(), "read [docs](https://e.example) now\n\n[1]: https://d.example\n");
+}

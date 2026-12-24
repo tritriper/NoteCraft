@@ -18,7 +18,10 @@ mod patch;
 mod text;
 
 pub use headings::{Heading, headings, marks};
-pub use inline::{Changed, Link, Marks, Piece, Run, Unrepresentable, link_at, pieces, runs, set_link, toggle_mark, write};
+pub use inline::{
+    Changed, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, pieces, reference_definitions, runs, runs_in,
+    set_link, set_link_in, toggle_mark, toggle_mark_in, write,
+};
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};
 pub use text::{TextBlock, TextError, TextKind, render_text};
