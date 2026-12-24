@@ -266,6 +266,22 @@ impl Workspace {
         }
     }
 
+    /// The size and modification time of a regular file, as text that changes when either does;
+    /// `None` when there is no such file. Reads no content.
+    pub fn stamp(&self, path: &RelPath) -> Result<Option<String>, StoreError> {
+        let full = self.confined(path)?;
+        self.refuse_links(path)?;
+        match fs::metadata(&full) {
+            Ok(m) if m.is_file() => {
+                let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                Ok(Some(format!("{}:{}", m.len(), modified.map_or(0, |d| d.as_nanos()))))
+            }
+            Ok(_) => Ok(None),
+            Err(e) if is_absent(&e) => Ok(None),
+            Err(e) => Err(io_error(&full, &e)),
+        }
+    }
+
     /// The entries of a folder, in name order: files, folders, and everything else (links,
     /// devices) as `Other`; links are never followed. An absent folder is empty. Names that are
     /// not UTF-8 are left out. At most 100,000 entries, else an error.

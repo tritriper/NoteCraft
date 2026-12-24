@@ -135,6 +135,45 @@ pub(super) fn unsupported_order() -> CmdError {
         .with_detail("reason", "order_keys_unusable")
 }
 
+/// The bytes of a page's file. A folder without its page has no file, so it reads as empty
+/// without its path being opened: on a case-insensitive file system that path can name another
+/// file.
+pub(super) fn file_bytes(ctx: &Ctx<'_>, page: &Page) -> Result<Option<Vec<u8>>, CmdError> {
+    if page.adopted == Some(Adopted::Folder) {
+        return Ok(Some(Vec::new()));
+    }
+    ctx.read(&page.path)
+}
+
+/// A name as a case-insensitive file system compares it.
+fn case_folded(name: &str) -> String {
+    name.to_uppercase().to_lowercase()
+}
+
+/// The names in `folder`, case folded.
+pub(super) fn folded_names(ctx: &Ctx<'_>, folder: &str) -> Result<HashSet<String>, CmdError> {
+    Ok(ctx.list(folder)?.iter().map(|e| case_folded(&e.name)).collect())
+}
+
+/// Why the file of a folder without its page can never be written; `None` for every other page.
+/// `names` are the [`folded_names`] of the page's folder.
+pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
+    if page.adopted != Some(Adopted::Folder) {
+        return None;
+    }
+    let name = case_folded(page.path.rsplit('/').next().unwrap_or_default());
+    let error = if name == DB_FILE {
+        CmdError::new(ErrorCode::Unsupported, "a folder named `database` cannot become a page: its file would mark a database")
+            .with_detail("reason", "reserved_name")
+    } else if names.contains(&name) {
+        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another case; nothing was written", page.path))
+            .with_detail("reason", "exists")
+    } else {
+        return None;
+    };
+    Some(error.with_detail("path", page.path.as_str()))
+}
+
 /// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
 /// front matter that is not oversized.
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
@@ -149,7 +188,7 @@ pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>),
 
 /// The whole file of a page, conflict markers included.
 pub(super) fn read_source(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
-    let bytes = ctx.read(&page.path)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
+    let bytes = file_bytes(ctx, page)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
         CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
             .with_detail("path", page.path.as_str())
@@ -182,12 +221,28 @@ pub(super) fn unreadable(page: &Page) -> CmdError {
         .with_detail("path", page.path.as_str())
 }
 
+/// The workspace's creation time when it is a `YYYY-MM-DDThh:mm:ssZ` timestamp. The manifest is a
+/// file anyone can edit, so nothing else is copied from it.
+fn workspace_created(ctx: &Ctx<'_>) -> Option<String> {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00Z";
+    let created = ctx.session().workspace()?.manifest().workspace.created.as_deref()?;
+    let fits = created.len() == SHAPE.len() && created.bytes().zip(SHAPE).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == *s });
+    fits.then(|| created.to_string())
+}
+
 /// The text of an adopted file after its first write: a front matter with the derived `id`, the
-/// `title` (the file stem unless the file has one) and `created` (now), then `key`, on top of the
-/// body bytes, which stay as they are (file-format §4.1, ADR 0015).
+/// `title` (the file stem unless the file has one) and `created`, then `key`, on top of the body
+/// bytes, which stay as they are (file-format §4.1, ADR 0015). Everything but `key` is the same
+/// on every clone, so that Git can merge two first writes: `created` is the workspace's, never the
+/// time of the write (ADR 0015, amendment US-L1-17).
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
-    let mut out = if kind == Adopted::NoFrontMatter {
+    if kind == Adopted::Folder
+        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+    {
+        return Err(error);
+    }
+    let mut out = if matches!(kind, Adopted::NoFrontMatter | Adopted::Folder) {
         let (bom, rest) = if text.starts_with('\u{FEFF}') { ("\u{FEFF}", text.get('\u{FEFF}'.len_utf8()..).unwrap_or("")) } else { ("", text) };
         let crlf = rest.contains("\r\n") && !rest.replace("\r\n", "").contains('\n');
         let eol = if crlf { "\r\n" } else { "\n" };
@@ -200,7 +255,13 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
         if name == key || frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == name) {
             continue;
         }
-        let v = if name == "title" { frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")) } else { timestamp(ctx.now_ms()?)? };
+        let v = match name {
+            "title" => frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")),
+            _ => match workspace_created(ctx) {
+                Some(created) => created,
+                None => continue,
+            },
+        };
         out = frontmatter::set_key(&out, name, Some(&v)).map_err(fail)?;
     }
     frontmatter::set_key(&out, key, value).map_err(fail)
@@ -371,6 +432,11 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .with_detail("reason", "conflicted")
             .with_detail("line", marker_line(new) as u64));
     }
+    if page.adopted == Some(Adopted::Folder)
+        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+    {
+        return Err(error);
+    }
     let (new_id, adopted) = check_front_matter(&tree, page, new)?;
     let text = match adopted {
         None => new.to_string(),
@@ -491,7 +557,8 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             if found.is_empty() {
                 return Err(CmdError::new(ErrorCode::NotFound, format!("no page {id}")).with_detail("field", "page"));
             }
-            *found.iter().find(|c| c.path == path).ok_or_else(|| invalid("path", "not a copy of page"))?
+            // A folder without its page has no file: there is no copy to name.
+            *found.iter().find(|c| c.path == path && c.adopted != Some(Adopted::Folder)).ok_or_else(|| invalid("path", "not a copy of page"))?
         }
         None => {
             let page = tree.one(id, Some("page"))?;

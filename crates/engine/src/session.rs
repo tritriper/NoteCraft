@@ -1,7 +1,7 @@
 //! The editing session: `run` is the one entry point for every command.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::history::{Change, History, HistoryEntry, Step};
 use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
 use crate::registry::{Handler, Registry};
+use crate::rescan::{self, Snapshot};
 use crate::roots::{Roots, outside};
 use crate::search::{IndexStatus, SearchCache};
 use crate::workspace::{self, Opened};
@@ -42,6 +43,9 @@ pub struct Session {
     /// absent file. The hash check of a commit compares it with the file under the lock
     /// (ADR 0008 #4).
     seen: RefCell<HashMap<String, Option<String>>>,
+    /// The page files as the session last knew them (at open, after its own writes, at a rescan):
+    /// what `workspace.rescan` compares the disk with.
+    snapshot: Snapshot,
     /// How long a mutating command waits for another writer (ADR 0007 #8).
     lock_wait: Duration,
     /// Which kind of process this is, for the lock record (ADR 0008 #9).
@@ -72,6 +76,7 @@ impl Session {
             recovery_pending: false,
             recovery_blocked: false,
             seen: RefCell::new(HashMap::new()),
+            snapshot: Snapshot::default(),
             lock_wait: LOCK_WAIT,
             process: Process::default(),
             pending: None,
@@ -127,7 +132,7 @@ impl Session {
     }
 
     /// Marks page files (workspace-relative) changed outside the session, so that the next search
-    /// reads them again. The hook of the reload (`workspace.rescan`, US-L1-17): it reads and
+    /// reads them again. Like `workspace.rescan`, but for paths the caller knows: it reads and
     /// writes nothing itself, and ignores a path that cannot be a page.
     pub fn mark_search_stale(&mut self, paths: &[&str]) {
         for path in paths {
@@ -236,8 +241,34 @@ impl Session {
         self.recovery_pending = false;
         self.recovery_blocked = false;
         self.seen.borrow_mut().clear();
+        // A tree too large to read leaves an empty snapshot; the rescan then reports the limit.
+        self.snapshot = self.files.as_deref().and_then(|f| rescan::snapshot(f).ok()).unwrap_or_default();
         *self.search.borrow_mut() = SearchCache::default();
         self.start_index();
+    }
+
+    /// `workspace.rescan` (commands.md §2): compares the page files with what the session knew,
+    /// reloads what differs and drops the undo steps that touch it. Writes nothing.
+    fn rescan(&mut self, params: &Map<String, Value>) -> CmdResult {
+        let scope = rescan::Scope::parse(params)?;
+        let workspace_id = self.workspace.as_ref().map(|w| w.manifest().id_text.clone()).ok_or_else(no_workspace)?;
+        let files = self.files.as_deref().ok_or_else(no_workspace)?;
+        let found =
+            catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope))).map_err(|_| CmdError::internal())??;
+        let reloaded: HashSet<String> = found.reloaded().cloned().collect();
+        if !reloaded.is_empty() {
+            self.history.drop_touching(&reloaded);
+            self.edit.borrow_mut().coalesce = None;
+            self.seen.borrow_mut().retain(|path, _| !reloaded.contains(path));
+        }
+        for path in &reloaded {
+            self.search.get_mut().touch(path);
+            match found.now.get(path) {
+                Some(file) => self.snapshot.insert(path.clone(), file.clone()),
+                None => self.snapshot.remove(path),
+            };
+        }
+        Ok(found.to_json())
     }
 
     /// The gate for commands that change files: read-only first, then the write root.
@@ -316,6 +347,10 @@ impl Session {
             }
             Handler::Undo => self.travel(true, actor),
             Handler::Redo => self.travel(false, actor),
+            Handler::Rescan => {
+                let empty = Map::new();
+                self.rescan(params.as_object().unwrap_or(&empty))
+            }
             Handler::Lifecycle(which) => {
                 let empty = Map::new();
                 let map = params.as_object().unwrap_or(&empty);
@@ -664,8 +699,10 @@ impl Session {
     /// bytes.
     fn committed(&mut self, plan: Vec<Planned>) -> Vec<Change> {
         let mut seen = self.seen.borrow_mut();
+        let (snapshot, files) = (&mut self.snapshot, self.files.as_deref());
         plan.into_iter()
             .map(|p| {
+                rescan::note_written(snapshot, files, &p.path, p.after.as_deref());
                 seen.insert(p.path.clone(), p.after.as_deref().map(digest));
                 Change { path: p.path, before: p.before, after: p.after }
             })

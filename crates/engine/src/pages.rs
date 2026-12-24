@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 
 use notecraft_md::frontmatter::{self, FenceState, MAX_BYTES, Meta, Value as Yaml};
 use notecraft_model::{Id, order};
+use notecraft_store::{PathError, RelPath};
 use serde_json::{Value, json};
 
 use crate::adopted::adopted_id;
@@ -31,6 +32,12 @@ pub(crate) fn strip_md(name: &str) -> Option<&str> {
     ext.eq_ignore_ascii_case(".md").then_some(stem)
 }
 
+/// A path the store refuses to open for the names in it (a colon, a Windows device name, a
+/// trailing dot): foreign folders and files can carry one.
+pub(crate) fn unnameable(path: &str) -> bool {
+    RelPath::parse(path).is_err_and(|e| e != PathError::TooLong)
+}
+
 /// Why a page is an adopted file: a Markdown file NoteCraft did not write (ADR 0015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Adopted {
@@ -42,6 +49,9 @@ pub(crate) enum Adopted {
     /// the reason is `oversized` (over 64 KiB or 1,000 keys) or `unreadable` (not YAML, or an `id`
     /// that is not a valid id).
     Unreadable(&'static str),
+    /// A folder that holds pages and has no `.md` next to it: an untitled page named after the
+    /// folder (file-format §2.0). No file exists until a command first writes it.
+    Folder,
 }
 
 /// A page found on disk.
@@ -186,6 +196,8 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
     let mut tokens = HashSet::new();
     let mut stack = vec![(ROOT.to_string(), 0usize)];
     let mut seen = 0usize;
+    // The child folders that have a `.md` file beside them, readable or not.
+    let mut named: HashSet<String> = HashSet::new();
     while let Some((folder, depth)) = stack.pop() {
         let entries = src.entries(&folder)?;
         seen += entries.len();
@@ -201,11 +213,14 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
             }
             let path = format!("{folder}/{}", e.name);
             match e.kind {
+                // Left alone rather than failing the whole tree (docs/gaps.md).
+                EntryKind::Dir if unnameable(&path) => {}
                 EntryKind::Dir if depth < MAX_DEPTH => stack.push((path, depth + 1)),
                 EntryKind::Dir => return Err(limit()),
                 EntryKind::File => {
                     let Some(stem) = strip_md(&e.name) else { continue };
                     let found = read_page(src, &path, workspace_id);
+                    named.insert(strip_md(&path).unwrap_or(&path).to_string());
                     // An adopted file's name has no short id: it reserves none.
                     if found.as_ref().is_none_or(|(_, _, adopted)| adopted.is_none()) {
                         tokens.insert(stem.rsplit('-').next().unwrap_or(stem).to_ascii_lowercase());
@@ -217,6 +232,10 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
                 EntryKind::Other => {}
             }
         }
+    }
+    if let Some(workspace_id) = workspace_id {
+        let nodes = folder_nodes(&pages, named, workspace_id);
+        pages.extend(nodes);
     }
     pages.sort_by(|a, b| a.path.cmp(&b.path));
     // The page whose child folder a file sits in: the first (by path) of the files that name it.
@@ -231,6 +250,30 @@ pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Resul
         }
     }
     Ok(Tree { pages, tokens })
+}
+
+/// The pages for the folders that hold pages and have no `.md` of their own. A node's id is the
+/// one its file `<folder>.md` would be adopted with, so clones agree on it; when a file elsewhere
+/// already carries that id (the node's file was moved by hand), the folder path with a trailing
+/// `/` is used instead.
+fn folder_nodes(pages: &[Page], mut named: HashSet<String>, workspace_id: &str) -> Vec<Page> {
+    let taken: HashSet<Id> = pages.iter().map(|p| p.id).collect();
+    let mut nodes = Vec::new();
+    for page in pages {
+        let mut folder = page.folder();
+        while folder != ROOT && named.insert(folder.to_string()) {
+            let rel = folder.strip_prefix(ROOT).and_then(|r| r.strip_prefix('/')).unwrap_or(folder);
+            let mut id = adopted_id(workspace_id, &format!("{rel}.md"));
+            if taken.contains(&id) {
+                id = adopted_id(workspace_id, &format!("{rel}/"));
+            }
+            let (parent, name) = folder.rsplit_once('/').unwrap_or((ROOT, folder));
+            let meta = Meta { title: Some(name.to_string()), ..Meta::default() };
+            nodes.push(Page { id, adopted: Some(Adopted::Folder), path: format!("{folder}.md"), meta, parent: None });
+            folder = parent;
+        }
+    }
+    nodes
 }
 
 fn not_found(id: Id, field: Option<&str>) -> CmdError {

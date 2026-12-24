@@ -57,8 +57,7 @@ fn at_l1_10_a_the_title_match_ranks_first_and_the_body_match_has_a_highlighted_s
     assert!(results[0]["score"].as_u64() > results[1]["score"].as_u64());
 }
 
-/// AT-L1-10-b. There is no rescan command before US-L1-17: the test drives the reload hook that the
-/// rescan will call, `Session::mark_search_stale`.
+/// AT-L1-10-b, through the hook for known paths, `Session::mark_search_stale`.
 #[test]
 fn at_l1_10_b_a_file_changed_outside_is_found_as_it_is_after_the_reload() {
     let (dir, mut s) = workspace();
@@ -78,6 +77,30 @@ fn at_l1_10_b_a_file_changed_outside_is_found_as_it_is_after_the_reload() {
     assert_eq!(search(&mut s, json!({ "text": "swifts" })).len(), 1);
     assert!(search(&mut s, json!({ "text": "herons" })).is_empty());
     assert!(search(&mut s, json!({ "text": "crows" })).is_empty());
+}
+
+/// AT-L1-10-b, through the command: whether or not a search built the index before the change.
+#[test]
+fn at_l1_10_b_a_rescan_brings_outside_changes_into_the_search() {
+    for searched_before in [true, false] {
+        let (dir, mut s) = workspace();
+        let id = page(&mut s, "Diary", "about herons\n");
+        page(&mut s, "Gone", "about crows\n");
+        if searched_before {
+            assert_eq!(items(&search(&mut s, json!({ "text": "herons" }))), [id.as_str()]);
+        }
+        let (file, gone) = (file_of(&dir, "diary"), file_of(&dir, "gone"));
+        let changed = std::fs::read_to_string(&file).unwrap().replace("herons", "kingfishers");
+        std::fs::write(&file, changed).unwrap();
+        std::fs::remove_file(&gone).unwrap();
+        std::fs::write(file.with_file_name("by-hand.md"), "about swifts\n").unwrap();
+
+        s.run("workspace.rescan", &json!({}), &Actor::app()).unwrap();
+        assert_eq!(items(&search(&mut s, json!({ "text": "kingfishers" }))), [id.as_str()]);
+        assert_eq!(search(&mut s, json!({ "text": "swifts" })).len(), 1);
+        assert!(search(&mut s, json!({ "text": "herons" })).is_empty());
+        assert!(search(&mut s, json!({ "text": "crows" })).is_empty());
+    }
 }
 
 #[test]

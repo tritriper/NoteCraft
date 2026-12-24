@@ -326,7 +326,8 @@ pub const ROWS: &[Row] = &[
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-PG-10", "merge behaviour is US-L1-19"),
     ("F-DB-03", "rows are L2"),
-    ("F-GT-10", "US-L1-17"),
+    ("F-GT-03", "watcher, rescan on focus and open-page reload are US-L1-13"),
+    ("F-GT-06", "the rebuildable cache is US-L2-14"),
     ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
     ("F-BL-08", "block.insert makes paragraphs and headings only; divider is a later story"),
     ("F-BL-09", "block.insert makes paragraphs and headings only; toggle is a later story"),
