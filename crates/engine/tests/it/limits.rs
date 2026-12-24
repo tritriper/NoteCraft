@@ -1,0 +1,203 @@
+//! US-L1-21: the limits of file-format §10 as the commands apply them, each at the limit and just
+//! past it, through a real workspace.
+
+use std::path::PathBuf;
+
+use notecraft_engine::{Actor, CmdError, Session};
+use serde_json::{Value, json};
+
+use crate::support::*;
+
+/// 10 MiB of Markdown with a whole front matter on top.
+const PAGE_MAX: usize = (10 << 20) + (64 << 10);
+
+struct W {
+    _dir: TempDir,
+    ws: PathBuf,
+    s: Session,
+}
+
+impl W {
+    fn new() -> W {
+        let dir = TempDir::new();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut s = Session::new(registry());
+        let made = s.run("workspace.create", &path_param(&project), &Actor::app()).unwrap();
+        let ws = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
+        W { _dir: dir, ws, s }
+    }
+
+    fn run(&mut self, id: &str, params: Value) -> Result<Value, CmdError> {
+        self.s.run(id, &params, &Actor::app())
+    }
+
+    fn ok(&mut self, id: &str, params: Value) -> Value {
+        self.run(id, params).unwrap_or_else(|e| panic!("{id} failed: {e}"))
+    }
+
+    fn create(&mut self, title: &str) -> (String, String) {
+        let r = self.ok("page.create", json!({ "title": title }));
+        (r["page"].as_str().unwrap().to_string(), r["path"].as_str().unwrap().to_string())
+    }
+
+    fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.ws.join(rel)).unwrap()
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        std::fs::write(self.ws.join(rel), text).unwrap();
+    }
+}
+
+fn reason(e: &CmdError) -> (&str, &str) {
+    (e.code.as_str(), e.details.get("reason").and_then(Value::as_str).unwrap_or(""))
+}
+
+fn notices(v: &Value) -> Vec<&str> {
+    v["notices"].as_array().into_iter().flatten().filter_map(|n| n["code"].as_str()).collect()
+}
+
+/// `text` with a front matter line added so that its closing fence starts `at` bytes in.
+fn padded(text: &str, at: usize) -> String {
+    let close = text.find("\n---\n").unwrap() + 1;
+    let pad = at - close - "pad: \n".len();
+    format!("{}pad: {}\n{}", &text[..close], "v".repeat(pad), &text[close..])
+}
+
+#[test]
+fn a_command_that_would_write_over_64_kib_of_front_matter_is_refused() {
+    let mut w = W::new();
+    let (id, path) = w.create("A");
+    let base = w.read(&path);
+    let added = "icon: \u{1F4C4}\n".len();
+
+    w.write(&path, &padded(&base, 65536 - added));
+    w.ok("page.setIcon", json!({ "page": id, "icon": "\u{1F4C4}" }));
+
+    let over = padded(&base, 65536 - added + 1);
+    w.write(&path, &over);
+    let e = w.run("page.setIcon", json!({ "page": id, "icon": "\u{1F4C4}" })).unwrap_err();
+    assert_eq!(reason(&e), ("invalid_params", "frontMatterTooLarge"), "{e}");
+    // The copy gets " (copy)" in its title: a full block has no room for it.
+    w.write(&path, &padded(&base, 65536));
+    let e = w.run("page.duplicate", json!({ "page": id })).unwrap_err();
+    assert_eq!(reason(&e), ("invalid_params", "frontMatterTooLarge"), "{e}");
+    w.write(&path, &over);
+
+    let rev = w.ok("page.get", json!({ "page": id, "format": "source" }))["rev"].clone();
+    let e = w.run("page.setMarkdown", json!({ "page": id, "text": padded(&base, 65537), "expectedRev": rev })).unwrap_err();
+    assert_eq!(reason(&e), ("invalid_params", "frontMatterTooLarge"), "{e}");
+    w.ok("page.setMarkdown", json!({ "page": id, "text": padded(&base, 65536), "expectedRev": rev }));
+}
+
+#[test]
+fn a_page_over_10_mib_opens_read_only_with_a_notice_and_is_never_written() {
+    let mut w = W::new();
+    let (id, path) = w.create("Big");
+    let base = w.read(&path);
+    let body = |total: usize| {
+        let mut text = format!("{base}\n");
+        while text.len() < total {
+            let n = (total - text.len()).min(100);
+            text.push_str(&"w".repeat(n - 1));
+            text.push('\n');
+        }
+        text
+    };
+
+    w.write(&path, &body(PAGE_MAX));
+    let got = w.ok("page.get", json!({ "page": id }));
+    assert!(got["readOnly"].is_null() && !notices(&got).contains(&"page_too_large"));
+    w.ok("page.setIcon", json!({ "page": id, "icon": null }));
+
+    // Just past the limit, and past what the store reads at all.
+    for total in [PAGE_MAX + 1, PAGE_MAX + (1 << 20)] {
+        let text = body(total);
+        w.write(&path, &text);
+        for format in ["markdown", "blocks", "source", "outline"] {
+            let got = w.ok("page.get", json!({ "page": id, "format": format }));
+            assert_eq!(got["readOnly"], json!(true), "{format}");
+            assert_eq!(notices(&got), ["page_too_large"], "{format}");
+        }
+        for (command, params) in [
+            ("page.rename", json!({ "page": id, "title": "Other" })),
+            ("page.setIcon", json!({ "page": id, "icon": "\u{1F4C4}" })),
+            ("block.insert", json!({ "page": id, "type": "paragraph", "markdown": "x" })),
+            ("page.trash", json!({ "page": id })),
+        ] {
+            let e = w.run(command, params).unwrap_err();
+            assert_eq!(reason(&e), ("read_only", "pageTooLarge"), "{command}: {e}");
+        }
+        assert_eq!(w.read(&path), text, "written at {total}");
+    }
+}
+
+#[test]
+fn a_command_that_would_grow_a_page_past_10_mib_is_refused() {
+    let mut w = W::new();
+    let (id, path) = w.create("Full");
+    let mut text = w.read(&path);
+    text.push('\n');
+    while text.len() < PAGE_MAX - 200 {
+        text.push_str(&"w".repeat(99));
+        text.push('\n');
+    }
+    w.write(&path, &text);
+    let e = w.run("block.insert", json!({ "page": id, "type": "paragraph", "markdown": "y".repeat(1000) })).unwrap_err();
+    assert_eq!(reason(&e), ("invalid_params", "pageTooLarge"), "{e}");
+    assert_eq!(w.read(&path), text);
+    w.ok("block.insert", json!({ "page": id, "type": "paragraph", "markdown": "y" }));
+}
+
+#[test]
+fn a_title_over_1000_characters_is_refused_by_commands_and_truncated_when_read() {
+    let mut w = W::new();
+    let (id, path) = w.create(&"t".repeat(1000));
+    let e = w.run("page.create", json!({ "title": "t".repeat(1001) })).unwrap_err();
+    assert_eq!(e.code.as_str(), "invalid_params");
+
+    let base = w.read(&path);
+    let long = base.replace(&"t".repeat(1000), &"é".repeat(1500));
+    let rev = w.ok("page.get", json!({ "page": id, "format": "source" }))["rev"].clone();
+    let e = w.run("page.setMarkdown", json!({ "page": id, "text": long, "expectedRev": rev })).unwrap_err();
+    assert_eq!(e.code.as_str(), "invalid_params", "{e}");
+
+    // Written by another tool: shown cut, kept whole.
+    w.write(&path, &long);
+    let title = w.ok("page.get", json!({ "page": id }))["title"].as_str().unwrap().to_string();
+    assert_eq!(title, "é".repeat(1000));
+    let listed = w.ok("page.list", json!({}));
+    assert_eq!(listed["items"][0]["title"].as_str().unwrap().chars().count(), 1000);
+    assert_eq!(w.read(&path), long);
+    // Source mode still edits the rest of such a page.
+    let rev = w.ok("page.get", json!({ "page": id, "format": "source" }))["rev"].clone();
+    w.ok("page.setMarkdown", json!({ "page": id, "text": format!("{long}more\n"), "expectedRev": rev }));
+}
+
+#[test]
+fn pages_nest_32_folders_deep_and_no_deeper() {
+    let mut w = W::new();
+    let mut parent = w.create("p0").0;
+    // The 33rd page sits in 32 folders below pages/.
+    for n in 1..=32 {
+        parent = w.ok("page.create", json!({ "title": format!("p{n}"), "parent": parent }))["page"].as_str().unwrap().to_string();
+    }
+    let e = w.run("page.create", json!({ "title": "deeper", "parent": parent })).unwrap_err();
+    assert_eq!(reason(&e), ("invalid_params", "depth"), "{e}");
+}
+
+#[test]
+fn undo_keeps_1000_steps_and_says_when_it_first_drops_one() {
+    let mut w = W::new();
+    let (id, _) = w.create("Steps");
+    let icons = ["\u{1F4C4}", "\u{1F4DD}"];
+    let set = |w: &mut W, n: usize| w.ok("page.setIcon", json!({ "page": id, "icon": icons[n % 2] }));
+    for n in 1..1000 {
+        assert!(notices(&set(&mut w, n)).is_empty(), "step {n}");
+    }
+    assert_eq!(w.s.history().len(), 1000);
+    assert_eq!(notices(&set(&mut w, 1000)), ["undo_history_trimmed"]);
+    assert_eq!(w.s.history().len(), 1000);
+    assert!(notices(&set(&mut w, 1001)).is_empty(), "told once");
+}

@@ -13,6 +13,7 @@ mod gate_2_3;
 mod hostile;
 mod icon_duplicate;
 mod inline;
+mod limits;
 mod links;
 mod lists;
 mod lock;

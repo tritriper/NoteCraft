@@ -17,9 +17,10 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
+use super::page::{PAGE_FILE_MAX, invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
+use crate::conflicts;
 use crate::ctx::Ctx;
 use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -646,6 +647,7 @@ fn text_error(e: TextError, field: &str) -> CmdError {
         TextError::LineBreak => "a heading is one line",
         TextError::BlankLine => "a blank line would split this block in two; make a new block instead",
         TextError::ReservedForm => "this text has the form the file keeps for an image, an attachment or an embedded view; it is not text",
+        TextError::LineTooLong => "a line of a block is at most 1 MiB",
         TextError::Unrepresentable => "this text cannot be written as a block: it would read back as something else",
     };
     invalid(field, message).with_detail("reason", e.reason())
@@ -659,12 +661,16 @@ fn locate(tree: &Tree, id: Id, write: bool) -> Result<Page, CmdError> {
 
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     let (text, bytes) = read_text(ctx, &page)?;
+    open_text(ctx, page, write, text, &bytes)
+}
+
+fn open_text(ctx: &Ctx<'_>, page: Page, write: bool, text: String, bytes: &[u8]) -> Result<Open, CmdError> {
     if write && matches!(page.adopted, Some(Adopted::Unreadable(_))) {
         return Err(unreadable(&page));
     }
     let doc = Document::parse(&text);
     let blocks = contents(&doc);
-    let dg = digest(&bytes);
+    let dg = digest(bytes);
     let known = ctx.session().block_ids().borrow().get(&page.path, &dg).filter(|v| v.len() == blocks.len()).cloned();
     let ids = match known {
         Some(v) => v,
@@ -756,6 +762,27 @@ fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
 }
 
 // ---- page.get ----
+
+/// Of a page over 10 MiB, its first whole lines up to that size: what `page.get` shows of it.
+/// `None` for any other page.
+fn first_part(ctx: &Ctx<'_>, page: &Page) -> Result<Option<String>, CmdError> {
+    let Some(mut bytes) = ctx.peek(&page.path, PAGE_FILE_MAX + 1)?.filter(|b| b.len() > PAGE_FILE_MAX) else { return Ok(None) };
+    bytes.truncate(PAGE_FILE_MAX);
+    if let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
+        bytes.truncate(end + 1);
+    }
+    // A single long line can be cut inside a character.
+    if let Err(e) = std::str::from_utf8(&bytes)
+        && e.error_len().is_none()
+    {
+        bytes.truncate(e.valid_up_to());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
+            .with_detail("path", page.path.as_str())
+            .with_detail("reason", "utf8")
+    })
+}
 
 /// The most of one side or copy of a conflict that an error carries, in bytes.
 const SIDE_MAX: usize = 1 << 20;
@@ -889,16 +916,30 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     if wanted && matches!(format, Some("outline" | "source")) {
         return Err(invalid("format", "the outline and the source are of the whole page; ask for them without a section"));
     }
+    let large = first_part(ctx, &page)?;
     let Some(o) = out.as_object_mut() else { return Err(CmdError::internal()) };
+    if large.is_some() {
+        let message = "This page is over 10 MiB: it opens read-only and shows only its first 10 MiB";
+        o.insert("readOnly".to_string(), json!(true));
+        o.insert("truncated".to_string(), json!(true));
+        o.insert("notices".to_string(), json!([{ "code": "page_too_large", "message": message, "path": page.path }]));
+    }
     if format == Some("source") {
         // The file as it is, conflicted or unreadable included: nothing is parsed.
-        let (text, bytes) = read_source(ctx, &page)?;
+        let (text, bytes) = match large {
+            Some(text) => (text.clone(), text.into_bytes()),
+            None => read_source(ctx, &page)?,
+        };
         o.insert("rev".to_string(), json!(rev_of(&bytes)));
         o.insert("markdown".to_string(), json!(text));
         return Ok(out);
     }
     let conflicted = page.clone();
-    let open = open_page(ctx, page, false).map_err(|e| with_sides(ctx, &conflicted, e))?;
+    let open = match large {
+        Some(text) if !frontmatter::has_conflict_markers(&text) => open_text(ctx, page, false, text.clone(), text.as_bytes())?,
+        Some(_) => return Err(conflicts::has_markers(&page.path)),
+        None => open_page(ctx, page, false).map_err(|e| with_sides(ctx, &conflicted, e))?,
+    };
     o.insert("rev".to_string(), json!(rev_of(open.text.as_bytes())));
     let mut part = None;
     if wanted {

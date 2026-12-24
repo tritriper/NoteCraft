@@ -10,7 +10,7 @@
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use crate::text::{has_blank_line, read, render_text, unescape_line};
-use crate::{BlockKind, Document, TextError, TextKind, options};
+use crate::{BlockKind, Document, TextError, TextKind, has_long_line, options};
 
 /// The most levels of items a list can have (file-format §10: block nesting depth 32).
 pub const MAX_LIST_DEPTH: u8 = 32;
@@ -183,7 +183,7 @@ fn item_text(content: &str) -> Option<String> {
 /// The items of a list block's source, in file order; `None` when the model cannot hold it.
 pub(crate) fn read_list(src: &str) -> Option<Vec<ListItem>> {
     // A lone CR cannot be written back.
-    if src.replace("\r\n", "").contains('\r') {
+    if src.replace("\r\n", "").contains('\r') || has_long_line(src) {
         return None;
     }
     found(src)?

@@ -11,7 +11,7 @@ use notecraft_md::{Heading, headings, marks};
 use serde_json::{Map, Value, json};
 
 use super::block::{final_text, open_param};
-use super::page::{invalid, rev_of};
+use super::page::{PAGE_MAX, invalid, rev_of};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::registry::{CommandSpec, Handler};
@@ -20,7 +20,6 @@ use crate::session::Session;
 
 /// A page after the replacement, in bytes (the page file limit, file-format §10), front matter
 /// included.
-const PAGE_MAX: usize = 10 << 20;
 /// Most candidates an ambiguous heading lists.
 const CANDIDATES_MAX: usize = 50;
 /// A heading text parameter, in characters.

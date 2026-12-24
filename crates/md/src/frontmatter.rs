@@ -658,6 +658,10 @@ pub fn set_key(text: &str, key: &str, value: Option<&str>) -> Result<String, Set
         return Err(FrontMatterError::TooLarge);
     }
     parse(&out)?;
+    // A key added to a block that holds the most keys would make it one that cannot be read.
+    if value.is_some() {
+        read_entries(&out)?;
+    }
     Ok(out)
 }
 

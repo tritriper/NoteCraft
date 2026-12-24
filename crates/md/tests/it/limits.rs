@@ -1,0 +1,71 @@
+//! US-L1-21: the limits of file-format §10 and §4.0 that the Markdown layer applies, each at the
+//! limit and just past it.
+
+use notecraft_md::frontmatter::{self, FenceState, FrontMatterError, MAX_BYTES, MAX_KEYS, MAX_LIST, Value};
+use notecraft_md::{Document, MAX_LINE_BYTES, TextError, TextKind, render_text};
+
+/// A page whose closing fence starts `at` bytes into the file.
+fn front_matter(at: usize) -> String {
+    let head = "---\nk: ";
+    format!("{head}{}\n---\nbody\n", "v".repeat(at - head.len() - 1))
+}
+
+#[test]
+fn front_matter_is_read_and_written_up_to_64_kib() {
+    let fits = front_matter(MAX_BYTES);
+    assert_eq!(frontmatter::fence_state(&fits), FenceState::Closed);
+    let over = front_matter(MAX_BYTES + 1);
+    assert_eq!(frontmatter::fence_state(&over), FenceState::TooLarge);
+    assert_eq!(frontmatter::read_meta(&over), Err(FrontMatterError::TooLarge));
+
+    // A key that brings the block to the limit is written; one byte more is refused.
+    let line = "title: x\n".len();
+    let room = front_matter(MAX_BYTES - line);
+    assert!(frontmatter::set_key(&room, "title", Some("x")).is_ok());
+    assert_eq!(frontmatter::set_key(&room, "title", Some("xx")), Err(FrontMatterError::TooLarge));
+}
+
+#[test]
+fn front_matter_holds_up_to_1000_keys() {
+    let page = |keys: usize| format!("---\n{}---\n", (0..keys).map(|i| format!("k{i}: 1\n")).collect::<String>());
+    assert_eq!(frontmatter::fence_state(&page(MAX_KEYS)), FenceState::Closed);
+    assert_eq!(frontmatter::fence_state(&page(MAX_KEYS + 1)), FenceState::TooLarge);
+    assert!(frontmatter::set_key(&page(MAX_KEYS - 1), "title", Some("x")).is_ok());
+    assert_eq!(frontmatter::set_key(&page(MAX_KEYS), "title", Some("x")), Err(FrontMatterError::TooLarge));
+}
+
+#[test]
+fn a_list_value_over_1000_items_stays_raw() {
+    let value = |n: usize| {
+        let text = format!("---\nk: [{}]\n---\n", vec!["a"; n].join(","));
+        frontmatter::read_entries(&text).unwrap().remove(0).value
+    };
+    assert!(matches!(value(MAX_LIST), Value::List(_)));
+    assert_eq!(value(MAX_LIST + 1), Value::Raw);
+}
+
+#[test]
+fn a_line_over_1_mib_is_kept_as_raw_text() {
+    let line = |n: usize| "a".repeat(n);
+    for (text, modelled) in [(line(MAX_LINE_BYTES), true), (line(MAX_LINE_BYTES + 1), false)] {
+        let source = format!("{text}\n");
+        let doc = Document::parse(&source);
+        assert_eq!(doc.text_block(0).is_some(), modelled);
+        assert_eq!(doc.write(), source);
+        assert_eq!(render_text(TextKind::Paragraph, &text).is_ok(), modelled);
+    }
+    assert_eq!(render_text(TextKind::Paragraph, &line(MAX_LINE_BYTES + 1)), Err(TextError::LineTooLong));
+    let item = |n: usize| format!("- {}\n", line(n));
+    assert!(Document::parse(&item(MAX_LINE_BYTES - 2)).list_items(0).is_some());
+    assert!(Document::parse(&item(MAX_LINE_BYTES - 1)).list_items(0).is_none());
+}
+
+#[test]
+fn lists_nest_32_levels_and_deeper_is_raw_text() {
+    let list = |levels: usize| (0..levels).map(|d| format!("{}- x\n", "  ".repeat(d))).collect::<String>();
+    assert!(Document::parse(&list(32)).list_items(0).is_some());
+    let deep = list(33);
+    let doc = Document::parse(&deep);
+    assert!(doc.list_items(0).is_none());
+    assert_eq!(doc.write(), deep);
+}

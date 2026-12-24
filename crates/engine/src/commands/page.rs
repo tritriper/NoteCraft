@@ -21,9 +21,15 @@ use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
 
 /// A title, in characters (file-format §10).
-const TITLE_MAX: usize = 1_000;
+pub(crate) const TITLE_MAX: usize = 1_000;
 /// Whole-page Markdown, in bytes (commands.md §1.0: the page file limit, file-format §10).
-const MARKDOWN_MAX: usize = 10 << 20;
+/// The most Markdown a page holds (file-format §10).
+pub(crate) const PAGE_MAX: usize = 10 << 20;
+/// The largest page file: 10 MiB with a whole front matter on top, so that the biggest Markdown
+/// `page.create` takes makes a page that can still be changed. A bigger file opens read-only, and
+/// no command makes one.
+pub(crate) const PAGE_FILE_MAX: usize = PAGE_MAX + frontmatter::MAX_BYTES;
+const MARKDOWN_MAX: usize = PAGE_MAX;
 /// The longest icon parameter, in characters (one emoji sequence).
 const ICON_MAX: usize = emoji::MAX_CHARS;
 /// What a refused icon is told.
@@ -186,6 +192,9 @@ pub(super) fn barred(ctx: &Ctx<'_>, page: &Page, names: &HashSet<String>) -> Opt
 /// front matter that is not oversized.
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
     let (text, bytes) = read_source(ctx, page)?;
+    if bytes.len() > PAGE_FILE_MAX {
+        return Err(page_too_large(page));
+    }
     if frontmatter::has_conflict_markers(&text) {
         return Err(conflicts::has_markers(&page.path));
     }
@@ -194,7 +203,12 @@ pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>),
 
 /// The whole file of a page, conflict markers included.
 pub(super) fn read_source(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
-    let bytes = file_bytes(ctx, page)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
+    let bytes = file_bytes(ctx, page)
+        // The store does not read a file far over the limit: say why.
+        .map_err(|e| {
+            if ctx.peek(&page.path, PAGE_FILE_MAX + 1).is_ok_and(|h| h.is_some_and(|h| h.len() > PAGE_FILE_MAX)) { page_too_large(page) } else { e }
+        })?
+        .ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
     let text = String::from_utf8(bytes.clone()).map_err(|_| {
         CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
             .with_detail("path", page.path.as_str())
@@ -203,13 +217,22 @@ pub(super) fn read_source(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>
     Ok((text, bytes))
 }
 
+fn page_too_large(page: &Page) -> CmdError {
+    CmdError::new(ErrorCode::ReadOnly, format!("{}: the page is over 10 MiB; it is read-only", page.path))
+        .with_detail("reason", "pageTooLarge")
+        .with_detail("path", page.path.as_str())
+}
+
+/// `invalid_params`: the command would write a front matter over the limit (file-format §10).
+pub(super) fn front_matter_too_large(path: &str) -> CmdError {
+    CmdError::invalid(None, format!("{path}: the front matter would be over 64 KiB or 1,000 keys; nothing was written"))
+        .with_detail("reason", "frontMatterTooLarge")
+        .with_detail("path", path)
+}
+
 fn front_matter_error(page: &Page, e: frontmatter::FrontMatterError) -> CmdError {
     match e {
-        frontmatter::FrontMatterError::TooLarge => {
-            CmdError::new(ErrorCode::ReadOnly, format!("{}: the front matter is larger than 64 KiB", page.path))
-                .with_detail("reason", "oversized")
-                .with_detail("path", page.path.as_str())
-        }
+        frontmatter::FrontMatterError::TooLarge => front_matter_too_large(&page.path),
         frontmatter::FrontMatterError::Missing | frontmatter::FrontMatterError::Unreadable => {
             CmdError::new(ErrorCode::Corrupt, format!("{}: the front matter cannot be read", page.path))
                 .with_detail("reason", "front_matter")
@@ -433,7 +456,9 @@ fn check_front_matter(tree: &Tree, page: &Page, text: &str) -> Result<(Id, Optio
     match frontmatter::fence_state(text) {
         frontmatter::FenceState::Absent if own => return Err(id_missing()),
         frontmatter::FenceState::Absent => return Ok((page.id, Some(Adopted::NoFrontMatter))),
-        frontmatter::FenceState::TooLarge => return Err(invalid_text(1, "the front matter is over 64 KiB or 1,000 keys")),
+        frontmatter::FenceState::TooLarge => {
+            return Err(invalid_text(1, "the front matter is over 64 KiB or 1,000 keys").with_detail("reason", "frontMatterTooLarge"));
+        }
         frontmatter::FenceState::Unreadable => return Err(invalid_text(frontmatter::error_line(text), "the front matter cannot be read")),
         frontmatter::FenceState::Closed => {}
     }
@@ -470,6 +495,9 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let was_marked = frontmatter::has_conflict_markers(&old);
     // A conflicted page is repaired wherever it is, the trash included.
     let page = if was_marked { found } else { tree.live(id, Some("page"))? };
+    if !was_marked && bytes.len() > PAGE_FILE_MAX {
+        return Err(page_too_large(page));
+    }
     let current = rev_of(&bytes);
     let want = p.get("expectedRev").and_then(Value::as_str).unwrap_or("");
     if want != current {
@@ -500,6 +528,13 @@ fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         return Ok(json!({ "page": now.to_string(), "rev": rev_of(new.as_bytes()), "conflicted": true }));
     }
     let (new_id, adopted) = check_front_matter(&tree, page, new)?;
+    // A long title written by another tool may stay; a command writes none.
+    let title_of = |text: &str| frontmatter::read_meta(text).ok().and_then(|m| m.title);
+    if let Some(title) = title_of(new).filter(|t| t.chars().count() > TITLE_MAX)
+        && title_of(&old) != Some(title)
+    {
+        return Err(invalid_text(frontmatter::key_line(new, "title").unwrap_or(1), "the title is over 1,000 characters"));
+    }
     // A conflict on the `id` line is settled with one of the two ids, not a third.
     let sides = if was_marked { conflict_ids(&old) } else { Vec::new() };
     if sides.len() > 1 && (adopted.is_some() || !sides.contains(&new_id)) {
