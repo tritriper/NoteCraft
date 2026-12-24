@@ -473,3 +473,15 @@ fn link_list_is_paged_and_refuses_what_it_cannot_answer() {
     assert_eq!(listed(&mut w, json!({ "page": b.id })).1, 1);
     assert_eq!(listed(&mut w, json!({ "page": a.id })).1, 3);
 }
+
+#[test]
+fn a_step_taken_back_cannot_be_redone() {
+    let mut w = W::new();
+    let a = w.page("A", "one\n");
+    let before = w.text(&a);
+    let block = run(&mut w.s, "page.get", json!({ "page": a.id, "format": "blocks" }))["blocks"][0]["block"].clone();
+    run(&mut w.s, "block.setText", json!({ "page": a.id, "block": block, "markdown": "refused" }));
+    w.s.take_back(&Actor::app()).unwrap();
+    assert_eq!(w.text(&a), before);
+    assert!(!w.s.can_redo() && w.s.can_undo(), "the step before it stays");
+}

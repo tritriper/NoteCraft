@@ -171,6 +171,14 @@ impl Session {
         }
     }
 
+    /// Undoes the newest step and forgets it, so that redo cannot bring back what was refused:
+    /// for a caller that made a change, read it back and does not keep it.
+    pub fn take_back(&mut self, actor: &Actor) -> Result<(), CmdError> {
+        self.run("edit.undo", &Value::Object(Map::new()), actor)?;
+        self.history.redo.pop_back();
+        Ok(())
+    }
+
     /// The marks armed for the text typed next, by the names `text.toggleMark` takes, each with
     /// whether that text gets it or is to be without it. Empty without an armed mark.
     pub fn armed_marks(&self) -> Vec<(&'static str, bool)> {
