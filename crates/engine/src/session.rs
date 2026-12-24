@@ -179,6 +179,11 @@ impl Session {
         Ok(())
     }
 
+    /// Drops the armed marks: for a window whose caret left the text without a command.
+    pub fn disarm(&mut self) {
+        self.edit.borrow_mut().armed = None;
+    }
+
     /// The marks armed for the text typed next, by the names `text.toggleMark` takes, each with
     /// whether that text gets it or is to be without it. Empty without an armed mark.
     pub fn armed_marks(&self) -> Vec<(&'static str, bool)> {

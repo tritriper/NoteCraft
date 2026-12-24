@@ -418,23 +418,26 @@ fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 }
 
 pub(crate) fn specs() -> [CommandSpec; 2] {
-    [CommandSpec {
-        id: "link.list",
-        label: "List links",
-        location: "Page › Links",
-        shortcut: None,
-        params: ParamsSchema(&LIST_FIELDS),
-        mutates: false,
-        enabled,
-        run: Handler::Apply(list),
-    }, CommandSpec {
-        id: "link.backlinks",
-        label: "Show backlinks",
-        location: "Page › Linked from",
-        shortcut: None,
-        params: ParamsSchema(&BACKLINKS_FIELDS),
-        mutates: false,
-        enabled,
-        run: Handler::Apply(backlinks),
-    }]
+    [
+        CommandSpec {
+            id: "link.list",
+            label: "List links",
+            location: "Page › Links",
+            shortcut: None,
+            params: ParamsSchema(&LIST_FIELDS),
+            mutates: false,
+            enabled,
+            run: Handler::Apply(list),
+        },
+        CommandSpec {
+            id: "link.backlinks",
+            label: "Show backlinks",
+            location: "Page › Linked from",
+            shortcut: None,
+            params: ParamsSchema(&BACKLINKS_FIELDS),
+            mutates: false,
+            enabled,
+            run: Handler::Apply(backlinks),
+        },
+    ]
 }

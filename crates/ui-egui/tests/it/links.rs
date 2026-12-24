@@ -453,3 +453,110 @@ fn commands_of_another_client_keep_the_link_field_and_refresh_linked_from() {
     settle(&mut h);
     assert!(h.query_by_role_and_label(Role::Button, "Other").is_some(), "Linked from lists the page just edited");
 }
+
+/// What the window asked the system over the next frames: addresses to open, texts to copy.
+fn asked(h: &mut H) -> (Vec<String>, Vec<String>) {
+    let (mut opened, mut copied) = (Vec::new(), Vec::new());
+    for _ in 0..4 {
+        h.step();
+        for command in &h.output().platform_output.commands {
+            match command {
+                egui::OutputCommand::OpenUrl(open) => opened.push(open.url.clone()),
+                egui::OutputCommand::CopyText(text) => copied.push(text.clone()),
+                _ => {}
+            }
+        }
+    }
+    h.run();
+    (opened, copied)
+}
+
+fn press_button(h: &mut H, label: &str) -> (Vec<String>, Vec<String>) {
+    h.get_by_role_and_label(Role::Button, label).click();
+    asked(h)
+}
+
+#[test]
+fn web_and_mail_links_open_on_a_click_and_another_scheme_asks_first() {
+    let mut ws = Ws::new("web");
+    let a = ws.page("Script", "[site](https://a.example/x) [mail](mailto:a@b.example) <https://auto.example> [call](tel:+3312)\n");
+    let mut h = ws.window(&a);
+    for (words, url) in [("site", "https://a.example/x"), ("mail", "mailto:a@b.example"), ("https://auto.example", "https://auto.example")] {
+        h.get_by_role_and_label(Role::Link, words).click();
+        assert_eq!(asked(&mut h).0, [url], "{words}");
+    }
+    h.get_by_role_and_label(Role::Link, "call").click();
+    assert!(asked(&mut h).0.is_empty(), "asked first");
+    h.get_by_label("Open this address?");
+    h.get_by_label("tel:+3312");
+    assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused());
+    assert!(press_button(&mut h, "Cancel").0.is_empty());
+    assert!(h.query_by_label("Open this address?").is_none());
+    h.get_by_role_and_label(Role::Link, "call").click();
+    h.run();
+    assert_eq!(press_button(&mut h, "Open address").0, ["tel:+3312"]);
+}
+
+#[test]
+fn at_l1_09_f_a_click_on_a_javascript_or_file_link_opens_nothing_and_leaves_the_file() {
+    let mut ws = Ws::new("never");
+    let a =
+        ws.page("Script", "[run](javascript:alert) [disk](file:///etc/passwd) [sly](&#106;avascript:x) [pct](%6Aavascript:x) <data:text/plain,x>\n");
+    let before = a.text();
+    let mut h = ws.window(&a);
+    for words in ["run", "disk", "sly", "pct", "data:text/plain,x"] {
+        assert!(described(&h, words).contains("never opened"), "{words}: {}", described(&h, words));
+        h.get_by_role_and_label(Role::Link, words).click();
+        let (opened, _) = asked(&mut h);
+        assert!(opened.is_empty(), "{words}: {opened:?}");
+        assert!(h.state().status().contains("never opened"), "{}", h.state().status());
+    }
+    assert_eq!(a.text(), before);
+}
+
+#[test]
+fn the_menu_of_a_web_link_opens_edits_copies_and_removes_it() {
+    let mut ws = Ws::new("menu");
+    let a = ws.page("Script", "[site](https://a.example) end\n");
+    let mut h = ws.window(&a);
+    let menu = |h: &mut H| {
+        at_end(h, 0);
+        press(h, Modifiers::COMMAND, Key::Home);
+        key(h, Key::ArrowRight);
+        key(h, Key::ArrowRight);
+        press(h, Modifiers::ALT, Key::Enter);
+    };
+    menu(&mut h);
+    assert!(h.get_by_role_and_label(Role::Button, "Open address").is_focused());
+    assert_eq!(press_button(&mut h, "Open address").0, ["https://a.example"]);
+    menu(&mut h);
+    assert_eq!(press_button(&mut h, "Copy address").1, ["https://a.example"]);
+    menu(&mut h);
+    press_button(&mut h, "Edit link");
+    assert_eq!(h.get_by_role(Role::TextInput).accesskit_node().value().as_deref(), Some("https://a.example"));
+    key(&mut h, Key::Escape);
+    menu(&mut h);
+    press_button(&mut h, "Remove link");
+    assert_eq!(a.body(), "site end\n");
+}
+
+#[test]
+fn a_refused_mention_cannot_be_redone() {
+    let mut ws = Ws::new("refused");
+    ws.page("Harbour", "about\n");
+    let a = ws.page("Script", "__note__\n");
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    for _ in 0..2 {
+        key(&mut h, Key::ArrowLeft);
+    }
+    type_text(&mut h, " ");
+    type_text(&mut h, "@");
+    let before = a.text();
+    type_text(&mut h, "harb");
+    key(&mut h, Key::Enter);
+    assert!(h.state().status().contains("cannot be written"), "{}", h.state().status());
+    assert_eq!(a.text(), before);
+    assert!(h.state_mut().run_command("edit.redo", &json!({})).is_err(), "nothing to redo");
+    assert_eq!(a.text(), before, "redo must not write what was refused");
+}

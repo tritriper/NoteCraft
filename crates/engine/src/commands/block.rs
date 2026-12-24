@@ -17,9 +17,9 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::ops::Range;
 
-use super::tree::FILE_MAX;
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::section::{HEADING_MAX, find, sections};
+use super::tree::FILE_MAX;
 use crate::address::refused_scheme;
 use crate::blocks::{Armed, PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
@@ -1280,7 +1280,12 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
     // Marks armed at this caret, by this client, in this version of the page; used once.
     let armed = ctx.session().edit_state().borrow_mut().armed.take().filter(|a| {
-        c.from == c.to && a.page == c.open.page.id && a.block == c.block && a.at == c.from && a.actor == *ctx.actor() && a.rev == rev_of(c.open.text.as_bytes())
+        c.from == c.to
+            && a.page == c.open.page.id
+            && a.block == c.block
+            && a.at == c.from
+            && a.actor == *ctx.actor()
+            && a.rev == rev_of(c.open.text.as_bytes())
     });
     let ins: Vec<char> = typed.chars().collect();
     let page = c.open.page.id;
