@@ -29,6 +29,32 @@ pub struct Heading {
     pub toggle: bool,
 }
 
+/// A stretch of a body that is read differently from the text around it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stretch {
+    /// A code block, inside this many quotes.
+    Code { quotes: usize },
+    /// A heading of any level.
+    Heading,
+}
+
+/// Where the code blocks and headings of `body` (a file without its front matter) stand, at any
+/// depth: in quotes, list items and toggles too. In order, none inside another. Never fails.
+pub fn code_and_headings(body: &str) -> Vec<(Range<usize>, Stretch)> {
+    let mut out = Vec::new();
+    let mut quotes = 0usize;
+    for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::BlockQuote(_)) => quotes += 1,
+            Event::End(TagEnd::BlockQuote(_)) => quotes = quotes.saturating_sub(1),
+            Event::Start(Tag::CodeBlock(_)) => out.push((span, Stretch::Code { quotes })),
+            Event::Start(Tag::Heading { .. }) => out.push((span, Stretch::Heading)),
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The top-level headings of `source`, a whole file or a fragment. Never fails.
 pub fn headings(source: &str) -> Vec<Heading> {
     let mut out = marks(source);
@@ -41,9 +67,6 @@ pub fn headings(source: &str) -> Vec<Heading> {
 pub fn marks(source: &str) -> Vec<Heading> {
     let (_, body) = frontmatter::split_front_matter(source.strip_prefix('\u{FEFF}').unwrap_or(source));
     let base = source.len() - body.len();
-    let mut options = options();
-    // The front matter is already cut off; a later `---` pair hides no heading.
-    options.remove(pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     let lines = LineStarts::new(body);
     let mut out: Vec<Heading> = Vec::new();
     let mut current: Option<Heading> = None;
@@ -51,7 +74,7 @@ pub fn marks(source: &str) -> Vec<Heading> {
     let mut open: Vec<(usize, Option<u8>)> = Vec::new();
     let mut toggles: Vec<Toggle> = Vec::new();
     let mut depth = 0usize;
-    for (event, span) in Parser::new_ext(body, options).into_offset_iter() {
+    for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
         match event {
             Event::Start(tag) => {
                 if depth == 0 {

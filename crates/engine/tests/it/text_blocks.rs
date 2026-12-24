@@ -139,7 +139,7 @@ fn inserting_and_deleting_around_indented_code_keeps_its_indentation() {
     let new = w.block(1);
     w.ok("block.delete", json!({ "page": w.page, "block": new }));
     assert_eq!(w.file(), before);
-    assert_eq!(w.blocks()[1]["markdown"], "    code");
+    assert_eq!(w.blocks()[1]["markdown"], "code");
 }
 
 // ---- AT-L1-03-a ----
@@ -398,7 +398,7 @@ fn turn_into_and_set_text_on_a_raw_block_are_invalid_params() {
 fn block_insert_refuses_other_types_and_nesting_and_says_why() {
     let mut w = W::new("a\n");
     let before = w.file();
-    let e = w.err("block.insert", json!({ "page": w.page, "type": "code" }));
+    let e = w.err("block.insert", json!({ "page": w.page, "type": "table" }));
     assert_eq!(e.code.as_str(), "invalid_params");
     assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("unsupported"));
     assert!(e.message.contains("later"), "{}", e.message);

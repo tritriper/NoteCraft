@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 34 of 143.
+Covered: 38 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,7 +31,7 @@ Covered: 34 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (28 of 48 covered)
+## L1 — Pages (32 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
@@ -44,11 +44,11 @@ Covered: 34 of 143.
 - [x] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
 - [x] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
 - [x] F-BL-04 — To-dos (P)
-- [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story
-- [ ] F-BL-06 — Callout (kind and optional emoji) (P)
-- [ ] F-BL-07 — Code block with language and highlighting (P)
-- [ ] F-BL-08 — Divider (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story
-- [ ] F-BL-09 — Toggle (collapsible block with children) (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story
+- [x] F-BL-05 — Quote (P)
+- [x] F-BL-06 — Callout (kind and optional emoji) (P)
+- [ ] F-BL-07 — Code block with language and highlighting (P) — not yet: a code block takes a language, but it is shown as plain text: there is no highlighter yet
+- [x] F-BL-08 — Divider (P)
+- [x] F-BL-09 — Toggle (collapsible block with children) (P)
 - [ ] F-BL-10 — Image (copied into the workspace) (P)
 - [ ] F-BL-11 — File attachment (P)
 - [ ] F-BL-12 — Simple table (P)

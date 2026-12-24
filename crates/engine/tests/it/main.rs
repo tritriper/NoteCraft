@@ -6,6 +6,7 @@ mod batch;
 mod batch_lock;
 mod catalog;
 mod conflicts;
+mod containers;
 mod crash;
 mod failures;
 mod gate_2_1;

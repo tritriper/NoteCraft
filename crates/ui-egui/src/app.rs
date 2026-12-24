@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use crate::b64;
 use crate::capture;
 use crate::commands::{
-    UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE,
-    UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TRASH,
+    UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE,
+    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -263,9 +263,8 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => {
-                    true
-                }
+                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS
+                | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -612,6 +611,25 @@ impl NotecraftApp {
                     Ok(json!({ "open": true }))
                 } else {
                     Err(CmdError::new(ErrorCode::Disabled, tr("There is no link at the caret.")).with_detail("reason", "no_link"))
+                }
+            }
+            UI_TOGGLE_BLOCK | UI_BLOCK_MENU => {
+                self.need_workspace(id)?;
+                let refused = |message: &str, reason: &str| Err(CmdError::new(ErrorCode::Disabled, tr(message)).with_detail("reason", reason));
+                if !self.page_in_sight() {
+                    refused("The page is not on screen.", "not_shown")
+                } else if spec.id == UI_BLOCK_MENU {
+                    if self.caret().is_some_and(|c| self.open_block_menu(c.0)) {
+                        Ok(json!({ "open": true }))
+                    } else {
+                        refused("There is no callout or code block at the caret.", "no_menu")
+                    }
+                } else {
+                    let block = params.get("block").and_then(Value::as_str);
+                    match self.toggle_block(block, params.get("open").and_then(Value::as_bool)) {
+                        Some(open) => Ok(json!({ "open": open })),
+                        None => refused("There is no toggle there.", "no_toggle"),
+                    }
                 }
             }
             UI_TRASH => {

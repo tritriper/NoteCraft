@@ -13,7 +13,7 @@ use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
+use crate::commands::{UI_BLOCK_MENU, UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::shortcut;
 use crate::source;
@@ -135,6 +135,11 @@ impl NotecraftApp {
             .collect();
         if self.command_enabled(UI_PALETTE) {
             bound.push((UI_PALETTE, Modifiers::COMMAND, Key::P, json!({ "mode": "pages" })));
+        }
+        // The other keys of the block menu (SPEC §5.1.4).
+        if self.command_enabled(UI_BLOCK_MENU) {
+            bound.push((UI_BLOCK_MENU, Modifiers::SHIFT, Key::F10, json!({})));
+            bound.push((UI_BLOCK_MENU, Modifiers::NONE, Key::Menu, json!({})));
         }
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
