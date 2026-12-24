@@ -92,6 +92,7 @@ impl Registry {
         for spec in commands::edit::specs()
             .into_iter()
             .chain(commands::block::specs())
+            .chain(commands::section::specs())
             .chain(commands::workspace::specs())
             .chain(commands::page::specs())
             .chain(commands::tree::specs())
@@ -166,6 +167,7 @@ mod tests {
         let r = Registry::builtin();
         let expected = commands::edit::specs().len()
             + commands::block::specs().len()
+            + commands::section::specs().len()
             + commands::workspace::specs().len()
             + commands::page::specs().len()
             + commands::tree::specs().len()

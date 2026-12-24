@@ -1911,6 +1911,7 @@ version = "0.1.0"
 dependencies = [
  "craft-mcp-server",
  "notecraft-engine",
+ "notecraft-md",
  "notecraft-model",
  "serde_json",
 ]

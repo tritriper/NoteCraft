@@ -9,9 +9,11 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod frontmatter;
+mod headings;
 pub mod links;
 mod text;
 
+pub use headings::{Heading, headings, marks};
 pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;

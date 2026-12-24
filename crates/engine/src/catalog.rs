@@ -133,7 +133,7 @@ pub const ROWS: &[Row] = &[
         mode: "P",
         lot: "L1",
         summary: "Pages through MCP: read, write, replace a section",
-        commands: &["page.get", "page.create", "section.replace"],
+        commands: &["page.get", "page.create", "page.setMarkdown", "section.replace"],
     },
     Row { feature: "F-UI-02", mode: "P", lot: "L1", summary: "Sidebar page tree and page editor", commands: &["ui.openPage", "ui.sidebar"] },
     Row { feature: "F-GT-10", mode: "P", lot: "L1", summary: "Adopt foreign Markdown files", commands: &["workspace.rescan"] },

@@ -18,6 +18,7 @@ mod params;
 mod registry;
 mod roundtrip;
 mod search;
+mod section;
 mod source_mode;
 mod support;
 mod text_blocks;
