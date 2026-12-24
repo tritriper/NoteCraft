@@ -41,15 +41,19 @@ pub struct ChangeRecord {
 pub(crate) type FileChange = (String, Option<Seen>, Option<Seen>);
 
 #[derive(Debug, Default)]
-pub(crate) struct Feed(VecDeque<ChangeRecord>);
+pub(crate) struct Feed {
+    records: VecDeque<ChangeRecord>,
+    /// How many changes made outside were ever recorded: it only grows.
+    external: u64,
+}
 
 impl Feed {
     pub fn records(&self) -> Vec<ChangeRecord> {
-        self.0.iter().cloned().collect()
+        self.records.iter().cloned().collect()
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.records.clear();
     }
 
     /// Adds the records of one batch of file changes: a file that leaves one path and appears at
@@ -128,10 +132,17 @@ impl Feed {
         }
     }
 
+    pub fn external(&self) -> u64 {
+        self.external
+    }
+
     fn push(&mut self, record: ChangeRecord) {
-        self.0.push_back(record);
-        while self.0.len() > FEED_MAX {
-            self.0.pop_front();
+        if record.actor.is_none() {
+            self.external += 1;
+        }
+        self.records.push_back(record);
+        while self.records.len() > FEED_MAX {
+            self.records.pop_front();
         }
     }
 }

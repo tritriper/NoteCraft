@@ -110,24 +110,24 @@ fn single(mut list: Vec<Node>) -> Vec<Node> {
             first
         });
     }
-    fn attach(list: &mut [Node], seen: &mut HashSet<String>, extra: &mut Extra) {
+    /// Whether it attached anything.
+    fn attach(list: &mut [Node], seen: &mut HashSet<String>, extra: &mut Extra) -> bool {
+        let mut any = false;
         for n in list {
             if let Some(mut children) = extra.remove(&n.id) {
+                any = true;
                 prune(&mut children, seen, extra);
                 n.children.append(&mut children);
             }
-            attach(&mut n.children, seen, extra);
+            any |= attach(&mut n.children, seen, extra);
         }
+        any
     }
     let (mut seen, mut extra) = (HashSet::new(), Extra::new());
     prune(&mut list, &mut seen, &mut extra);
     // A repeated row can lie below one that the walk has passed already: walk again for those,
-    // while a walk still finds one.
-    let mut left = usize::MAX;
-    while !extra.is_empty() && extra.len() < left {
-        left = extra.len();
-        attach(&mut list, &mut seen, &mut extra);
-    }
+    // while a walk still attaches one.
+    while !extra.is_empty() && attach(&mut list, &mut seen, &mut extra) {}
     list
 }
 
@@ -253,5 +253,28 @@ impl Tree {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, title: &str, children: Vec<Value>) -> Value {
+        json!({ "id": id, "title": title, "children": children })
+    }
+
+    // A repeated row found while attaching can belong under a row the walk has passed.
+    #[test]
+    fn no_row_is_lost_below_repeated_ids() {
+        let mut tree = Tree::default();
+        tree.set(&json!([
+            node("x", "X", vec![node("o", "Own", vec![])]),
+            node("a", "A", vec![]),
+            node("a", "B", vec![node("x", "X again", vec![node("k", "K", vec![])])]),
+        ]));
+        tree.expanded = ["x", "a"].map(String::from).into();
+        assert_eq!(tree.rows().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["x", "o", "k", "a"]);
     }
 }

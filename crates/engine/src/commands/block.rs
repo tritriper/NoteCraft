@@ -769,7 +769,8 @@ fn shared(a: &str, b: &str) -> usize {
 }
 
 /// The refusal of a page with markers, with both sides for the caller to read: `conflictAt` is the
-/// character where the first conflict starts in each, `lengths` their sizes when one was cut.
+/// character of each, as given, where the first conflict starts, `lengths` their sizes when one was
+/// cut.
 fn with_sides(ctx: &Ctx<'_>, page: &Page, e: CmdError) -> CmdError {
     if e.details.get("reason") != Some(&json!("conflicted")) {
         return e;
@@ -778,7 +779,9 @@ fn with_sides(ctx: &Ctx<'_>, page: &Page, e: CmdError) -> CmdError {
     let at = text.split_inclusive('\n').take_while(|l| !l.trim_start_matches('\u{FEFF}').starts_with("<<<<<<<")).map(|l| l.chars().count()).sum();
     let (ours, theirs) = frontmatter::conflict_sides(&text);
     let ((a, cut_a), (b, cut_b)) = (clip(&ours, at), clip(&theirs, at));
-    let mut e = e.with_detail("ours", a).with_detail("theirs", b).with_detail("conflictAt", at as u64);
+    // A cut side starts at its conflict.
+    let start = |cut: bool| if cut { 0 } else { at };
+    let mut e = e.with_detail("ours", a).with_detail("theirs", b).with_detail("conflictAt", json!({ "ours": start(cut_a), "theirs": start(cut_b) }));
     if cut_a || cut_b {
         e = e.with_detail("truncated", true).with_detail("lengths", json!({ "ours": ours.chars().count(), "theirs": theirs.chars().count() }));
     }
@@ -800,7 +803,7 @@ fn with_copies(ctx: &Ctx<'_>, tree: &Tree, id: Id, e: CmdError) -> CmdError {
         .iter()
         .map(|(path, text)| {
             let (part, cut) = clip(text, at);
-            let mut copy = json!({ "path": path, "markdown": part, "conflictAt": at });
+            let mut copy = json!({ "path": path, "markdown": part, "conflictAt": if cut { 0 } else { at } });
             if cut && let Some(o) = copy.as_object_mut() {
                 o.insert("truncated".to_string(), json!(true));
                 o.insert("length".to_string(), json!(text.chars().count()));

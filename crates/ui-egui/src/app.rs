@@ -133,6 +133,8 @@ pub struct NotecraftApp {
     pub(crate) conflicts_return: Option<Focus>,
     /// Whether the window had focus at the last frame: getting it back reads the files again.
     window_focused: bool,
+    /// The session's count of changes made outside, as of what the window shows.
+    seen_outside: u64,
 }
 
 impl NotecraftApp {
@@ -173,6 +175,7 @@ impl NotecraftApp {
             focus_conflicts: false,
             conflicts_return: None,
             window_focused: true,
+            seen_outside: 0,
         };
         app.resolve_theme();
         app
@@ -367,9 +370,30 @@ impl NotecraftApp {
     /// [`run_command`](Self::run_command) for `actor`. After a command that may have changed the
     /// workspace the window reloads what it shows; an error is said in the status line.
     pub fn run_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
-        if id.split_once('.').is_some_and(|(area, _)| area == "ui") {
-            return self.run_ui(id, params);
+        let kept = self.kept_caret();
+        let selected = self.session.selection();
+        let result =
+            if id.split_once('.').is_some_and(|(area, _)| area == "ui") { self.run_ui(id, params) } else { self.run_session(id, params, actor) };
+        // Whoever ran the command, what it found changed outside is shown: the window does not
+        // depend on being the one that rescans.
+        let outside = self.session.external_changes();
+        if std::mem::replace(&mut self.seen_outside, outside) != outside && id != RESCAN {
+            self.refresh();
+            // A command that placed the caret has the last word on it.
+            if self.session.selection() == selected
+                && let Some(kept) = kept
+            {
+                self.restore_caret(&kept);
+            }
+            if let Ok(value) = &result {
+                self.say_cleared(value);
+            }
         }
+        result
+    }
+
+    /// [`run_as`](Self::run_as) for a command of the session.
+    fn run_session(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
         let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
         let label = self.registry.get(id).map_or("", |s| s.label);
         // Another workspace would take the page, and with it a text that is not saved.

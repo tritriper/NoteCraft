@@ -213,7 +213,7 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
         "text.insert" => vec![json!({ "text": "x" })],
         "text.splitBlock" => vec![json!({})],
         "edit.undo" | "edit.redo" => vec![json!({})],
-        // Writes a new file only; its own refusal is tested below.
+        // A new file, and at most new keys for siblings (`after`): both refusals are tested on their own.
         "page.create" => vec![],
         // The one command that may write a conflicted file.
         "page.setMarkdown" => vec![],
@@ -774,4 +774,59 @@ fn a_rescan_and_an_undo_read_no_page_that_did_not_change() {
     w.put("pages/p7.md", "changed, longer than it was\n");
     assert_eq!(w.ok("workspace.rescan", json!({}))["changed"], json!(["pages/p7.md"]));
     assert!((1..=2).contains(&w.s.page_reads()), "{}", w.s.page_reads());
+}
+
+// ---- A read does not hide a change from the rescan ----
+
+#[test]
+fn a_page_read_after_an_outside_edit_is_still_reported_by_the_next_rescan() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    w.ok("page.rename", json!({ "page": A, "title": "Two" }));
+    w.put(A_PATH, &page(A, "Outside", "a1", "a\n"));
+    w.put(B_PATH, &page(B, "Beta", "a2", "b\n"));
+    assert!(cleared(&w.ok("page.get", json!({ "page": A }))));
+    let found = w.ok("workspace.rescan", json!({}));
+    assert_eq!((&found["changed"], &found["added"]), (&json!([A_PATH]), &json!([B_PATH])), "{found}");
+    assert!(cleared(&found), "whoever rescans is told too: {found}");
+    // One record for the change, and reported once.
+    assert_eq!(w.s.changes().iter().filter(|r| r.path == A_PATH && r.actor.is_none()).count(), 1);
+    let again = w.ok("workspace.rescan", json!({}));
+    assert_eq!((&again["changed"], again.get("notices")), (&json!([]), None), "{again}");
+}
+
+#[test]
+fn a_file_removed_outside_and_missed_by_a_command_is_still_reported_by_the_rescan() {
+    let mut w = W::new(&[(A_PATH, &page(A, "Alpha", "a1", "a\n"))]);
+    std::fs::remove_file(w.ws.join(A_PATH)).unwrap();
+    w.ok("test.appendLine", json!({ "path": A_PATH, "line": "again" }));
+    assert_eq!(w.ok("workspace.rescan", json!({}))["changed"], json!([A_PATH]));
+}
+
+#[test]
+fn a_side_cut_for_its_length_says_where_its_conflict_is() {
+    let long = "x".repeat(99) + "\n";
+    let before = long.repeat(100);
+    let body = format!("{before}<<<<<<< HEAD\n{}=======\ntheir line\n>>>>>>> br\n", long.repeat(11_000));
+    let mut w = W::new(&[(C_PATH, &page(C, "Long", "a1", &body))]);
+    let d = w.err("page.get", json!({ "page": C })).details;
+    assert!(d["ours"].as_str().unwrap().starts_with("xxx"));
+    assert_eq!(d["conflictAt"]["ours"], json!(0), "cut to start at the conflict");
+    let at = d["conflictAt"]["theirs"].as_u64().unwrap() as usize;
+    assert!(d["theirs"].as_str().unwrap().chars().skip(at).collect::<String>().starts_with("their line"), "{at}");
+}
+
+#[test]
+fn a_create_that_would_rekey_a_conflicted_or_duplicated_sibling_changes_nothing() {
+    // Equal keys: making room after the first page rewrites its key.
+    let marked = conflicted().replace(C, A).replace("order: a2", "order: V");
+    let twin = page(A, "Twin", "V", "t\n");
+    let next = page(B, "Beta", "V", "b\n");
+    for files in [vec![(A_PATH, marked.as_str())], vec![(A_PATH, twin.as_str()), ("pages/twin-aaaaaaa1.md", twin.as_str())]] {
+        let mut all = vec![(B_PATH, next.as_str())];
+        all.extend(files);
+        let mut w = W::new(&all);
+        let before = w.files();
+        assert_eq!(w.err("page.create", json!({ "title": "New", "after": A })).code, ErrorCode::Conflict);
+        assert_eq!(w.files(), before);
+    }
 }

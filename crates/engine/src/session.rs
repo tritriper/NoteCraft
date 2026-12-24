@@ -1,7 +1,7 @@
 //! The editing session: `run` is the one entry point for every command.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
@@ -25,6 +25,14 @@ use crate::rescan::{self, Noticed, Seen, Snapshot};
 use crate::roots::{Roots, outside};
 use crate::search::{IndexStatus, SearchCache};
 use crate::workspace::{self, Opened};
+
+/// A change found outside a rescan, until a rescan reports it.
+struct Due {
+    /// Whether the file existed as it was last reported.
+    existed: bool,
+    /// The undo history it cost, told again to whoever rescans.
+    notices: Vec<Value>,
+}
 
 /// The most undo notices one rescan reports.
 const NOTICES_MAX: usize = 200;
@@ -55,6 +63,9 @@ pub struct Session {
     snapshot: Snapshot,
     /// The changes to items, from commands and from outside (SPEC 5.0.7).
     feed: Feed,
+    /// What was found changed outside and no rescan has reported yet. What the session knows of
+    /// the files (`snapshot`, `seen`) moves on as soon as they are read; this does not.
+    due: BTreeMap<String, Due>,
     /// Whether the last open could look at the whole page tree.
     scanned: bool,
     /// Page files read by the last walk of the tree.
@@ -93,6 +104,7 @@ impl Session {
             seen: RefCell::new(HashMap::new()),
             snapshot: Snapshot::default(),
             feed: Feed::default(),
+            due: BTreeMap::new(),
             scanned: false,
             page_reads: Cell::new(0),
             dropped: Vec::new(),
@@ -272,6 +284,7 @@ impl Session {
         self.scanned = view.is_some();
         self.snapshot = view.unwrap_or_default();
         self.dropped.clear();
+        self.due.clear();
         self.feed.clear();
         *self.search.borrow_mut() = SearchCache::default();
         self.start_index();
@@ -285,6 +298,18 @@ impl Session {
     #[doc(hidden)]
     pub fn page_reads(&self) -> usize {
         self.page_reads.get()
+    }
+
+    /// A count that grows with every change made outside that the session notices, however it
+    /// notices it: a window reads the files again when it moved.
+    pub fn external_changes(&self) -> u64 {
+        self.feed.external()
+    }
+
+    /// Keeps `path` due for the next rescan; `before` is how it was last reported.
+    fn keep_due(&mut self, path: &str, before: Option<&Seen>, notices: &[Value]) {
+        let due = self.due.entry(path.to_string()).or_insert_with(|| Due { existed: before.is_some(), notices: Vec::new() });
+        due.notices.extend(notices.iter().filter(|n| n.get("path").and_then(Value::as_str) == Some(path)).cloned());
     }
 
     /// The change feed, oldest first (SPEC 5.0.7).
@@ -328,6 +353,9 @@ impl Session {
         }
         let dropped = self.history.drop_touching(&paths);
         let notices = self.undo_notices(&dropped, &self.snapshot);
+        for (path, before, _) in &external {
+            self.keep_due(path, before.as_ref(), &notices);
+        }
         self.dropped.extend(notices);
         let created = external.iter().any(|(_, before, after)| before.is_none() && after.is_some());
         let doubled = if created { rescan::duplicated(&self.snapshot) } else { HashSet::new() };
@@ -379,6 +407,14 @@ impl Session {
             self.seen.borrow_mut().retain(|path, _| !reloaded.contains(path));
         }
         self.feed.record(external, None, now, &doubled);
+        // What a command read or wrote since is reported now, once.
+        let due: Vec<String> = self.due.keys().filter(|p| scope.holds(p)).cloned().collect();
+        for path in due {
+            if let Some(due) = self.due.remove(&path) {
+                found.report(&path, due.existed);
+                found.notices.extend(due.notices);
+            }
+        }
         for path in &reloaded {
             self.search.get_mut().touch(path);
             if !found.now.contains_key(path) {
@@ -884,11 +920,15 @@ impl Session {
             own.push((c.path.clone(), before, after.clone()));
             rescan::note_written(&mut self.snapshot, &c.path, after);
         }
+        let mut notices = Vec::new();
         if !unnoticed.is_empty() {
             let dropped = self.history.drop_touching(&unnoticed);
-            let notices = self.undo_notices(&dropped, &self.snapshot);
-            self.dropped.extend(notices);
+            notices = self.undo_notices(&dropped, &self.snapshot);
         }
+        for (path, before, _) in &external {
+            self.keep_due(path, before.as_ref(), &notices);
+        }
+        self.dropped.extend(notices);
         // Only a file that is new can make a duplicate here: the guard refuses the rest.
         let created = external.iter().chain(&own).any(|(_, before, after)| before.is_none() && after.is_some());
         let doubled = if created { rescan::duplicated(&self.snapshot) } else { HashSet::new() };

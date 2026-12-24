@@ -50,7 +50,8 @@ impl Seen {
     pub fn of(stamp: Option<String>, path: &str, bytes: Option<&[u8]>, workspace_id: Option<&str>, now_ms: u64) -> Seen {
         let found = bytes.and_then(|b| identify(b.get(..HEAD).unwrap_or(b), path, workspace_id));
         let modified = stamp.as_deref().and_then(|s| s.rsplit(':').next()).and_then(|n| n.parse::<u128>().ok());
-        let settled = modified.is_some_and(|m| m.saturating_add(SETTLED_NS) < u128::from(now_ms) * 1_000_000);
+        // A file that could not be read has no state to keep, and a time of 0 is one not known.
+        let settled = bytes.is_some() && modified.is_some_and(|m| m > 0 && m.saturating_add(SETTLED_NS) < u128::from(now_ms) * 1_000_000);
         let unreadable = match found.as_ref().and_then(|f| f.2) {
             Some(Adopted::Unreadable(reason)) => Some(reason),
             _ => None,
@@ -212,6 +213,21 @@ impl Found {
         self.changed.iter().chain(&self.added).chain(&self.removed)
     }
 
+    /// Lists `path` for what became of it since it was last reported: `existed` then.
+    pub fn report(&mut self, path: &str, existed: bool) {
+        for list in [&mut self.changed, &mut self.added, &mut self.removed] {
+            list.retain(|p| p != path);
+        }
+        let list = match (existed, self.now.contains_key(path)) {
+            (true, true) => &mut self.changed,
+            (false, true) => &mut self.added,
+            (true, false) => &mut self.removed,
+            (false, false) => return,
+        };
+        list.push(path.to_string());
+        list.sort();
+    }
+
     pub fn to_json(&self) -> Value {
         let mut out = json!({ "changed": self.changed, "added": self.added, "removed": self.removed, "conflicts": self.conflicts });
         if !self.notices.is_empty()
@@ -237,4 +253,49 @@ pub(crate) fn run(files: &dyn Files, workspace_id: &str, before: &Snapshot, scop
     let conflicts = conflicted(&now).into_iter().filter(|p| scope.holds(p)).collect();
     let notices = crate::workspace::notices_of(Ok(unreadable(&now)));
     Ok((Found { now, changed, added, removed, conflicts, notices }, reads))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::files::{DirEntry, FileError};
+    use std::cell::Cell;
+
+    /// One file with an old stamp whose first read fails.
+    struct Held {
+        refuse: Cell<bool>,
+        stamp: &'static str,
+    }
+
+    impl Files for Held {
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+            if self.refuse.replace(false) {
+                return Err(FileError { path: path.to_string(), message: "held".to_string() });
+            }
+            Ok(Some(b"<<<<<<< a\nx\n=======\ny\n>>>>>>> b\n".to_vec()))
+        }
+        fn stamp(&self, _path: &str) -> Result<Option<String>, FileError> {
+            Ok(Some(self.stamp.to_string()))
+        }
+        fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+            Ok((folder == ROOT).then(|| DirEntry { name: "a.md".to_string(), kind: EntryKind::File }).into_iter().collect())
+        }
+        fn write(&mut self, _path: &str, _bytes: &[u8]) -> Result<(), FileError> {
+            Ok(())
+        }
+        fn remove(&mut self, _path: &str) -> Result<(), FileError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_read_that_failed_or_a_time_that_is_unknown_is_read_again() {
+        for (stamp, refuse) in [("30:1000", true), ("30:0", false)] {
+            let files = Held { refuse: Cell::new(refuse), stamp };
+            let (first, _) = walk(&files, None, &Snapshot::new(), 1_000_000).unwrap();
+            let (second, reads) = walk(&files, None, &first, 1_000_000).unwrap();
+            assert_eq!(reads, 1, "{stamp}");
+            assert!(second.values().all(|f| f.marked), "{stamp}");
+        }
+    }
 }

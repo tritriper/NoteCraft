@@ -344,3 +344,16 @@ fn a_long_side_of_a_conflict_starts_at_the_conflict_and_says_it_was_cut() {
     }
     assert_eq!(d["truncated"], json!(true), "{d}");
 }
+
+#[test]
+fn a_side_over_a_mebibyte_still_reaches_an_agent_from_its_conflict() {
+    let mut w = W::new("Notes", BODY);
+    let long = "before the conflict\n".repeat(80_000);
+    let text = format!("{}{long}<<<<<<< HEAD\nmy line\n=======\ntheir line\n>>>>>>> br\n", w.disk());
+    std::fs::write(&w.file, text).unwrap();
+    let d = w.err("read_page", json!({}))["details"].clone();
+    for (side, line) in [("ours", "my line"), ("theirs", "their line")] {
+        assert!(d[side].as_str().unwrap().starts_with(line), "{side}: {}", d[side]);
+        assert_eq!(d["conflictAt"][side], json!(0), "{side}");
+    }
+}

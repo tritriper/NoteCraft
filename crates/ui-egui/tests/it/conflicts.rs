@@ -7,6 +7,7 @@ use egui::accesskit::Role;
 use egui::{Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
+use notecraft_engine::Actor;
 use notecraft_ui_egui::{NotecraftApp, UI_CONFLICTS, UI_OPEN_PAGE, UI_SOURCE_MODE};
 use serde_json::json;
 
@@ -214,4 +215,29 @@ fn f6_reaches_the_conflicts_panel_and_closing_it_returns_the_focus() {
     w.h.run();
     press(&mut w.h, Modifiers::NONE, Key::Enter);
     assert!(item(&w.h, Role::TreeItem, "Alpha").is_focused(), "back where it was");
+}
+
+// Another actor reads the page first: the window shows the change all the same.
+#[test]
+fn a_read_by_another_actor_does_not_keep_the_change_from_the_window() {
+    for (tag, away) in [("r1-back", true), ("r1-front", false)] {
+        let mut w = W::new(tag, str::to_string);
+        let outside = |w: &mut W| {
+            let text = w.file().replace("first line", "added outside").replace("title: Alpha", "title: Renamed");
+            std::fs::write(&w.file, text).unwrap();
+            let page = w.ids[0].clone();
+            w.h.state_mut().run_as("page.get", &json!({ "page": page }), &Actor::control()).unwrap();
+        };
+        if away {
+            w.h.input_mut().focused = false;
+            w.h.run();
+            outside(&mut w);
+            w.h.input_mut().focused = true;
+        } else {
+            outside(&mut w);
+        }
+        w.h.run();
+        assert!(find(&w.h, Role::Paragraph, "added outside").is_some(), "{tag}: {:?}", w.labels());
+        assert!(find(&w.h, Role::TreeItem, "Renamed").is_some(), "{tag}: {:?}", w.labels());
+    }
 }
