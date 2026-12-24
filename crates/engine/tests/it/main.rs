@@ -20,6 +20,7 @@ mod pages_crash;
 mod pages_review;
 mod params;
 mod registry;
+mod rename_file;
 mod roundtrip;
 mod search;
 mod section;
