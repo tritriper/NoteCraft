@@ -410,7 +410,9 @@ impl Session {
     /// The conflicted files and the notices of a workspace just opened.
     pub(crate) fn found_at_open(&self) -> (Vec<String>, Vec<Value>) {
         let notices = if self.scanned {
-            workspace::notices_of(Ok(rescan::unreadable(&self.snapshot)))
+            let skipped = self.files.as_deref().map(rescan::unopenable).unwrap_or_default();
+            let named = skipped.iter().map(|p| (p.as_str(), rescan::BAD_NAME));
+            workspace::notices_of(Ok(rescan::unreadable(&self.snapshot).chain(named)))
         } else {
             workspace::notices_of(Err::<std::iter::Empty<_>, _>(CmdError::internal()))
         };

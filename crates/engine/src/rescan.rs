@@ -145,6 +145,36 @@ pub(crate) fn walk_below(
     Ok((out, reads))
 }
 
+/// The reason [`unopenable`] files are reported with.
+pub(crate) const BAD_NAME: &str = "name";
+
+/// The Markdown files and folders of the page tree that are not opened because of their names (a
+/// colon, a Windows device name, a trailing dot). Bounded like the walk; a folder that cannot be
+/// listed adds nothing.
+pub(crate) fn unopenable(files: &dyn Files) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(ROOT.to_string(), 0)];
+    let mut count = 0usize;
+    while let Some((folder, depth)) = stack.pop() {
+        let entries = files.list(&folder).unwrap_or_default();
+        count += entries.len();
+        if count > MAX_ENTRIES {
+            break;
+        }
+        for e in entries.into_iter().filter(|e| !e.name.starts_with('.')) {
+            let path = format!("{folder}/{}", e.name);
+            match e.kind {
+                EntryKind::Dir if unnameable(&path) => out.push(path),
+                EntryKind::Dir if depth < MAX_DEPTH => stack.push((path, depth + 1)),
+                EntryKind::File if strip_md(&e.name).is_some() && unnameable(&path) => out.push(path),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// The files of the page tree: those of a database folder are rows, not pages.
 fn pages_of(snapshot: &Snapshot) -> impl Iterator<Item = (&String, &Seen)> {
     let databases: HashSet<&str> = snapshot.keys().filter_map(|p| p.strip_suffix("/database.md")).collect();

@@ -8,16 +8,18 @@
 mod assets;
 mod bench;
 mod corpus;
+mod fuzz;
 use corpus::Sink as _;
 mod instr;
 mod layers;
 mod lints;
 mod parity;
+mod pathological;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Crates `cargo xtask wasm` builds for the browser: everything below the MCP server, the CLI
 /// and the UI (which get their own web shell with US-L0-07).
@@ -42,6 +44,8 @@ Commands:
   parity   Regenerate docs/parity-checklist.md from the engine catalog; `parity --check` only compares
   gen-corpus --size S|M|L [--pages N --rows N] [--seed N] (--out DIR | --hash)
            Write a deterministic synthetic workspace (S: 100 pages; M: 10,000 pages and a 10,000-row database; L: 100,000 rows)
+  fuzz [--seconds N] [--seed S]
+           Fuzz the Markdown, front matter, manifest and journal readers (60 s unless told otherwise)
   bench    Run the benchmarks on corpus S; `--check` fails over xtask/bench-baseline.json (10 % for folding,
            parsing and search, 15 % otherwise), `--update` rewrites it, `--search` times 10,000 pages
   help     Print this help
@@ -75,9 +79,9 @@ fn main() -> ExitCode {
         };
     }
     if let Some((first, rest)) = args.split_first()
-        && (first == "gen-corpus" || first == "bench")
+        && (first == "gen-corpus" || first == "bench" || first == "fuzz")
     {
-        return tool_command(first, rest);
+        return if first == "fuzz" { fuzz_command(rest) } else { tool_command(first, rest) };
     }
     let command = match args.as_slice() {
         [] => return usage_error("no command given"),
@@ -195,6 +199,31 @@ fn parity_check(root: &Path) -> Result<(), String> {
 
 fn bench_check(root: &Path) -> Result<(), String> {
     bench::run(root, &bench::Options { check: true, update: false, baseline: None, search: false })
+}
+
+fn fuzz_command(args: &[String]) -> ExitCode {
+    let (mut seconds, mut seed) = (60u64, 1u64);
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let slot = match arg.as_str() {
+            "--seconds" => &mut seconds,
+            "--seed" => &mut seed,
+            _ => return usage_error(&format!("unexpected argument `{arg}`")),
+        };
+        let Some(value) = it.next().and_then(|v| v.parse().ok()) else { return usage_error(&format!("`{arg}` needs a number")) };
+        *slot = value;
+    }
+    let result = workspace_root().and_then(|root| fuzz::run(&root, seed, fuzz::Until::Time(Duration::from_secs(seconds))));
+    match result {
+        Ok(cases) => {
+            println!("xtask fuzz: {cases} cases in {seconds} s with seed {seed}, no failure");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("xtask fuzz: FAILED\n{e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// `gen-corpus` and `bench`, which take options.
