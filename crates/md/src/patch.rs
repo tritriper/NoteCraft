@@ -132,11 +132,14 @@ impl Sources {
         if !block(next) && !items.get(at).is_some_and(block) {
             return None;
         }
+        // HTML runs on until a blank line.
+        let html = items.get(at).is_some_and(|x| block(x) && x.0.text.starts_with('<'));
         let adjacent = items.get(at).and_then(|x| x.1).zip(next.1).filter(|((a, i), (b, j))| a == b && i + 1 == *j);
         if let Some(((s, i), _)) = adjacent {
-            return Some(&self.0.get(s)?.as_ref()?.get(i)?.gap);
+            let gap = &self.0.get(s)?.as_ref()?.get(i)?.gap;
+            return Some(if html && gap.is_empty() { "\n" } else { gap });
         }
-        Some(if block(next) { "\n" } else { "" })
+        Some(if block(next) || html { "\n" } else { "" })
     }
 
     /// The blank lines to put between new items `at` and `at + 1`: those the sources had there,

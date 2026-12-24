@@ -30,7 +30,11 @@ impl W {
         let r = s.run("page.create", &json!({ "title": "T", "markdown": "seed" }), &Actor::app()).unwrap();
         let (page, path) = (r["page"].as_str().unwrap().to_string(), r["path"].as_str().unwrap().to_string());
         let text = std::fs::read_to_string(ws.join(&path)).unwrap();
-        let head = text.split("seed").next().unwrap().to_string();
+        let mut head = text.split("seed").next().unwrap().to_string();
+        // A CRLF page is CRLF throughout: only then is it written so.
+        if body.contains("\r\n") {
+            head = head.replace('\n', "\r\n");
+        }
         std::fs::write(ws.join(&path), format!("{head}{body}")).unwrap();
         W { _dir: dir, ws, s, page, path, head }
     }
@@ -464,4 +468,127 @@ fn deleting_and_nesting_depth_are_bounded_and_hostile_pages_read() {
         assert!(!w.blocks().is_empty());
         assert_eq!(w.body(), body);
     }
+}
+
+/// A page with every construct against every other, each text its own word.
+const RICH: &str = "head  \n\n> qa\n>\n> qb\n>\n> - qc\n>\n>   qd\n>   - qe\n>\n> ```\n> qf\n> ```\n>\n> ---\n\n> [!TIP] 💡\n> ca\n> > cb\n\n<details>\n<summary>ta</summary>\n\ntb\n\n<details>\n<summary>tc</summary>\n\n</details>\n\n1. td\n\n</details>\n\n- la\n\n  lb\n\n  > lc\n  - ld\n\n    ```\n    le\n    ```\n- lf\n\n```js\nma\n```\n\n---\n\nmb\n\n## mc\n\nmd\n\n| raw |\n|-----|\n\n    me\n\n- na\n\ntail  \n";
+
+fn words(blocks: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = blocks
+        .iter()
+        .flat_map(|b| b["markdown"].as_str().unwrap_or("").split(|c: char| !c.is_alphanumeric()).map(str::to_string).collect::<Vec<_>>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    out.sort();
+    out
+}
+
+/// Every command on every block: it works or says why, never loses a text, and the lines it does
+/// not concern keep their bytes.
+#[test]
+fn every_command_on_every_block_of_a_nested_page_keeps_the_texts() {
+    let mut refused: Vec<String> = Vec::new();
+    for (eol, final_newline) in [("\n", true), ("\r\n", true), ("\n", false), ("\r\n", false)] {
+        let mut body = RICH.replace('\n', eol);
+        if !final_newline {
+            body.truncate(body.len() - eol.len());
+        }
+        let mut w = W::new(&body);
+        let original = w.blocks();
+        let all = words(&original);
+        let mut actions: Vec<(&str, Value)> = Vec::new();
+        for ty in ["paragraph", "bulleted", "numbered", "todo", "quote", "callout", "code", "toggle", "heading"] {
+            let mut p = json!({ "type": ty });
+            if ty == "heading" {
+                p["level"] = json!(1);
+            }
+            actions.push(("block.turnInto", p));
+        }
+        actions.push(("block.indent", json!({})));
+        actions.push(("block.outdent", json!({})));
+        actions.push(("block.delete", json!({})));
+        for (at, forward) in [("start", false), ("end", true)] {
+            actions.push(("text.delete", json!({ "at": at, "direction": if forward { "forward" } else { "backward" } })));
+        }
+        for typed in ["x", " "] {
+            actions.push(("text.insert", json!({ "at": "start", "text": typed })));
+            actions.push(("text.insert", json!({ "at": "end", "text": typed })));
+        }
+        for at in ["start", "middle", "end"] {
+            actions.push(("text.splitBlock", json!({ "at": at })));
+        }
+        for ty in ["paragraph", "bulleted", "quote", "divider", "code", "toggle"] {
+            actions.push(("block.insert", json!({ "type": ty, "key": "after" })));
+            actions.push(("block.insert", json!({ "type": ty, "key": "parent" })));
+        }
+        for n in 0..original.len() {
+            for (command, params) in &actions {
+                let mut params = params.clone();
+                let block = w.id(n);
+                let text = original[n]["markdown"].as_str().unwrap_or("");
+                let len = text.chars().count();
+                if command.starts_with("text.") {
+                    let at = match params.as_object_mut().unwrap().remove("at").unwrap().as_str().unwrap() {
+                        "start" => 0,
+                        "middle" => len / 2,
+                        _ => len,
+                    };
+                    if w.run("select.set", json!({ "block": block, "from": at, "to": at })).is_err() {
+                        continue;
+                    }
+                } else if *command == "block.insert" {
+                    let key = params.as_object_mut().unwrap().remove("key").unwrap();
+                    params[key.as_str().unwrap()] = json!(block);
+                } else {
+                    params["block"] = json!(block);
+                }
+                let what = format!("{command} {params} on {n} {} {:?} {eol:?}", original[n]["type"], text);
+                match w.run(command, params.clone()) {
+                    Err(e) => {
+                        assert_eq!(w.body(), body, "{what}: a refusal writes nothing");
+                        let reason = e.details.get("reason").and_then(Value::as_str).unwrap_or("").to_string();
+                        if reason == "unrepresentable" || e.code.as_str() == "internal" {
+                            refused.push(format!("{what}: {e}"));
+                        }
+                    }
+                    Ok(v) => {
+                        if v["changed"] == false || w.body() == body {
+                            continue;
+                        }
+                        let now = w.blocks();
+                        let deleted = *command == "block.delete";
+                        let mut have = words(&now);
+                        // Splitting a word in two, or joining two.
+                        let joined = |v: &[String]| {
+                            let mut c: Vec<char> = v.concat().chars().collect();
+                            c.sort_unstable();
+                            c
+                        };
+                        if !deleted && *command != "text.insert" {
+                            have.retain(|w| w != "js");
+                            let mut want = all.clone();
+                            want.retain(|w| w != "js");
+                            assert_eq!(joined(&have), joined(&want), "{what}:\n{}", w.body());
+                        }
+                        let written = w.body();
+                        assert!(eol == "\n" || !written.replace("\r\n", "").contains(['\r', '\n']), "{what}: {written:?}");
+                        if !text.is_empty() {
+                            if n > 0 {
+                                assert!(written.starts_with(&format!("head  {eol}")), "{what}: {written:?}");
+                            }
+                            if n + 1 < original.len() && text != "na" {
+                                assert!(
+                                    written.ends_with(&format!("{eol}tail  {eol}")) || written.ends_with(&format!("{eol}tail  ")),
+                                    "{what}: {written:?}"
+                                );
+                            }
+                        }
+                        w.undo();
+                        assert_eq!(w.body(), body, "{what}: undo");
+                    }
+                }
+            }
+        }
+    }
+    assert!(refused.is_empty(), "{} refusals:\n{}", refused.len(), refused.join("\n"));
 }

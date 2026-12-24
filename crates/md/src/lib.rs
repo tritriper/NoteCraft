@@ -92,6 +92,7 @@ pub struct Document {
     blocks: Vec<Block>,
     items: Vec<Item>,
     dirty: bool,
+    apart: bool,
 }
 
 fn options() -> Options {
@@ -377,7 +378,7 @@ impl Document {
         let parsed = with_toggles(source, parsed);
         let blocks = with_raw_gaps(source, bom, parsed);
         let items = blocks.iter().enumerate().map(|(i, b)| Item { orig: Some(i), kind: b.kind, edit: None }).collect();
-        Self { source: source.to_owned(), blocks, items, dirty: false }
+        Self { source: source.to_owned(), blocks, items, dirty: false, apart: false }
     }
 
     /// The top-level blocks as parsed, in source order.
@@ -531,6 +532,12 @@ impl Document {
         item.edit.is_some() && (item.kind == BlockKind::List || item.orig.and_then(|o| self.blocks.get(o)).is_some_and(|b| b.kind == BlockKind::List))
     }
 
+    /// Writes a blank line around every changed block, for neighbours that would otherwise be
+    /// read as one with it.
+    pub fn keep_apart(&mut self) {
+        self.apart = true;
+    }
+
     /// The file text: the source with edited blocks replaced and everything else untouched. A
     /// document that was not changed is returned as it was read. After a change, blocks that
     /// followed each other as read keep the text between them; any other neighbours are separated
@@ -547,6 +554,7 @@ impl Document {
         let mut prev: Option<usize> = None;
         // Whether the block before is a list that was rewritten.
         let mut after_list = false;
+        let mut after_edit = false;
         for (n, item) in self.items.iter().enumerate() {
             if n > 0 {
                 match (prev, item.orig) {
@@ -559,7 +567,8 @@ impl Document {
                         // A rewritten list and its neighbour need a blank line between them, or
                         // one could read as part of the other.
                         let breaks = gap.matches('\n').count() + usize::from(out.ends_with("\n\n") || out.ends_with("\n\r\n"));
-                        if (after_list || self.rewritten_list(item)) && breaks == 0 {
+                        let apart = after_list || self.rewritten_list(item) || (self.apart && (after_edit || item.edit.is_some()));
+                        if apart && breaks == 0 {
                             out.push_str(eol);
                         }
                     }
@@ -577,6 +586,7 @@ impl Document {
             out.push_str(self.block_text(n).unwrap_or(""));
             prev = item.orig;
             after_list = self.rewritten_list(item);
+            after_edit = item.edit.is_some();
         }
         if let (Some(p), Some(last)) = (prev, self.blocks.last())
             && p + 1 == self.blocks.len()

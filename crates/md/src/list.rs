@@ -370,7 +370,12 @@ fn written(items: &[ListItem], sources: &[String], empty: &str) -> Result<String
     let mut columns: Vec<usize> = vec![0];
     let mut numbers: Vec<u64> = Vec::new();
     let mut deepest_allowed = 0usize;
+    // HTML runs on until a blank line.
+    let mut after_html = false;
     for (item, source) in items.iter().zip(sources) {
+        if std::mem::replace(&mut after_html, item.kind == ListKind::Block && source.starts_with('<')) {
+            out.push('\n');
+        }
         let depth = usize::from(item.depth);
         if depth > deepest_allowed || item.depth >= MAX_LIST_DEPTH {
             return Err(TextError::Unrepresentable);
@@ -384,7 +389,9 @@ fn written(items: &[ListItem], sources: &[String], empty: &str) -> Result<String
             numbers.truncate(depth);
             columns.truncate(depth + 1);
             let column = columns.last().copied().unwrap_or(0);
-            out.push('\n');
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
             push_indented(&mut out, source, column);
             continue;
         }

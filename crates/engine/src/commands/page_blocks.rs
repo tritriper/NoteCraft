@@ -227,9 +227,18 @@ pub(super) fn subtree_end(nodes: &[Node], i: usize) -> usize {
     i + 1 + nodes.iter().skip(i + 1).take_while(|n| n.depth > depth).count()
 }
 
+/// How blocks are written.
+struct Writing<'a> {
+    /// A blank line around every changed block.
+    apart: bool,
+    /// The parameter to blame.
+    field: &'a str,
+}
+
 /// The source of `node` (not a list item) holding `under`, over its own source where that reads as
 /// the same.
-fn block_source(node: &Node, under: &[Node], field: &str) -> Result<(BlockKind, String), CmdError> {
+fn block_source(node: &Node, under: &[Node], how: &Writing) -> Result<(BlockKind, String), CmdError> {
+    let field = how.field;
     let old = node.old.as_deref().map(|o| o.trim_end_matches(['\r', '\n']));
     let fail = |e| text_error(e, field);
     Ok(match &node.content {
@@ -273,10 +282,12 @@ fn block_source(node: &Node, under: &[Node], field: &str) -> Result<(BlockKind, 
             if !matches!(wrap, Wrap::Toggle { .. }) {
                 let lead = was.as_ref().filter(|c| !matches!(c.wrap, Wrap::Toggle { .. })).and_then(|_| inner_doc.text_block(0));
                 let lead = lead.filter(|t| t.kind == TextKind::Paragraph);
+                let empty_lead = lead.as_ref().is_some_and(|t| t.text.is_empty());
                 // Without a text of its own, a paragraph under it would be taken for one.
-                if !text.is_empty() || lead.is_some_and(|t| t.text.is_empty()) || under.first().is_some_and(|n| n.content.is_paragraph()) {
+                if !text.is_empty() || empty_lead || under.first().is_some_and(|n| n.content.is_paragraph()) {
                     let mut own = Node::new(node.id, node.depth.saturating_add(1), Content::paragraph(text.clone()));
-                    if inner_doc.text_block(0).is_some_and(|t| t.kind == TextKind::Paragraph) && was.is_some() {
+                    // Only a text of the container as read is where it was read.
+                    if lead.is_some() {
                         own.at = Some(At { scope: Some(node.key), pos: 0, item: None });
                         own.old = inner_doc.block_text(0).map(str::to_string);
                     }
@@ -284,7 +295,7 @@ fn block_source(node: &Node, under: &[Node], field: &str) -> Result<(BlockKind, 
                 }
             }
             blocks.extend_from_slice(under);
-            let inner = write_blocks(&inner_doc, &blocks, node.depth.saturating_add(1), Some(node.key), None, field)?;
+            let inner = write_blocks(&inner_doc, &blocks, node.depth.saturating_add(1), Some(node.key), None, how)?;
             let source = write_container(wrap, &inner, old).map_err(fail)?;
             (kind, source)
         }
@@ -299,9 +310,13 @@ fn write_blocks(
     base: u8,
     scope: Option<usize>,
     list_doc: Option<&Document>,
-    field: &str,
+    how: &Writing,
 ) -> Result<String, CmdError> {
+    let field = how.field;
     let mut doc = doc.clone();
+    if how.apart {
+        doc.keep_apart();
+    }
     // Lists are compared and merged as they were before any block was given another form.
     let as_read = list_doc.unwrap_or(&doc).clone();
     let original: HashMap<usize, Vec<ListItem>> = (0..doc.len()).filter_map(|p| Some((p, doc.list_items(p)?))).collect();
@@ -320,7 +335,7 @@ fn write_blocks(
                 let from = here(node).map(|a| a.pos);
                 let item = (ListItem { depth: 0, kind: *kind, text: text.clone() }, here(node).and_then(|a| Some((a.pos, a.item?))));
                 let mut entries = vec![item];
-                list_entries(&mut entries, under, base, scope, field)?;
+                list_entries(&mut entries, under, base, scope, how)?;
                 match pieces.last_mut() {
                     Some(Piece::List(c)) if c.numbered == numbered && (from.is_none() || c.origin.is_none() || from == c.origin) => {
                         c.origin = c.origin.or(from);
@@ -332,7 +347,7 @@ fn write_blocks(
             }
             _ => {
                 let at = here(node).filter(|a| a.item.is_none()).map(|a| a.pos);
-                let (kind, source) = block_source(node, under, field)?;
+                let (kind, source) = block_source(node, under, how)?;
                 let same = at.filter(|p| doc.block_text(*p).is_some_and(|t| t.trim_end_matches(['\r', '\n']) == source));
                 pieces.push(Piece::Slot(match same {
                     Some(p) => Slot::Keep(p),
@@ -387,7 +402,7 @@ fn write_blocks(
 
 /// The entries of the blocks under an item (`under`): its items, and each other block as its
 /// source.
-fn list_entries(entries: &mut Vec<(ListItem, Origin)>, under: &[Node], base: u8, scope: Option<usize>, field: &str) -> Result<(), CmdError> {
+fn list_entries(entries: &mut Vec<(ListItem, Origin)>, under: &[Node], base: u8, scope: Option<usize>, how: &Writing) -> Result<(), CmdError> {
     let mut i = 0;
     while let Some(node) = under.get(i) {
         let origin = node.at.filter(|a| a.scope == scope).and_then(|a| Some((a.pos, a.item?)));
@@ -397,7 +412,7 @@ fn list_entries(entries: &mut Vec<(ListItem, Origin)>, under: &[Node], base: u8,
             i += 1;
         } else {
             let end = subtree_end(under, i);
-            let (_, source) = block_source(node, under.get(i + 1..end).unwrap_or(&[]), field)?;
+            let (_, source) = block_source(node, under.get(i + 1..end).unwrap_or(&[]), how)?;
             let text = source.replace("\r\n", "\n");
             entries.push((ListItem { depth, kind: ListKind::Block, text: text.trim_end_matches('\n').to_string() }, origin));
             i = end;
@@ -639,7 +654,13 @@ impl Open {
 
     /// The file body with the blocks as they are now. Unchanged blocks keep their bytes.
     pub(super) fn render(&self, field: &str) -> Result<String, CmdError> {
-        let body = write_blocks(&self.plain_doc(), &self.nodes, 0, None, Some(&self.doc), field)?;
+        // Where a changed block would run into its neighbour, a blank line parts them.
+        self.render_as(field, false).or_else(|refused| self.render_as(field, true).map_err(|_| refused))
+    }
+
+    fn render_as(&self, field: &str, apart: bool) -> Result<String, CmdError> {
+        let how = Writing { apart, field };
+        let body = write_blocks(&self.plain_doc(), &self.nodes, 0, None, Some(&self.doc), &how)?;
         // What stands next to a block can change what it is: read the result back.
         if body != self.text {
             let reread = contents(&Document::parse(&body));
