@@ -20,18 +20,18 @@ const HEADING: Modifiers = if cfg!(target_os = "macos") {
 
 type H = Harness<'static, NotecraftApp>;
 
-struct Page {
+pub(crate) struct Page {
     _scratch: Scratch,
     project: PathBuf,
     id: String,
     file: PathBuf,
     head: String,
-    h: H,
+    pub(crate) h: H,
 }
 
 impl Page {
     /// A window on a new page whose body is `body`.
-    fn new(tag: &str, body: &str) -> Page {
+    pub(crate) fn new(tag: &str, body: &str) -> Page {
         let scratch = Scratch::new(&format!("ed-{tag}"));
         let (project, ids) = workspace(&scratch, &["Alpha"]);
         let dir = project.join("notecraft").join("pages");
@@ -68,7 +68,7 @@ impl Page {
         press(&mut self.h, Modifiers::COMMAND, key);
     }
 
-    fn click_at(&mut self, pos: egui::Pos2) {
+    pub(crate) fn click_at(&mut self, pos: egui::Pos2) {
         self.h.hover_at(pos);
         self.h.drag_at(pos);
         self.h.drop_at(pos);
@@ -76,14 +76,14 @@ impl Page {
     }
 
     /// The file's body (what follows the front matter and its blank line).
-    fn body(&self) -> String {
+    pub(crate) fn body(&self) -> String {
         let text = std::fs::read_to_string(&self.file).unwrap();
         let head = self.head.trim_end();
         assert!(text.starts_with(head), "the front matter is untouched: {text:?}");
         text[head.len()..].trim_start_matches('\n').to_owned()
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(crate) fn type_text(&mut self, text: &str) {
         self.h.event(Event::Text(text.to_owned()));
         self.h.run();
     }
@@ -95,16 +95,16 @@ impl Page {
         }
     }
 
-    fn key(&mut self, key: Key) {
+    pub(crate) fn key(&mut self, key: Key) {
         press(&mut self.h, Modifiers::NONE, key);
     }
 
-    fn undo(&mut self) {
+    pub(crate) fn undo(&mut self) {
         press(&mut self.h, Modifiers::COMMAND, Key::Z);
     }
 
     /// Clicks block `n` of the editor (in reading order).
-    fn click(&mut self, n: usize) {
+    pub(crate) fn click(&mut self, n: usize) {
         let rect = blocks(&self.h)[n].rect;
         self.h.hover_at(rect.center());
         self.h.drag_at(rect.center());
@@ -121,17 +121,17 @@ fn window(project: &Path, page: &str) -> H {
 }
 
 #[derive(Debug, PartialEq)]
-struct Block {
+pub(crate) struct Block {
     role: Role,
     level: Option<usize>,
     text: String,
-    focused: bool,
+    pub(crate) focused: bool,
     editable: bool,
-    rect: egui::Rect,
+    pub(crate) rect: egui::Rect,
 }
 
 /// The editor's blocks as assistive technology sees them, top to bottom.
-fn blocks(h: &H) -> Vec<Block> {
+pub(crate) fn blocks(h: &H) -> Vec<Block> {
     let mut out: Vec<Block> = [Role::Paragraph, Role::Heading, Role::Code]
         .into_iter()
         .flat_map(|role| h.query_all_by_role(role).collect::<Vec<_>>())
@@ -151,7 +151,7 @@ fn blocks(h: &H) -> Vec<Block> {
     out
 }
 
-fn texts(h: &H) -> Vec<String> {
+pub(crate) fn texts(h: &H) -> Vec<String> {
     blocks(h).into_iter().map(|b| b.text).collect()
 }
 
@@ -536,14 +536,14 @@ fn a_click_at_a_soft_wrap_puts_the_caret_on_the_clicked_row() {
     assert_eq!(p.mark(1), 0);
 }
 
-/// Rule 15: modified arrows say they are not available and move nothing.
+/// Rule 15: arrows with Mod say they are not available and move nothing.
 #[test]
-fn shift_and_mod_arrows_say_they_are_not_available_and_do_not_move() {
+fn mod_arrows_say_they_are_not_available_and_do_not_move() {
     let mut p = Page::new("modarrows", "one two\n\nthree\n");
     p.click(0);
     p.mod_key(Key::Home);
     p.key(Key::ArrowRight);
-    for mods in [Modifiers::SHIFT, Modifiers::COMMAND] {
+    for mods in [Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
         for key in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown] {
             // Something else in the status line first, so that the message is this key's.
             p.h.state_mut().run_command("workspace.info", &json!({})).unwrap();
@@ -551,11 +551,6 @@ fn shift_and_mod_arrows_say_they_are_not_available_and_do_not_move() {
             let said = p.h.state().status().to_owned();
             assert!(said.contains("not available yet"), "{mods:?} {key:?}: {said:?}");
         }
-    }
-    for key in [Key::Home, Key::End] {
-        p.h.state_mut().run_command("workspace.info", &json!({})).unwrap();
-        press(&mut p.h, Modifiers::SHIFT, key);
-        assert!(p.h.state().status().contains("not available yet"), "Shift+{key:?}");
     }
     assert_eq!(p.mark(0), 1);
 }

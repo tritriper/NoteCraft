@@ -1,0 +1,188 @@
+//! US-L1-14 in the window: selecting with keys and the pointer, the mark shortcuts, the link
+//! field, driven by events and read back from the file.
+
+use egui::accesskit::Role;
+use egui::{Event, Key, Modifiers, pos2, vec2};
+use egui_kittest::kittest::{NodeT, Queryable};
+
+use crate::editor::{Page, blocks, texts};
+use crate::shell::press;
+
+const SHIFT: Modifiers = Modifiers::SHIFT;
+const COMMAND: Modifiers = Modifiers::COMMAND;
+
+/// The selected part of the focused block's text, as assistive technology is told.
+fn selected(p: &Page) -> String {
+    let node = [Role::Paragraph, Role::Heading]
+        .into_iter()
+        .flat_map(|r| p.h.query_all_by_role(r).collect::<Vec<_>>())
+        .find(|n| n.is_focused())
+        .expect("a focused block");
+    node.accesskit_node().text_selection().map(|r| r.text()).unwrap_or_default()
+}
+
+fn start_of(p: &mut Page, n: usize) {
+    p.click(n);
+    press(&mut p.h, COMMAND, Key::Home);
+}
+
+/// Selects `count` characters from character `from` of block `n` with the keyboard.
+fn select(p: &mut Page, n: usize, from: usize, count: usize) {
+    start_of(p, n);
+    for _ in 0..from {
+        p.key(Key::ArrowRight);
+    }
+    for _ in 0..count {
+        press(&mut p.h, SHIFT, Key::ArrowRight);
+    }
+}
+
+#[test]
+fn at_l1_14_a_mod_b_on_a_selection_writes_the_stars_and_again_removes_them() {
+    let mut p = Page::new("in-a", "one two three\n");
+    select(&mut p, 0, 4, 3);
+    assert_eq!(selected(&p), "two");
+    press(&mut p.h, COMMAND, Key::B);
+    assert_eq!(p.body(), "one **two** three\n");
+    assert_eq!(selected(&p), "two", "the selection stays on the text");
+    press(&mut p.h, COMMAND, Key::B);
+    assert_eq!(p.body(), "one two three\n");
+    for (mods, key, want) in
+        [(COMMAND, Key::I, "one *two* three\n"), (COMMAND | SHIFT, Key::X, "one ~~two~~ three\n"), (COMMAND, Key::E, "one `two` three\n")]
+    {
+        press(&mut p.h, mods, key);
+        assert_eq!(p.body(), want);
+        press(&mut p.h, mods, key);
+        assert_eq!(p.body(), "one two three\n");
+    }
+}
+
+#[test]
+fn at_l1_14_b_mod_k_opens_a_link_field_and_enter_writes_the_link() {
+    let mut p = Page::new("in-b", "see the site now\n");
+    select(&mut p, 0, 4, 8);
+    press(&mut p.h, COMMAND, Key::K);
+    let field = p.h.get_by_role(Role::TextInput);
+    assert!(field.is_focused(), "the field takes the focus");
+    p.type_text("https://example.com");
+    p.key(Key::Enter);
+    assert_eq!(p.body(), "see [the site](https://example.com) now\n");
+    assert!(p.h.query_by_role(Role::TextInput).is_none(), "the field closes");
+    assert!(blocks(&p.h)[0].focused, "the focus is back in the text");
+    // The field starts with the link's address, and an empty one removes the link.
+    press(&mut p.h, COMMAND, Key::K);
+    assert_eq!(p.h.get_by_role(Role::TextInput).accesskit_node().value().as_deref(), Some("https://example.com"));
+    press(&mut p.h, COMMAND, Key::A);
+    p.key(Key::Backspace);
+    p.key(Key::Enter);
+    assert_eq!(p.body(), "see the site now\n");
+}
+
+#[test]
+fn escape_closes_the_link_field_and_a_refused_url_keeps_it_open_and_says_why() {
+    let mut p = Page::new("in-esc", "text\n");
+    select(&mut p, 0, 0, 4);
+    press(&mut p.h, COMMAND, Key::K);
+    p.type_text("javascript:x");
+    p.key(Key::Enter);
+    assert!(p.h.state().status().contains("not allowed"), "{}", p.h.state().status());
+    assert!(p.h.query_by_role(Role::TextInput).is_some());
+    p.key(Key::Escape);
+    assert!(p.h.query_by_role(Role::TextInput).is_none());
+    assert_eq!((p.body().as_str(), selected(&p).as_str()), ("text\n", "text"));
+}
+
+#[test]
+fn pasting_a_url_over_a_selection_links_it_and_copy_and_cut_take_the_selection() {
+    let mut p = Page::new("in-paste", "read this\n");
+    select(&mut p, 0, 5, 4);
+    p.h.event(Event::Paste("https://example.com/a".to_owned()));
+    p.h.run();
+    assert_eq!(p.body(), "read [this](https://example.com/a)\n");
+    select(&mut p, 0, 0, 4);
+    p.h.event(Event::Copy);
+    p.h.step();
+    let copied = p.h.output().platform_output.commands.clone();
+    assert!(copied.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "read")), "{copied:?}");
+    p.h.event(Event::Cut);
+    p.h.run();
+    // The file keeps a first space as a character reference (file-format §4.5).
+    assert_eq!(p.body(), "&#32;[this](https://example.com/a)\n");
+}
+
+#[test]
+fn shift_with_home_end_arrows_and_mod_a_select_and_typing_replaces() {
+    let mut p = Page::new("in-keys", "alpha beta\n\nnext\n");
+    start_of(&mut p, 0);
+    press(&mut p.h, SHIFT, Key::End);
+    assert_eq!(selected(&p), "alpha beta");
+    p.key(Key::ArrowLeft);
+    p.key(Key::End);
+    press(&mut p.h, SHIFT, Key::Home);
+    assert_eq!(selected(&p), "alpha beta");
+    // Back towards the anchor shrinks the selection from the end that moves.
+    press(&mut p.h, SHIFT, Key::ArrowRight);
+    assert_eq!(selected(&p), "lpha beta");
+    press(&mut p.h, COMMAND, Key::A);
+    assert_eq!(selected(&p), "alpha beta");
+    p.type_text("x");
+    assert_eq!(texts(&p.h), ["x", "next"]);
+}
+
+#[test]
+fn a_shift_click_a_drag_and_a_double_click_select() {
+    let mut p = Page::new("in-mouse", "alpha beta gamma\n");
+    let rect = blocks(&p.h)[0].rect;
+    let (left, right) = (pos2(rect.min.x + 2.0, rect.center().y), pos2(rect.max.x - 2.0, rect.center().y));
+    p.click_at(left);
+    p.h.event(Event::ModifiersChanged(SHIFT));
+    p.click_at(right);
+    p.h.event(Event::ModifiersChanged(Modifiers::NONE));
+    assert_eq!(selected(&p), "alpha beta gamma");
+    // A drag from the start to past the end.
+    p.key(Key::Home);
+    p.h.drag_at(left);
+    p.h.step();
+    p.h.hover_at(left + vec2(40.0, 0.0));
+    p.h.step();
+    p.h.hover_at(right);
+    p.h.step();
+    p.h.drop_at(right);
+    p.h.run();
+    assert_eq!(selected(&p), "alpha beta gamma");
+    // Two clicks on the first word.
+    p.key(Key::Home);
+    let on_word = left + vec2(12.0, 0.0);
+    // Each click in one frame, so the second comes soon enough after the first.
+    for _ in 0..2 {
+        let button = |pressed| Event::PointerButton { pos: on_word, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        p.h.input_mut().events.extend([Event::PointerMoved(on_word), button(true), button(false)]);
+        p.h.step();
+    }
+    p.h.run();
+    assert_eq!(selected(&p), "alpha");
+}
+
+#[test]
+fn a_mark_shortcut_with_nothing_selected_says_so_and_writes_nothing() {
+    let mut p = Page::new("in-none", "text\n");
+    start_of(&mut p, 0);
+    press(&mut p.h, COMMAND, Key::B);
+    assert!(p.h.state().status().contains("Select"), "{}", p.h.state().status());
+    assert_eq!(p.body(), "text\n");
+}
+
+#[test]
+fn a_link_field_whose_page_is_left_is_given_up_and_the_selection_is_described() {
+    let mut p = Page::new("in-field", "one two\n");
+    select(&mut p, 0, 0, 3);
+    let node = p.h.get_by_role(Role::Paragraph);
+    let said = node.accesskit_node().description().unwrap_or_default();
+    assert!(said.contains("Selected: one"), "{said}");
+    press(&mut p.h, COMMAND, Key::K);
+    let made = p.h.state_mut().run_command("page.create", &serde_json::json!({ "title": "B", "markdown": "other" })).unwrap();
+    let other = made["page"].clone();
+    p.h.state_mut().run_command("ui.openPage", &serde_json::json!({ "page": other })).unwrap();
+    p.h.run();
+    assert!(p.h.query_by_role(Role::TextInput).is_none());
+}

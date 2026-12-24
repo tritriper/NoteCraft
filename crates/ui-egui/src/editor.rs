@@ -3,11 +3,14 @@
 //! session's selection, read back after every command (rule 14).
 
 use egui::accesskit::{Role, Toggled};
-use egui::text::CCursor;
+use egui::emath::TSTransform;
+use egui::text::{CCursor, LayoutJob, TextFormat, TextWrapping};
+use egui::text_selection::CCursorRange;
 use egui::{
     Event, EventFilter, FontFamily, FontId, Galley, Id, ImeEvent, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
 use notecraft_engine::{Actor, cluster_end, cluster_start};
+use notecraft_md::{Marks, link_at, runs};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,6 +97,60 @@ pub(crate) struct EditorState {
     row_end: Option<(usize, usize)>,
     /// Escape left the text and the focus is still on the page itself.
     left: bool,
+    /// The selection made with keys or the pointer: (block, the end that stays, the end that
+    /// moves). Counts only while it covers the session's selection.
+    anchor: Option<(usize, usize, usize)>,
+    /// The open link field.
+    link: Option<LinkField>,
+    /// The block to give the focus back to.
+    refocus: Option<usize>,
+}
+
+/// The link field (SPEC §5.1.5), for the selection of a block.
+#[derive(Debug)]
+struct LinkField {
+    block: String,
+    from: usize,
+    to: usize,
+    url: String,
+    /// It has not been given the focus yet.
+    new: bool,
+}
+
+pub(crate) fn link_field_id() -> Id {
+    Id::unique("nc-link-field")
+}
+
+/// What the pointer did in a block.
+enum Pointer {
+    /// A click, `shift` extending the selection; no cursor: the block's end.
+    Click(Option<CCursor>, bool),
+    Word(usize),
+    All,
+    /// A drag: from the press to the pointer.
+    Drag(CCursor, CCursor),
+}
+
+/// The word around character `at`, or the run of what is there instead.
+fn word_at(chars: &[char], at: usize) -> (usize, usize) {
+    let class = |c: &char| {
+        if c.is_alphanumeric() || *c == '_' {
+            0
+        } else if c.is_whitespace() {
+            1
+        } else {
+            2
+        }
+    };
+    let at = if chars.get(at).is_none_or(|c| class(c) != 0) && at.checked_sub(1).and_then(|i| chars.get(i)).is_some_and(|c| class(c) == 0) {
+        at - 1
+    } else {
+        at.min(chars.len().saturating_sub(1))
+    };
+    let Some(kind) = chars.get(at).map(class) else { return (0, 0) };
+    let from = chars.iter().take(at).rposition(|c| class(c) != kind).map_or(0, |i| i + 1);
+    let to = chars.iter().skip(at).position(|c| class(c) != kind).map_or(chars.len(), |i| at + i);
+    (from, to)
 }
 
 /// Where a block is drawn.
@@ -130,6 +187,14 @@ enum Input {
     Key(Key, Modifiers),
     /// The shortcut of heading 1 to 3.
     Heading(u8),
+    /// The shortcut of a mark, by the name `text.toggleMark` takes.
+    Mark(&'static str),
+    /// The shortcut of the link field.
+    Link,
+    SelectAll,
+    Copy,
+    Cut,
+    Paste(String),
     /// Something the editor does not do yet, and what to tell the person.
     NotYet(&'static str),
 }
@@ -145,6 +210,22 @@ fn heading_chord(digit: Key, mods: Modifiers, mac: bool) -> Option<u8> {
         _ => return None,
     };
     (mods.command && held).then_some(level)
+}
+
+/// The editor's shortcuts (SPEC §5.1.5), and `Mod+A`.
+fn format_chord(key: Key, mods: Modifiers) -> Option<Input> {
+    if !mods.command || mods.alt {
+        return None;
+    }
+    match (key, mods.shift) {
+        (Key::B, false) => Some(Input::Mark("bold")),
+        (Key::I, false) => Some(Input::Mark("italic")),
+        (Key::X, true) => Some(Input::Mark("strike")),
+        (Key::E, false) => Some(Input::Mark("code")),
+        (Key::K, false) => Some(Input::Link),
+        (Key::A, false) => Some(Input::SelectAll),
+        _ => None,
+    }
 }
 
 /// `tab`: the focused block is in the text where Tab stays: a list item, which it nests, or a
@@ -165,8 +246,12 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
     let mac = ui.ctx().os().is_mac();
     ui.input_mut(|i| {
         i.events.retain(|e| match e {
-            Event::Copy | Event::Cut => {
-                out.push(Input::NotYet("Copying and cutting blocks is not available yet."));
+            Event::Copy => {
+                out.push(Input::Copy);
+                false
+            }
+            Event::Cut => {
+                out.push(Input::Cut);
                 false
             }
             Event::Paste(t) if t.trim_end_matches(['\r', '\n']).contains(['\r', '\n']) => {
@@ -174,7 +259,7 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
                 false
             }
             Event::Paste(t) => {
-                out.push(Input::Text(t.trim_end_matches(['\r', '\n']).to_owned()));
+                out.push(Input::Paste(t.trim_end_matches(['\r', '\n']).to_owned()));
                 false
             }
             Event::Text(t) | Event::Ime(ImeEvent::Commit(t)) => {
@@ -184,6 +269,8 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                 if let Some(level) = heading_chord(physical_key.unwrap_or(*key), *modifiers, mac) {
                     out.push(Input::Heading(level));
+                } else if let Some(input) = format_chord(*key, *modifiers) {
+                    out.push(input);
                 } else if takes_key(*key, *modifiers, tab) {
                     out.push(Input::Key(*key, *modifiers));
                 } else {
@@ -220,20 +307,79 @@ fn lead(app: &NotecraftApp, block: Option<&Block>) -> f32 {
     indent(app, block) + mark_width(app, block)
 }
 
-/// How a block is drawn: its font, and the text laid out at a width.
-fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
+/// The font of a block's text.
+fn font_of(app: &NotecraftApp, block: Option<&Block>) -> FontId {
     let m = app.metrics;
-    let font = match block.map(|b| b.kind) {
+    match block.map(|b| b.kind) {
         Some(BlockType::Heading(1)) => FontId::proportional(m.h1_size),
         Some(BlockType::Heading(2)) => FontId::proportional(m.h2_size),
         Some(BlockType::Heading(_)) => FontId::proportional(m.h3_size),
         Some(BlockType::Raw) => FontId::new(m.mono_size, FontFamily::Monospace),
         _ => FontId::proportional(m.body_size),
-    };
-    let token =
-        if block.is_some_and(|b| b.kind == BlockType::Raw) { craft_theme::ColorToken::TextMuted } else { craft_theme::ColorToken::TextNormal };
-    let colour = app.colour(token, ui.visuals().text_color());
-    ui.painter().layout(block.map_or_else(String::new, |b| b.text.clone()), font, colour, (wrap - lead(app, block)).max(1.0))
+    }
+}
+
+/// The text of a block with its marks and links drawn: the delimiters stay, muted, so every
+/// character of the text has its place. With `bold_only`, all but the bold text is invisible:
+/// the fonts have no bold face, so bold text is painted a second time a little to the side.
+fn styled(app: &NotecraftApp, ui: &Ui, block: &Block, wrap: f32, bold_only: bool) -> LayoutJob {
+    use craft_theme::ColorToken as C;
+    let m = app.metrics;
+    let font = font_of(app, Some(block));
+    let normal = app.colour(C::TextNormal, ui.visuals().text_color());
+    let muted = app.colour(C::TextMuted, normal);
+    let link = app.colour(C::AccentText, normal);
+    let mut job = LayoutJob { wrap: TextWrapping { max_width: wrap, ..TextWrapping::default() }, ..LayoutJob::default() };
+    for run in runs(&block.text) {
+        let Some(part) = block.text.get(run.range.clone()) else { continue };
+        let code = run.marks.has(Marks::CODE);
+        let colour = if run.markup {
+            muted
+        } else if run.link {
+            link
+        } else {
+            normal
+        };
+        let mut format = TextFormat::simple(font.clone(), colour);
+        if code {
+            format.font_id = FontId::new(if matches!(block.kind, BlockType::Heading(_)) { font.size } else { m.mono_size }, FontFamily::Monospace);
+            format.background = app.colour(C::SurfaceControl, ui.visuals().code_bg_color);
+        }
+        format.italics = run.marks.has(Marks::ITALIC);
+        if run.marks.has(Marks::STRIKE) {
+            format.strikethrough = Stroke::new(m.stroke_thin, colour);
+        }
+        if run.link {
+            format.underline = Stroke::new(m.stroke_thin, colour);
+        }
+        if bold_only {
+            if !run.marks.has(Marks::BOLD) {
+                format.color = egui::Color32::TRANSPARENT;
+            }
+            format.background = egui::Color32::TRANSPARENT;
+            format.underline = Stroke::NONE;
+            format.strikethrough = Stroke::NONE;
+        }
+        job.append(part, 0.0, format);
+    }
+    job
+}
+
+/// How a block is drawn: its font, and the text laid out at a width.
+fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
+    let width = (wrap - lead(app, block)).max(1.0);
+    match block {
+        Some(b) if b.kind != BlockType::Raw && !b.text.is_empty() => ui.painter().layout_job(styled(app, ui, b, width, false)),
+        _ => {
+            let token = if block.is_some_and(|b| b.kind == BlockType::Raw) {
+                craft_theme::ColorToken::TextMuted
+            } else {
+                craft_theme::ColorToken::TextNormal
+            };
+            let colour = app.colour(token, ui.visuals().text_color());
+            ui.painter().layout(block.map_or_else(String::new, |b| b.text.clone()), font_of(app, block), colour, width)
+        }
+    }
 }
 
 impl NotecraftApp {
@@ -348,6 +494,11 @@ impl NotecraftApp {
         if self.preview || self.palette.is_some() || !self.can_edit() {
             return None;
         }
+        if let Some(n) = self.editor.refocus.take() {
+            self.editor.focused = Some(n);
+            ui.ctx().request_repaint();
+            return Some(n);
+        }
         let (page, count) = self.blocks().map(|(p, b)| (p.to_owned(), b.len()))?;
         let Some(now) = ui.memory(|m| m.focused()) else {
             self.editor.focused = None;
@@ -413,9 +564,6 @@ impl NotecraftApp {
         }
         let not_yet = match input {
             Input::NotYet(why) => Some(why),
-            Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, mods) if mods.shift => {
-                Some("Selecting with Shift and the arrows is not available yet.")
-            }
             Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, mods) if mods.command || mods.ctrl || mods.alt => {
                 Some("Moving by word or paragraph with the arrows is not available yet.")
             }
@@ -471,6 +619,45 @@ impl NotecraftApp {
                 }
             }
             Input::Heading(level) => self.turn_into_heading(n, level),
+            Input::Mark(mark) => {
+                if virtual_line || self.caret().is_none_or(|c| c.1 == c.2) {
+                    self.status = tr("Select text first: marks for the next typed text are not available yet.").to_owned();
+                } else {
+                    let _ = self.run_command("text.toggleMark", &json!({ "mark": mark }));
+                }
+            }
+            Input::Link => {
+                if !virtual_line || self.start_paragraph() {
+                    self.open_link_field();
+                }
+            }
+            Input::SelectAll => {
+                if !virtual_line {
+                    let len = self.blocks().and_then(|(_, b)| b.get(n)).map_or(0, |b| b.text.chars().count());
+                    self.choose(n, 0, len);
+                }
+            }
+            Input::Copy | Input::Cut => {
+                let cut = matches!(input, Input::Cut);
+                match self.selected_text() {
+                    Some(text) => {
+                        ui.ctx().copy_text(text);
+                        if cut {
+                            let _ = self.run_command("text.delete", &json!({ "direction": "backward" }));
+                        }
+                    }
+                    None => self.status = tr("Copying and cutting blocks is not available yet.").to_owned(),
+                }
+            }
+            Input::Paste(text) => {
+                // A URL pasted over a selection links it (SPEC §5.1.5).
+                let url = ["https://", "http://", "mailto:"].iter().any(|s| text.starts_with(s)) && !text.contains(char::is_whitespace);
+                if url && self.selected_text().is_some() {
+                    let _ = self.run_command("text.setLink", &json!({ "url": text }));
+                } else if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
+                    let _ = self.run_command("text.insert", &json!({ "text": text }));
+                }
+            }
             Input::Key(Key::Space, _) | Input::NotYet(_) => {}
             Input::Key(key, mods) => self.move_caret(ui, n, key, mods),
         }
@@ -482,6 +669,79 @@ impl NotecraftApp {
             self.editor.focused = Some(at);
         }
         true
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let (n, from, to) = self.caret().filter(|c| c.1 < c.2)?;
+        let text = &self.blocks()?.1.get(n)?.text;
+        Some(text.chars().skip(from).take(to - from).collect())
+    }
+
+    /// The end of the selection that moves (where the caret is drawn), and the one that stays.
+    fn ends(&self, caret: (usize, usize, usize)) -> (usize, usize) {
+        let (n, from, to) = caret;
+        match self.editor.anchor {
+            Some((at, stays, moves)) if at == n && (stays.min(moves), stays.max(moves)) == (from, to) => (stays, moves),
+            _ => (from, to),
+        }
+    }
+
+    /// Selects in block `n` from `stays` to `moves`.
+    fn choose(&mut self, n: usize, stays: usize, moves: usize) {
+        self.editor.anchor = Some((n, stays, moves));
+        if self.caret() != Some((n, stays.min(moves), stays.max(moves))) {
+            self.select(n, stays.min(moves), stays.max(moves));
+        }
+    }
+
+    /// Moves the free end of the selection to `cursor`, keeping the row it is on.
+    fn extend(&mut self, n: usize, stays: usize, cursor: CCursor) {
+        let at = cursor.index.0;
+        self.editor.row_end = (!cursor.prefer_next_row).then_some((n, at));
+        self.choose(n, stays, at);
+    }
+
+    fn open_link_field(&mut self) {
+        let Some((n, from, to)) = self.caret() else { return };
+        let Some(text) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.text.clone()) else { return };
+        let url = link_at(&text, from, to).map_or_else(String::new, |l| l.dest);
+        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.id.clone()) else { return };
+        self.editor.link = Some(LinkField { block, from, to, url, new: true });
+    }
+
+    /// The link field under its block: Enter links the selection (an empty field removes the
+    /// link), Escape closes it, and the focus goes back to the text.
+    fn link_field(&mut self, ui: &mut Ui, n: usize) {
+        let here = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.id.clone());
+        let Some(mut field) = self.editor.link.take_if(|f| Some(&f.block) == here.as_ref()) else { return };
+        let id = link_field_id();
+        let had = ui.memory(|m| m.has_focus(id));
+        let enter = had && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+        // egui drops the focus on Escape before the widgets are drawn.
+        let escape = !field.new && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let label = ui.label(tr("Link address"));
+        let resp = ui.add(egui::TextEdit::singleline(&mut field.url).id(id).desired_width(f32::INFINITY)).labelled_by(label.id);
+        if field.new {
+            resp.request_focus();
+            resp.scroll_to_me(None);
+            field.new = false;
+        } else if !escape && !had && !resp.has_focus() {
+            // The focus went elsewhere: the field is given up.
+            return;
+        }
+        let mut done = escape;
+        if enter {
+            let url = field.url.trim();
+            let url = if url.is_empty() { Value::Null } else { json!(url) };
+            // The selection the field was opened for, whatever ran since.
+            done = self.select(n, field.from, field.to) && self.run_command("text.setLink", &json!({ "url": url })).is_ok();
+        }
+        if done {
+            self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
+        } else {
+            self.editor.link = Some(field);
+        }
     }
 
     /// Runs `command` on block `n`, with `extra` parameters; the status line says a refusal.
@@ -562,20 +822,25 @@ impl NotecraftApp {
             }
             return;
         }
-        let Some((_, from, to)) = self.caret() else { return };
+        let Some(caret) = self.caret() else { return };
+        let (_, from, to) = caret;
+        let (stays, head) = self.ends(caret);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
         let chars: Vec<char> = block.text.chars().collect();
         let galley = layout(self, ui, Some(&block), self.editor.wrap);
-        let here = self.cursor(n, to);
+        let here = self.cursor(n, head);
         let line = galley.pos_from_cursor(here);
         let whole = mods.command;
+        // With Shift the selection stays in its block; without it, it is given up.
+        let shift = mods.shift;
+        let stays = if from == to { head } else { stays };
         let at = match key {
-            Key::ArrowLeft if from < to => next_row(from),
-            Key::ArrowRight if from < to => next_row(to),
-            Key::ArrowLeft if to == 0 => return self.step_to(n, false),
-            Key::ArrowRight if to >= chars.len() => return self.step_to(n, true),
-            Key::ArrowLeft => next_row(cluster_start(&chars, to)),
-            Key::ArrowRight => next_row(cluster_end(&chars, to)),
+            Key::ArrowLeft if !shift && from < to => next_row(from),
+            Key::ArrowRight if !shift && from < to => next_row(to),
+            Key::ArrowLeft if head == 0 && !shift => return self.step_to(n, false),
+            Key::ArrowRight if head >= chars.len() && !shift => return self.step_to(n, true),
+            Key::ArrowLeft => next_row(cluster_start(&chars, head)),
+            Key::ArrowRight => next_row(cluster_end(&chars, head)),
             Key::Home if whole => galley.begin(),
             Key::End if whole => galley.end(),
             Key::Home => galley.cursor_begin_of_row(&here),
@@ -587,7 +852,7 @@ impl NotecraftApp {
                 if !outer_row {
                     let y = if down { line.max.y + line.height() / 2.0 } else { line.min.y - line.height() / 2.0 };
                     galley.cursor_from_pos(vec2(line.min.x, y))
-                } else if let Some(other) = self.neighbour(n, down) {
+                } else if !shift && let Some(other) = self.neighbour(n, down) {
                     return self.enter_at_column(ui, other, line.min.x + lead(self, Some(&block)), down);
                 } else if down {
                     galley.end()
@@ -597,7 +862,11 @@ impl NotecraftApp {
             }
             _ => return,
         };
-        self.place(n, at);
+        if shift {
+            self.extend(n, stays, at);
+        } else {
+            self.place(n, at);
+        }
     }
 
     /// The caret goes to block `n`'s first (`down`) or last row, under the column `x` of the page.
@@ -620,7 +889,11 @@ impl NotecraftApp {
         let extra = usize::from(self.new_line());
         let wrap = (ui.available_width() - 2.0 * m.gap).max(1.0);
         self.editor.wrap = wrap;
-        let mut clicked: Option<(usize, Option<CCursor>)> = None;
+        let mut pointed: Option<(usize, Pointer)> = None;
+        // A link field whose block is gone is given up.
+        if self.editor.link.as_ref().is_some_and(|f| blocks.iter().all(|b| b.id != f.block)) {
+            self.editor.link = None;
+        }
         let mut ticked: Option<usize> = None;
         for n in 0..blocks.len() + extra {
             let block = blocks.get(n);
@@ -630,7 +903,7 @@ impl NotecraftApp {
             let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
             let rect = Rect::from_min_max(pos2((row.min.x + indent(self, block)).min(row.max.x), row.min.y), row.max);
             let id = block_widget(&page, n);
-            let mut sense = if editable && !raw { Sense::CLICK } else { Sense::hover() };
+            let mut sense = if editable && !raw { Sense::CLICK | Sense::DRAG } else { Sense::hover() };
             // After Escape, Tab goes on past the text instead of straight back into it.
             if roving == Some(n) && !self.editor.left {
                 sense |= Sense::FOCUSABLE;
@@ -649,19 +922,57 @@ impl NotecraftApp {
                 let filter = EventFilter { tab, horizontal_arrows: true, vertical_arrows: true, escape: true };
                 ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
             }
-            if resp.clicked() {
-                let at = block.and(resp.interact_pointer_pos()).map(|p| galley.cursor_from_pos(p - origin));
-                clicked = Some((n, at));
+            let cursor_at = |p: Pos2| galley.cursor_from_pos(p - origin);
+            let pointer = resp.interact_pointer_pos();
+            if block.is_some() && resp.triple_clicked() {
+                pointed = Some((n, Pointer::All));
+            } else if block.is_some() && resp.double_clicked() {
+                pointed = pointer.map(|p| (n, Pointer::Word(cursor_at(p).index.0)));
+            } else if resp.clicked() {
+                pointed = Some((n, Pointer::Click(block.and(pointer).map(cursor_at), ui.input(|i| i.modifiers.shift))));
+            } else if block.is_some() && resp.dragged() {
+                let press = ui.input(|i| i.pointer.press_origin());
+                pointed = press.zip(pointer).map(|(a, b)| (n, Pointer::Drag(cursor_at(a), cursor_at(b))));
             }
-            let selection = caret.filter(|c| c.0 == n && focused).map(|c| (next_row(c.1), self.cursor(n, c.2)));
+            // The selection stays in sight while the link field is open.
+            let linking = self.editor.link.as_ref().is_some_and(|f| block.is_some_and(|b| b.id == f.block));
+            let selection = caret.filter(|c| c.0 == n && (focused || linking)).map(|c| {
+                let (stays, head) = self.ends(c);
+                (next_row(stays), self.cursor(n, head))
+            });
+            if let Some((stays, head)) = selection {
+                // The text runs and the selection, for assistive technology.
+                let range = CCursorRange::two(stays, head);
+                let place = TSTransform::from_translation(origin.to_vec2());
+                egui::text_selection::accesskit_text::update_accesskit_for_text_widget(ui.ctx(), id, Some(range), place, &galley);
+                if let Some(b) = block
+                    && stays != head
+                {
+                    // A paragraph's text selection is not passed on by every platform layer, so
+                    // it is also said in words.
+                    let (from, to) = (stays.index.0.min(head.index.0), stays.index.0.max(head.index.0));
+                    let chosen: String = b.text.chars().skip(from).take(to - from).collect();
+                    ui.ctx().accesskit_node_builder(id, |node| {
+                        let about = node.description().unwrap_or_default().to_owned();
+                        node.set_description(format!("{about}. {}: {chosen}", tr("Selected")));
+                    });
+                }
+            }
+            let bold = block
+                .filter(|b| !raw && b.text.contains(['*', '_']))
+                .map(|b| ui.painter().layout_job(styled(self, ui, b, (wrap - lead(self, block)).max(1.0), true)));
             let moved = caret != self.editor.seen;
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
+            if let Some(bold) = bold {
+                ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
+            }
             if let Some(b) = block
                 && b.is_item()
                 && self.mark(ui, id, rect, b, editable)
             {
                 ticked = Some(n);
             }
+            self.link_field(ui, n);
         }
         self.editor.seen = caret;
         if let Some(n) = ticked {
@@ -672,14 +983,27 @@ impl NotecraftApp {
             self.toggle_todo(n);
             ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
             ui.ctx().request_repaint();
-        } else if let Some((n, at)) = clicked {
+        } else if let Some((n, what)) = pointed {
             self.editor.focused = Some(n);
-            match at {
-                Some(at) => self.place(n, at),
-                None => {
+            let chars: Vec<char> = blocks.get(n).map_or_else(Vec::new, |b| b.text.chars().collect());
+            match what {
+                Pointer::Click(Some(at), shift) => match self.caret().filter(|c| shift && c.0 == n) {
+                    Some(c) => {
+                        let stays = self.ends(c).0;
+                        self.extend(n, stays, at);
+                    }
+                    None => self.place(n, at),
+                },
+                Pointer::Click(None, _) => {
                     self.editor.row_end = None;
                     self.select_end(n);
                 }
+                Pointer::Word(at) => {
+                    let (from, to) = word_at(&chars, at);
+                    self.choose(n, from, to);
+                }
+                Pointer::All => self.choose(n, 0, chars.len()),
+                Pointer::Drag(from, to) => self.extend(n, from.index.0, to),
             }
             ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
             ui.ctx().request_repaint();
@@ -754,9 +1078,11 @@ impl NotecraftApp {
             ui.painter().rect_stroke(rect, m.radius, Stroke::new(m.stroke_thin, line), StrokeKind::Inside);
         }
         let caret = selection.map(|(_, to)| galley.pos_from_cursor(to).translate(origin.to_vec2()));
-        if let Some((from, to)) = selection.filter(|(a, b)| a.index < b.index) {
-            let range = egui::text_selection::CCursorRange::two(from, to);
-            egui::text_selection::visuals::paint_text_selection(&mut galley, ui.visuals(), &range, None);
+        if let Some((stays, head)) = selection.filter(|(a, b)| a.index != b.index) {
+            let mut visuals = ui.visuals().clone();
+            visuals.selection.bg_fill = self.colour(C::StateTextSelection, visuals.selection.bg_fill);
+            visuals.selection.stroke.color = text;
+            egui::text_selection::visuals::paint_text_selection(&mut galley, &visuals, &CCursorRange::two(stays, head), None);
         }
         if block.is_none() {
             let muted = self.colour(C::TextMuted, text);

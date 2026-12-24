@@ -811,6 +811,18 @@ fn changed(model: &Model, atoms: Range<usize>) -> Result<Changed, Unrepresentabl
     Ok(Changed { text, from, to })
 }
 
+/// The first link under the selection, or the one around the caret.
+pub fn link_at(text: &str, from: usize, to: usize) -> Option<Link> {
+    let model = scan(text)?.model;
+    let found = if from < to {
+        model.atoms.get(under(&model, text, from, to))?.iter().find_map(|a| a.link)
+    } else {
+        let caret = byte_at(text, from);
+        model.links.iter().position(|l| l.whole.start < caret && caret < l.whole.end)
+    };
+    model.links.get(found?).map(|l| l.link.clone())
+}
+
 /// Puts `mark` on the atoms under the selection when one of them lacks it, else takes it off.
 /// `Ok(None)`: there is no text under the selection to mark.
 pub fn toggle_mark(text: &str, from: usize, to: usize, mark: Marks) -> Result<Option<Changed>, Unrepresentable> {
