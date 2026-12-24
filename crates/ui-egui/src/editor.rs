@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
+use crate::reorder::{Drag, Row, move_chord};
 use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
@@ -127,7 +128,7 @@ pub(crate) struct EditorState {
     /// The (block, caret) shown at the end of the row it closes. At a soft wrap one offset is both
     /// that end and the start of the next row (egui's `prefer_next_row`); anywhere else, and
     /// whenever this does not match the session's caret, the caret is on the next row.
-    row_end: Option<(usize, usize)>,
+    pub(crate) row_end: Option<(usize, usize)>,
     /// Escape left the text and the focus is still on the page itself.
     left: bool,
     /// The selection made with keys or the pointer: (block, the end that stays, the end that
@@ -149,6 +150,8 @@ pub(crate) struct EditorState {
     pub(crate) hidden: Vec<bool>,
     /// The menu of a callout or code block.
     pub(crate) block_menu: Option<BlockMenu>,
+    /// The block being dragged by its handle.
+    pub(crate) drag: Option<Drag>,
 }
 
 impl EditorState {
@@ -242,6 +245,8 @@ enum Control {
     Tick,
     Switch,
     Menu,
+    /// The handle beside a block.
+    Handle,
 }
 
 /// What the pointer did in a block.
@@ -712,7 +717,11 @@ impl NotecraftApp {
     /// Before the blocks are drawn: follow a caret that moved, take the keys of the focused block,
     /// and return the block that must be given focus.
     pub(crate) fn editor_input(&mut self, ui: &mut Ui, page_region: Id) -> Option<usize> {
-        if self.preview || self.palette.is_some() || !self.can_edit() {
+        if self.preview || self.palette.is_some() {
+            return None;
+        }
+        self.reorder_input(ui, page_region);
+        if !self.can_edit() {
             return None;
         }
         if let Some(n) = self.editor.refocus.take() {
@@ -786,6 +795,16 @@ impl NotecraftApp {
         // Only a move of the caret chooses a row; what edits the text puts it on the next one.
         if !matches!(input, Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End, _)) {
             self.editor.row_end = None;
+        }
+        if let Input::Key(key, mods) = input
+            && let Some(delta) = move_chord(key, mods)
+        {
+            self.move_by_key(n, delta);
+            // The focus follows the block to its new place.
+            if let Some((at, ..)) = self.caret() {
+                self.editor.focused = Some(at);
+            }
+            return true;
         }
         let not_yet = match input {
             Input::NotYet(why) => Some(why),
@@ -1227,8 +1246,12 @@ impl NotecraftApp {
         let caret = self.caret();
         let roving = focus.or(self.editor.focused).or_else(|| self.entry_block());
         let extra = usize::from(self.new_line());
-        let wrap = (ui.available_width() - 2.0 * m.gap).max(1.0);
+        // A column on the left holds the handles.
+        let gutter = m.indent;
+        let wrap = (ui.available_width() - 2.0 * m.gap - gutter).max(1.0);
         self.editor.wrap = wrap;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut handled: Option<usize> = None;
         let mut pointed: Option<(usize, Pointer)> = None;
         // A link field whose block is gone is given up.
         if self.editor.link.as_ref().is_some_and(|f| match &f.block {
@@ -1252,7 +1275,8 @@ impl NotecraftApp {
             let galley = layout(self, ui, block, wrap);
             let height = galley.size().y.max(m.row_height - m.gap) + m.gap + above;
             let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
-            let rect = Rect::from_min_max(pos2((row.min.x + indent(self, block)).min(row.max.x), row.min.y), row.max);
+            let rect = Rect::from_min_max(pos2((row.min.x + gutter + indent(self, block)).min(row.max.x), row.min.y), row.max);
+            rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
             let id = block_widget(&page, n);
             let writable = editable && !raw && !divider;
             let mut sense = if writable { Sense::CLICK | Sense::DRAG } else { Sense::hover() };
@@ -1263,7 +1287,7 @@ impl NotecraftApp {
             let resp = ui.interact(rect, id, sense);
             let origin = rect.min + vec2(m.gap + mark_width(self, block), m.gap / 2.0 + above);
             self.describe_block(ui, &resp, block, writable);
-            self.paint_frames(ui, row, block);
+            self.paint_frames(ui, row.with_min_x(row.min.x + gutter), block);
             if focus == Some(n) {
                 ui.memory_mut(|mem| mem.request_focus(id));
             }
@@ -1335,12 +1359,21 @@ impl NotecraftApp {
             if let Some((b, galley)) = text.zip(drawn) {
                 self.link_widgets(ui, n, id, &b.text, (&galley, origin, rect), &mut acts);
             }
+            if let Some(b) = block
+                && self.drag_handle(ui, id, b, row, focused)
+            {
+                handled = Some(n);
+            }
             self.link_field(ui, n);
             self.link_menu(ui, n);
             self.picker_ui(ui, n);
             self.block_menu(ui, n);
         }
         self.editor.seen = caret;
+        self.drag_blocks(ui, &rows);
+        if let Some(n) = handled {
+            self.use_control(ui, &page, n, Control::Handle);
+        }
         for act in acts {
             match act {
                 LinkAct::Follow(n, span) => self.follow(n, &span),
@@ -1383,6 +1416,10 @@ impl NotecraftApp {
     /// A click on a control of block `n`: the caret goes to the block, then the control acts. The
     /// focus goes to the text, which stays on screen.
     fn use_control(&mut self, ui: &mut Ui, page: &str, n: usize, control: Control) {
+        if matches!(control, Control::Handle) && !self.editable_at(n) {
+            self.status = tr("Drag the handle to move this block.").to_owned();
+            return;
+        }
         self.editor.focused = Some(n);
         if self.caret().is_none_or(|c| c.0 != n) {
             self.select_end(n);
@@ -1391,6 +1428,14 @@ impl NotecraftApp {
             Control::Tick => self.toggle_todo(n),
             Control::Switch => {
                 self.set_open(n, None);
+            }
+            // The handle opens the block menu (SPEC §5.1.4).
+            Control::Handle => {
+                if self.open_block_menu(n) {
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                self.status = tr("This block has no options. Drag its handle to move it.").to_owned();
             }
             // The menu takes the focus itself.
             Control::Menu => {

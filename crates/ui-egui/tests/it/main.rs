@@ -9,6 +9,7 @@ mod links;
 mod lists;
 mod parity;
 mod rename_file;
+mod reorder;
 mod screenshot;
 mod shell;
 mod shell_control;

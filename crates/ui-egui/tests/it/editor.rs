@@ -21,7 +21,7 @@ pub(crate) struct Page {
     _scratch: Scratch,
     project: PathBuf,
     id: String,
-    file: PathBuf,
+    pub(crate) file: PathBuf,
     head: String,
     pub(crate) h: H,
 }
