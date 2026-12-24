@@ -16,6 +16,7 @@
 //! Offsets taken and given are characters of the Markdown text. One pass over the parser's events
 //! and one over the atoms, so the time is linear in the text.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
@@ -209,10 +210,63 @@ pub fn reference_definitions(markdown: &str) -> String {
         .reference_definitions()
         .iter()
         .filter(|(label, def)| !label.starts_with('^') && !label.contains(['\n', '\r']) && !def.dest.contains(['<', '>', '\n', '\r']))
-        .map(|(label, def)| (def.span.start, format!("[{label}]: <{}>\n", def.dest)))
+        // Read again, a backslash or a `&` must still stand for itself (`C:\docs\` ends in one).
+        .map(|(label, def)| (def.span.start, format!("[{label}]: <{}>\n", def.dest.replace('\\', "\\\\").replace('&', "\\&"))))
         .collect();
     found.sort();
     found.into_iter().map(|(_, line)| line).collect()
+}
+
+/// A label as references are matched with definitions: case and the width of white space apart.
+fn label_key(label: &str) -> String {
+    label.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// The reference definitions of a page, read once; [`Definitions::of_text`] gives those a block
+/// needs, so that a block is not read with all of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Definitions {
+    lines: HashMap<String, String>,
+}
+
+impl Definitions {
+    /// Those of `markdown`.
+    pub fn of(markdown: &str) -> Definitions {
+        let mut lines = HashMap::new();
+        for line in reference_definitions(markdown).lines() {
+            if let Some((label, _)) = line.strip_prefix('[').and_then(|l| l.split_once("]: <")) {
+                lines.entry(label_key(label)).or_insert_with(|| format!("{line}\n"));
+            }
+        }
+        Definitions { lines }
+    }
+
+    /// The definitions of the labels written in brackets in `text`, as the `_in` functions take
+    /// them.
+    pub fn of_text(&self, text: &str) -> String {
+        let mut out = String::new();
+        if self.lines.is_empty() {
+            return out;
+        }
+        let mut seen = HashSet::new();
+        let mut open = None;
+        for (i, c) in text.char_indices() {
+            match c {
+                '[' => open = Some(i + 1),
+                ']' => {
+                    let Some(label) = open.take().and_then(|from| text.get(from..i)) else { continue };
+                    let key = label_key(label);
+                    if let Some(line) = self.lines.get(&key)
+                        && seen.insert(key)
+                    {
+                        out.push_str(line);
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
 }
 
 /// Reads `text`, with the reference definitions `defs` known. `None` when it cannot be read as
@@ -612,6 +666,9 @@ struct Writer<'a> {
     code_atoms: Vec<(usize, Range<usize>)>,
     /// Where each atom was written, in bytes.
     places: Vec<Range<usize>>,
+    /// The lengths of the runs of literal backticks in the text: a fence of one of them could
+    /// pair with that run.
+    ticks: &'a [usize],
 }
 
 impl Writer<'_> {
@@ -636,7 +693,12 @@ impl Writer<'_> {
     /// side where the content would otherwise join the fence or be stripped.
     fn end_code(&mut self) {
         let code = std::mem::take(&mut self.code);
-        let mut runs = vec![false; code.len() + 2];
+        let mut runs = vec![false; code.len() + self.ticks.len() + 2];
+        for n in self.ticks {
+            if let Some(seen) = runs.get_mut(*n) {
+                *seen = true;
+            }
+        }
         for run in code.split(|c| c != '`') {
             if let Some(seen) = runs.get_mut(run.len()) {
                 *seen = true;
@@ -694,7 +756,7 @@ fn run_ends(atoms: &[Atom]) -> Vec<[usize; 4]> {
 }
 
 /// Writes `atoms` of `model`; the places given are those of these atoms.
-fn emit(model: &Model, atoms: &[Atom], escape: &[bool], style: Style) -> (String, Vec<Range<usize>>) {
+fn emit(model: &Model, atoms: &[Atom], escape: &[bool], ticks: &[usize], style: Style) -> (String, Vec<Range<usize>>) {
     let ends = run_ends(atoms);
     // Where the next link starts, at or after each atom.
     let mut next_link = vec![atoms.len(); atoms.len() + 1];
@@ -714,6 +776,7 @@ fn emit(model: &Model, atoms: &[Atom], escape: &[bool], style: Style) -> (String
         code: String::new(),
         code_atoms: Vec::new(),
         places: vec![0..0; atoms.len()],
+        ticks,
     };
     // The first atom at or after each place that is not white space.
     let mut next_shown = vec![atoms.len(); atoms.len() + 1];
@@ -871,12 +934,37 @@ fn neighbours(atoms: &[Atom], part: &Range<usize>, seg: &Range<usize>, before: b
     out
 }
 
+/// The distinct lengths of the runs of literal, unescaped backticks.
+fn tick_runs(atoms: &[Atom]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut run = 0;
+    let mut end = 0;
+    for a in atoms {
+        let tick = a.md == "`" && !a.marks.has(Marks::CODE);
+        if run > 0 && !(tick && a.at.start == end) {
+            out.push(run);
+            run = 0;
+        }
+        if tick {
+            run += 1;
+            end = a.at.end;
+        }
+    }
+    if run > 0 {
+        out.push(run);
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Writes the atoms `part` of `model` in the place of the bytes `seg` of `text`, with the simplest
 /// delimiters and the fewest backslashes that make the whole read back as `model`.
 fn render(text: &str, defs: &str, model: &Model, part: Range<usize>, seg: Range<usize>) -> Result<Written, Unrepresentable> {
     let atoms = model.atoms.get(part.clone()).ok_or(Unrepresentable)?;
     let before = neighbours(&model.atoms, &part, &seg, true);
     let after = neighbours(&model.atoms, &part, &seg, false);
+    let ticks = tick_runs(&model.atoms);
     let inside = |special: bool| {
         let chosen = move |a: &Atom| a.can_escape() && (!special || a.plain.contains(['\\', '`', '*', '_', '~', '[', ']', '<', '>', '&', '!']));
         part.clone().filter(move |i| model.atoms.get(*i).is_some_and(chosen))
@@ -891,7 +979,7 @@ fn render(text: &str, defs: &str, model: &Model, part: Range<usize>, seg: Range<
             }
         }
         outer.sort_unstable();
-        let (written, places) = emit(model, atoms, &inner, style);
+        let (written, places) = emit(model, atoms, &inner, &ticks, style);
         let mut out = String::with_capacity(text.len() + written.len() + outer.len());
         let mut from = 0;
         for at in outer.iter().filter(|at| **at < seg.start) {
@@ -1033,11 +1121,15 @@ pub fn link_at_in(text: &str, defs: &str, from: usize, to: usize) -> Option<Link
     model.atoms.iter().find_map(auto).map(|(_, dest)| Link { dest: dest.clone(), title: String::new() })
 }
 
-/// Whether the selection has text inside a code span.
+/// Whether the whole selection lies inside one code span.
 pub fn in_code(text: &str, from: usize, to: usize) -> bool {
     let Some(Scan { model, .. }) = scan(text, "") else { return false };
     let range = under(&model, text, from, to);
-    model.atoms.get(range).is_some_and(|a| a.iter().any(|a| a.marks.has(Marks::CODE)))
+    let Some(chosen) = model.atoms.get(range).filter(|a| !a.is_empty()) else { return false };
+    // One span: no delimiter between two of its atoms, and none inside the selection.
+    let one = chosen.iter().all(|a| a.marks.has(Marks::CODE)) && chosen.iter().zip(chosen.iter().skip(1)).all(|(a, b)| a.at.end == b.at.start);
+    let inside = chosen.first().is_some_and(|a| a.at.start <= byte_at(text, from)) && chosen.last().is_some_and(|a| byte_at(text, to) <= a.at.end);
+    one && inside
 }
 
 /// What a text holds that writing it must not turn into something else: its links, and the
@@ -1075,6 +1167,10 @@ pub fn toggle_mark_in(text: &str, defs: &str, from: usize, to: usize, mark: Mark
     let seg = part_of(&elements, bytes_of(&model.atoms, &range, 0));
     for a in model.atoms.get_mut(range.clone()).unwrap_or(&mut []) {
         a.marks = if add { a.marks.with(mark) } else { a.marks.without(mark) };
+        // A line break of a code span shows as a space only while it is in code.
+        if a.raw && a.md == "\n" && !a.marks.has(Marks::CODE) {
+            a.plain.clone_from(&a.md);
+        }
     }
     tighten(&mut model.atoms);
     changed(text, defs, &model, seg, range).map(Some)
@@ -1115,16 +1211,27 @@ pub fn set_link_in(text: &str, defs: &str, from: usize, to: usize, dest: Option<
         // The marks around the caret carry on over the new text.
         let before = at.checked_sub(1).and_then(|i| model.atoms.get(i)).map_or(Marks::NONE, |a| a.marks);
         let marks = model.atoms.get(at).map_or(Marks::NONE, |a| if a.marks.has(before) { before } else { a.marks });
-        let seg = part_of(&elements, at_from..at_from);
+        let whole = part_of(&elements, at_from..at_from);
+        // The atoms written again, as they stand before the new ones come: an element that ends at
+        // the caret is one of them, and the caret is then past its bytes.
+        let old = atoms_in(&model.atoms, &whole);
         let id = model.links.len();
         model.links.push(LinkInfo { close: close_of(&link), link, whole: 0..0 });
         let new: Vec<Atom> = label.chars().filter(|c| !matches!(c, '\n' | '\r')).map(|c| Atom::typed(at_from..at_from, c, Some(id), marks)).collect();
         let count = new.len();
         model.atoms.splice(at..at, new);
-        // An empty part holds no atom by its bytes: the new ones are it.
-        let around = atoms_in(&model.atoms, &seg);
-        let part = if seg.is_empty() { at..at + count } else { around };
-        let written = render(text, defs, &model, part.clone(), seg)?;
+        // Where the caret is in no element, the link alone is written and what stands around it
+        // keeps its bytes; else, or if that does not read back, what the caret touches too.
+        let alone = (!elements.iter().any(|e| e.start < at_from && at_from < e.end))
+            .then(|| render(text, defs, &model, at..at + count, at_from..at_from).ok())
+            .flatten();
+        let written = match alone {
+            Some(written) => written,
+            None => {
+                let part = if whole.is_empty() { at..at + count } else { old.start.min(at)..old.end.max(at) + count };
+                render(text, defs, &model, part, whole)?
+            }
+        };
         // The caret goes after the link.
         let end = at
             .checked_add(count)
