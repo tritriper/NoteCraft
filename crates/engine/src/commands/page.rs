@@ -295,14 +295,14 @@ pub(super) fn stage_key(ctx: &mut Ctx<'_>, page: &Page, text: &str, key: &str, v
     Ok(rev_of(new.as_bytes()))
 }
 
+/// The `icon` parameter as it is written, when one is given.
+fn icon_param(p: &Map<String, Value>) -> Result<Option<String>, CmdError> {
+    p.get("icon").and_then(Value::as_str).map(|i| emoji::as_icon(i).ok_or_else(|| invalid("icon", NOT_AN_EMOJI))).transpose()
+}
+
 fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = title_param(p)?;
-    let icon = p.get("icon").and_then(Value::as_str);
-    if let Some(i) = icon
-        && !emoji::is_single_emoji(i)
-    {
-        return Err(invalid("icon", NOT_AN_EMOJI));
-    }
+    let icon = icon_param(p)?;
     let (parent_ref, after_ref) = (id_param(p, "parent")?, id_param(p, "after")?);
     let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
     let dropped = given.is_some();
@@ -310,8 +310,8 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // parameters win. A value that would not be valid as a parameter is ignored.
     let given = given.unwrap_or_default();
     let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
-    let icon_dropped = icon.is_none() && given.icon.as_deref().is_some_and(|i| !emoji::is_single_emoji(i));
-    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| emoji::is_single_emoji(i)) };
+    let icon_dropped = icon.is_none() && given.icon.as_deref().is_some_and(|i| emoji::as_icon(i).is_none());
+    let icon = icon.or_else(|| given.icon.as_deref().and_then(emoji::as_icon));
     let tree = scan(ctx)?;
     let (parent_id, after_id) = (resolved(&tree, parent_ref.as_ref(), "parent")?, resolved(&tree, after_ref.as_ref(), "after")?);
     let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
@@ -371,10 +371,7 @@ fn read_expected(ctx: &Ctx<'_>, page: &Page, p: &Map<String, Value>) -> Result<(
 }
 
 fn set_icon(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let icon = p.get("icon").and_then(Value::as_str);
-    if icon.is_some_and(|i| !emoji::is_single_emoji(i)) {
-        return Err(invalid("icon", NOT_AN_EMOJI));
-    }
+    let icon = icon_param(p)?;
     let given = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&given, "page")?;
@@ -382,11 +379,11 @@ fn set_icon(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let (text, current) = read_expected(ctx, page, p)?;
     // Nothing to write when the page already has that icon, or has no `icon` line to remove.
     let has = frontmatter::read_entries(&text).is_ok_and(|e| e.iter().any(|e| e.key == "icon"));
-    let same = match icon {
+    let same = match icon.as_deref() {
         Some(i) => frontmatter::read_meta(&text).ok().and_then(|m| m.icon).is_some_and(|have| have == i),
         None => !has && page.unreadable().is_none(),
     };
-    let rev = if same { current } else { stage_key(ctx, page, &text, "icon", icon.map(frontmatter::scalar).as_deref())? };
+    let rev = if same { current } else { stage_key(ctx, page, &text, "icon", icon.as_deref().map(frontmatter::scalar).as_deref())? };
     Ok(json!({ "page": id.to_string(), "rev": rev }))
 }
 

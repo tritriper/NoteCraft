@@ -160,6 +160,30 @@ fn every_kind_of_single_emoji_is_accepted() {
     }
 }
 
+// file-format §4.1: a symbol that can show as text or emoji is written with the emoji selector.
+#[test]
+fn a_text_or_emoji_symbol_is_accepted_and_written_with_the_emoji_selector() {
+    let mut w = W::new();
+    let (id, path) = w.create(json!({ "title": "A" }));
+    for symbol in ["❤", "☎", "©", "\u{1F5D1}"] {
+        let want = format!("{symbol}\u{FE0F}");
+        w.ok("page.setIcon", json!({ "page": id, "icon": symbol }));
+        assert_eq!(line(&w.read(&path), "icon"), Some(want.as_str()), "setIcon");
+        for params in [json!({ "title": "B", "icon": symbol }), json!({ "markdown": format!("---\ntitle: C\nicon: {symbol}\n---\nx\n") })] {
+            let r = w.ok("page.create", params);
+            assert!(r.get("notices").map_or(true, |n| !n.to_string().contains("not one emoji")), "{r}");
+            assert_eq!(line(&w.read(r["path"].as_str().unwrap()), "icon"), Some(want.as_str()), "create");
+        }
+    }
+    // One written by hand is shown as the emoji, and the file stays as it is.
+    let text = "---\nid: 01JDX3Q5A0Z9V8K3F9AAAAAAAA\ntitle: Hand\nicon: ❤\norder: a1\n---\n";
+    w.put("pages/hand-aaaaaaaa.md", text);
+    let listed = w.items(None).into_iter().find(|i| i["title"] == "Hand").unwrap();
+    assert_eq!(listed["icon"], json!("❤\u{FE0F}"));
+    assert_eq!(w.ok("page.get", json!({ "page": "aaaaaaaa" }))["icon"], listed["icon"]);
+    assert_eq!(w.read("pages/hand-aaaaaaaa.md"), text);
+}
+
 // US-L1-16 errors
 #[test]
 fn an_icon_that_is_not_a_single_emoji_is_invalid_params_and_writes_nothing() {
@@ -176,8 +200,7 @@ fn an_icon_that_is_not_a_single_emoji_is_invalid_params_and_writes_nothing() {
         &big,
         "1",
         "#",
-        "©",
-        "❤",
+        "*",
         "🎬 ",
         " ",
         "🇫",
@@ -190,10 +213,7 @@ fn an_icon_that_is_not_a_single_emoji_is_invalid_params_and_writes_nothing() {
         "a\u{FE0F}\u{20E3}",
         "🎬🏽",
         "text",
-        // Text-style without U+FE0F, in any plane, and the bare keycap.
-        "\u{2764}",
-        "\u{1F5D1}",
-        "\u{1F3F3}",
+        // A keycap without U+FE0F, and a sequence that lacks it inside.
         "#\u{20E3}",
         "1\u{20E3}",
         "\u{1F3F3}\u{200D}🌈",
@@ -480,7 +500,7 @@ fn the_notice_says_when_the_icon_of_the_front_matter_was_dropped() {
     let mut w = W::new();
     let message = |w: &mut W, params: Value| w.ok("page.create", params)["notices"][0]["message"].as_str().unwrap().to_string();
     let kept = message(&mut w, json!({ "markdown": "---\ntitle: A\nicon: 🎬\n---\nx\n" }));
-    let dropped = message(&mut w, json!({ "markdown": "---\ntitle: B\nicon: \u{2764}\n---\nx\n" }));
+    let dropped = message(&mut w, json!({ "markdown": "---\ntitle: B\nicon: #\n---\nx\n" }));
     assert!(!kept.contains("not one emoji"), "{kept}");
     assert!(dropped.contains("icon is not one emoji and was not kept"), "{dropped}");
     assert!(w.items(None)[1].get("icon").is_none());

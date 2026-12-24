@@ -108,9 +108,9 @@ impl<'a> Lister<'a> {
                 "hasChildren": has_children,
                 "trashed": page.is_trashed(),
             });
-            // Only a value that is one emoji is offered to show; a hand-written other one stays in
-            // the file and `page.get`.
-            if let Some(icon) = page.meta.icon.as_deref().filter(|i| emoji::is_single_emoji(i))
+            // Only a value that stands for one emoji is offered to show; a hand-written other one
+            // stays in the file and `page.get`.
+            if let Some(icon) = page.meta.icon.as_deref().and_then(emoji::as_icon)
                 && let Some(o) = item.as_object_mut()
             {
                 o.insert("icon".to_string(), json!(icon));

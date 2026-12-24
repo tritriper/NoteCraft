@@ -20,6 +20,7 @@ use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_
 use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
+use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::pages::{Adopted, IdRef, Page, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
@@ -729,7 +730,7 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         "title": page.meta.title,
         "parent": parent,
         "order": page.meta.order,
-        "icon": page.meta.icon,
+        "icon": page.meta.icon.as_deref().map(|i| emoji::as_icon(i).unwrap_or_else(|| i.to_string())),
         "created": page.meta.created,
         "trashed": tree.is_hidden(&page),
         "path": page.path,

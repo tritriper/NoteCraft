@@ -2,8 +2,8 @@
 //! our own, from the `Emoji` and `Emoji_Modifier_Base` properties of Unicode 16.0 (UTS #51,
 //! `emoji-data.txt`), in place of a segmentation crate: one emoji is one extended grapheme
 //! cluster written as a single emoji sequence (a character with its selector or skin tone, a
-//! keycap, a flag, a tag flag, or elements joined by ZERO WIDTH JOINER). One rule for the
-//! characters that are text by default: without U+FE0F (or a skin tone) they are refused.
+//! keycap, a flag, a tag flag, or elements joined by ZERO WIDTH JOINER). A character that is text
+//! by default counts only with U+FE0F (or a skin tone); [`as_icon`] adds it to a lone one.
 
 /// The most characters an icon may have (the longest sequence in use has about ten).
 pub(crate) const MAX_CHARS: usize = 32;
@@ -345,4 +345,16 @@ pub(crate) fn is_single_emoji(text: &str) -> bool {
         [BLACK_FLAG, tags @ .., CANCEL_TAG] => !tags.is_empty() && tags.iter().all(|c| ('\u{E0020}'..='\u{E007E}').contains(c)),
         all => all.split(|c| *c == ZWJ).all(is_element),
     }
+}
+
+/// The icon `text` stands for: one emoji as it is, or a lone symbol that can show as text or as
+/// an emoji with the emoji selector added (file-format §4.1). `None` for anything else; a digit,
+/// `#` or `*` alone is not an emoji.
+pub(crate) fn as_icon(text: &str) -> Option<String> {
+    if is_single_emoji(text) {
+        return Some(text.to_string());
+    }
+    let mut chars = text.chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else { return None };
+    (within(BMP_TEXT_EMOJI, c) || within(SUPPLEMENTARY_TEXT_EMOJI, c)).then(|| format!("{c}{VS16}"))
 }
