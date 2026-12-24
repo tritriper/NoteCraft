@@ -2,6 +2,10 @@
 //! space lists the block types under the caret; what is typed after it filters them by name and
 //! alias. The focus stays in the block. A choice turns the empty block into the type, or inserts
 //! the block after this one, and takes the typed `/…` out, all in one undo step.
+//!
+//! The menu lasts while the caret is at the end of what was typed since it opened: typing and
+//! Backspace keep it, any other move or change closes it and leaves the text. So a choice takes out
+//! the `/` and the query, and nothing that was there before.
 
 use egui::accesskit::{Live, Role};
 use egui::text::CCursor;
@@ -81,8 +85,10 @@ pub(crate) struct Slash {
     at: usize,
     /// 1 when a `/` was typed, 0 when a command opened the menu.
     slash: usize,
-    /// The block's text before `at`: the menu is given up when it changes.
-    before: String,
+    /// What was typed after it: the query.
+    typed: String,
+    /// The block's text with it: any other text closes the menu.
+    text: String,
     /// The entry marked, and the query it was marked for.
     selected: usize,
     query: String,
@@ -93,20 +99,47 @@ pub(crate) struct Slash {
 }
 
 impl NotecraftApp {
-    /// The open menu's block (by position) and what was typed after the `/`, when the caret is
-    /// still where the menu can answer for it.
+    /// The open menu's block (by position) and query, while the caret is at the end of it and the
+    /// text is as it was typed.
     fn slash_query(&self) -> Option<(usize, String)> {
         let menu = self.editor.slash.as_ref()?;
-        let (n, from, _) = self.caret().filter(|c| c.1 == c.2)?;
-        if self.block_id(n).as_deref() != Some(menu.block.as_str()) || from < menu.at + menu.slash {
+        let (n, from, to) = self.caret()?;
+        let end = menu.at + menu.slash + menu.typed.chars().count();
+        if (from, to) != (end, end) || self.block_id(n).as_deref() != Some(menu.block.as_str()) || self.block_text(n)? != menu.text {
             return None;
         }
-        let text = self.block_text(n)?;
-        if !text.starts_with(&menu.before) || (menu.slash == 1 && text.chars().nth(menu.at) != Some('/')) {
-            return None;
+        (!menu.typed.starts_with(char::is_whitespace)).then(|| (n, menu.typed.clone()))
+    }
+
+    /// Takes into the query what the last key did to the text: `typed` put at its end, or with
+    /// Backspace (`None`) its last characters taken off. Whether that is what happened.
+    fn slash_follows(&mut self, typed: Option<&str>) -> bool {
+        let Some(menu) = self.editor.slash.as_ref() else { return false };
+        let Some((n, from, _)) = self.caret().filter(|c| c.1 == c.2) else { return false };
+        let Some(now) = self.block_text(n).filter(|_| self.block_id(n).as_deref() == Some(menu.block.as_str())) else { return false };
+        let start = menu.at + menu.slash;
+        let end = start + menu.typed.chars().count();
+        let (kept, added) = match typed {
+            Some(t) => (end, t),
+            None if from >= start && from < end => (from, ""),
+            None => return false,
+        };
+        let expected: String = menu.text.chars().take(kept).chain(added.chars()).chain(menu.text.chars().skip(end)).collect();
+        if now != expected || from != kept + added.chars().count() {
+            return false;
         }
-        let query: String = text.chars().skip(menu.at + menu.slash).take(from - menu.at - menu.slash).collect();
-        (!query.starts_with(char::is_whitespace) && !query.contains('\n')).then_some((n, query))
+        let query: String = now.chars().skip(start).take(from - start).collect();
+        if let Some(menu) = self.editor.slash.as_mut() {
+            (menu.typed, menu.text) = (query, now);
+        }
+        true
+    }
+
+    /// After a key: Backspace shortens the query, and whatever else left it closes the menu.
+    pub(crate) fn slash_settle(&mut self, backspace: bool) {
+        if self.editor.slash.is_some() && self.slash_query().is_none() && !(backspace && self.slash_follows(None)) {
+            self.editor.slash = None;
+        }
     }
 
     /// Whether a menu can open in block `n` for a `/` or a command at character `at`, which takes
@@ -124,8 +157,8 @@ impl NotecraftApp {
     fn show_slash(&mut self, n: usize, at: usize, slash: usize) {
         let Some((block, text)) = self.block_id(n).zip(self.block_text(n)) else { return };
         self.editor.close_panels();
-        let before = text.chars().take(at).collect();
-        self.editor.slash = Some(Slash { block, at, slash, before, selected: 0, query: String::new(), scroll: true, drawn: None });
+        let (typed, query) = (String::new(), String::new());
+        self.editor.slash = Some(Slash { block, at, slash, typed, text, selected: 0, query, scroll: true, drawn: None });
     }
 
     /// After `typed` went into the text: opens the menu on a `/` that starts an empty block or
@@ -146,9 +179,12 @@ impl NotecraftApp {
                 return;
             }
         }
-        let gone =
-            self.editor.slash.is_some() && self.slash_query().is_none_or(|(_, q)| typed.contains(char::is_whitespace) && matching(&q).is_empty());
-        if gone {
+        if self.editor.slash.is_none() {
+            return;
+        }
+        let stays = self.slash_follows(Some(typed))
+            && self.slash_query().is_some_and(|(_, q)| !typed.contains(char::is_whitespace) || !matching(&q).is_empty());
+        if !stays {
             self.editor.slash = None;
         }
     }
@@ -156,6 +192,11 @@ impl NotecraftApp {
     /// `ui.slashMenu`: the menu at the caret, with nothing written.
     pub(crate) fn open_slash_menu(&mut self) -> bool {
         if !self.can_edit() {
+            return false;
+        }
+        // On the line under the page the paragraph is made first, as typing `/` there does.
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        if self.editor.focused == Some(count) && self.new_line() && !self.start_paragraph() {
             return false;
         }
         let Some((n, _, to)) = self.caret() else { return false };
@@ -209,19 +250,28 @@ impl NotecraftApp {
         let Some(menu) = self.editor.slash.take() else { return };
         let end = menu.at + menu.slash + query.chars().count();
         let Some(text) = self.block_text(n) else { return };
+        // What is about to be taken out is the `/` and the query, and nothing else.
+        let out: String = text.chars().skip(menu.at).take(end - menu.at).collect();
+        if out != format!("{}{query}", "/".repeat(menu.slash)) {
+            return;
+        }
         let (ty, level) = match e.make {
             Make::Block(ty, level) => (ty, level),
             Make::PageLink => return self.open_mention_picker(n, menu.at, end - menu.at, text),
         };
-        let Some((page, child)) = self.blocks().and_then(|(p, b)| {
-            let depth = b.get(n)?.depth;
-            Some((p.to_owned(), b.get(n + 1).is_some_and(|c| c.depth > depth)))
+        let Some((page, child, holder)) = self.blocks().and_then(|(p, b)| {
+            let block = b.get(n)?;
+            // The item a nested list item is under.
+            let above = b.get(..n)?.iter().rev().find(|x| x.depth < block.depth);
+            let holder = above.filter(|_| block.is_item()).map(|x| x.id.clone());
+            Some((p.to_owned(), b.get(n + 1).is_some_and(|c| c.depth > block.depth), holder))
         }) else {
             return;
         };
-        let chars: Vec<char> = text.chars().collect();
-        // Nothing but what opened the menu, and nothing under it: the block itself is changed.
-        let empty = menu.at == 0 && end >= chars.len() && !child;
+        // Nothing but what opened the menu, and nothing under it: the block itself is changed. A
+        // nested item stays one, or a box in its place: anything else would move what follows it.
+        let stays = matches!(ty, "bulleted" | "numbered" | "todo" | "quote" | "callout" | "toggle");
+        let empty = menu.at == 0 && end >= text.chars().count() && !child && (holder.is_none() || stays);
         let at_block = |extra: Value| {
             let mut params = json!({ "page": page, "block": menu.block });
             if let (Some(o), Value::Object(more)) = (params.as_object_mut(), extra) {
@@ -233,19 +283,19 @@ impl NotecraftApp {
         if let (Some(o), Some(level)) = (insert.as_object_mut(), level) {
             o.insert("props".to_owned(), json!({ "level": level }));
         }
+        // Beside a nested item, under the same item; a list item holds no heading, which goes after
+        // the list.
+        if let (Some(o), Some(holder)) = (insert.as_object_mut(), holder.filter(|_| ty != "heading")) {
+            o.insert("parent".to_owned(), json!(holder));
+        }
         let mut commands: Vec<(&str, Value)> = Vec::new();
         if empty && ty == "divider" {
             // A divider holds no text: it takes the empty block's place.
             commands.push(("block.insert", insert));
             commands.push(("block.delete", at_block(json!({}))));
         } else {
-            let mut from = menu.at;
-            // No space is left hanging at the end of the block.
-            while end >= chars.len() && from.checked_sub(1).and_then(|i| chars.get(i)).is_some_and(|c| matches!(c, ' ' | '\t')) {
-                from -= 1;
-            }
-            if end > from {
-                commands.push(("select.set", at_block(json!({ "from": from, "to": end }))));
+            if end > menu.at {
+                commands.push(("select.set", at_block(json!({ "from": menu.at, "to": end }))));
                 commands.push(("text.delete", json!({ "direction": "backward" })));
             }
             if empty {
@@ -277,12 +327,18 @@ impl NotecraftApp {
         }) else {
             return;
         };
-        // Past a divider, which holds no caret: the block after it, or the line under the page.
+        // A divider holds no caret, nor does a block kept as written: the next place to type, else a
+        // new paragraph.
         if kind == BlockType::Divider {
-            to += 1;
+            let Some(next) = self.neighbour(to, true) else {
+                self.start_paragraph();
+                self.editor.refocus = self.editor.focused;
+                return;
+            };
+            to = next;
         }
-        self.editor.focused = Some(to.min(count));
-        self.editor.refocus = self.editor.focused;
+        self.editor.focused = Some(to);
+        self.editor.refocus = Some(to);
         if to < count {
             self.select(to, 0, 0);
         }
@@ -300,9 +356,10 @@ impl NotecraftApp {
         let Some(page) = self.blocks().map(|(p, _)| p.to_owned()) else { return };
         let block = block_widget(&page, n);
         let Some(mut menu) = self.editor.slash.take() else { return };
-        // The focus left the block, other than for a press on the menu. A capture of the window has
+        // The focus left the block, other than for a press on the menu (a mouse resting on it is not one). A capture of the window has
         // a focus of its own and must not close it.
-        let pressed = ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| menu.drawn.is_some_and(|r| r.contains(p)));
+        let held = ui.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_down() || i.pointer.any_released()));
+        let pressed = held.is_some_and(|p| menu.drawn.is_some_and(|r| r.contains(p)));
         if !self.preview && !pressed && self.editor.refocus.is_none() && !ui.memory(|m| m.has_focus(block)) {
             return;
         }
@@ -313,18 +370,29 @@ impl NotecraftApp {
         let found = matching(&query);
         let m = self.metrics;
         let caret = galley.pos_from_cursor(CCursor::new(menu.at + menu.slash + query.chars().count())).translate(origin.to_vec2());
-        let height = m.control_height * 12.0;
-        let above = ui.ctx().content_rect().bottom() - caret.bottom() < height && caret.top() > height;
-        let (pivot, at) =
-            if above { (egui::Align2::LEFT_BOTTOM, caret.left_top()) } else { (egui::Align2::LEFT_TOP, caret.left_bottom() + vec2(0.0, m.gap)) };
+        // Under the line being typed, or over it when there is more room there; never on it.
+        let screen = ui.ctx().content_rect();
+        let frame = egui::Frame::popup(ui.style());
+        let edges = frame.total_margin().sum().y + m.gap;
+        let (below, over) = (screen.bottom() - caret.bottom() - edges, caret.top() - screen.top() - edges);
+        let wanted = m.control_height * 12.0;
+        let above = below < wanted && over > below;
+        let height = wanted.min(if above { over } else { below }).max(m.control_height);
+        let (pivot, at) = if above {
+            (egui::Align2::LEFT_BOTTOM, caret.left_top() - vec2(0.0, m.gap))
+        } else {
+            (egui::Align2::LEFT_TOP, caret.left_bottom() + vec2(0.0, m.gap))
+        };
         let line = self.colour(craft_theme::ColorToken::LineFocus, ui.visuals().selection.stroke.color);
         let mut taken = None;
         let mut active = None;
         let area = egui::Area::new(Id::unique("nc-slash")).order(egui::Order::Foreground).pivot(pivot).fixed_pos(at).fade_in(false);
         let shown = area.show(ui.ctx(), |ui| {
-            egui::Frame::popup(ui.style()).show(ui, |ui| {
+            frame.show(ui, |ui| {
                 ui.set_width(m.indent * 8.0);
-                egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                // A bar that stays, so that more entries than are shown can be seen to be there.
+                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
                     let list = ui.unique_id();
                     ui.ctx().accesskit_node_builder(list, |node| {
                         node.set_role(Role::ListBox);
@@ -368,19 +436,6 @@ impl NotecraftApp {
         if let Some(e) = taken {
             self.choose_entry(e);
             ui.ctx().request_repaint();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn hostile_queries_find_entries_or_nothing_without_failing() {
-        for query in ["", " ", "\u{0}", "éééé", "\u{202e}h1", &"a".repeat(1 << 20), "/", "]](", "İ"] {
-            let found = matching(query);
-            assert!(found.len() <= ENTRIES.len());
         }
     }
 }

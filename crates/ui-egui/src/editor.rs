@@ -63,7 +63,7 @@ pub(crate) struct Block {
 }
 
 impl Block {
-    fn is_item(&self) -> bool {
+    pub(crate) fn is_item(&self) -> bool {
         matches!(self.kind, BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_))
     }
 
@@ -617,7 +617,7 @@ impl NotecraftApp {
     }
 
     /// Whether an empty line follows the last block, to start a paragraph on.
-    fn new_line(&self) -> bool {
+    pub(crate) fn new_line(&self) -> bool {
         let ends = |l: &Block| matches!(l.kind, BlockType::Raw | BlockType::Divider | BlockType::Code);
         self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(ends))
     }
@@ -702,7 +702,7 @@ impl NotecraftApp {
     }
 
     /// Appends an empty paragraph (the empty line becomes a block) and puts the caret in it.
-    fn start_paragraph(&mut self) -> bool {
+    pub(crate) fn start_paragraph(&mut self) -> bool {
         let Some((page, _)) = self.blocks() else { return false };
         let params = json!({ "page": page, "type": "paragraph" });
         let Ok(made) = self.run_command("block.insert", &params) else { return false };
@@ -773,6 +773,7 @@ impl NotecraftApp {
                 moved = true;
                 continue;
             }
+            let backspace = matches!(input, Input::Key(Key::Backspace, _));
             if !self.edit_key(ui, input) {
                 ui.memory_mut(|m| m.request_focus(page_region));
                 self.editor.focused = None;
@@ -780,6 +781,7 @@ impl NotecraftApp {
                 ui.ctx().request_repaint();
                 return None;
             }
+            self.slash_settle(backspace);
             moved = true;
         }
         if moved {
@@ -1126,7 +1128,7 @@ impl NotecraftApp {
     }
 
     /// The nearest editable block before (`forward` false) or after `n`.
-    fn neighbour(&self, n: usize, forward: bool) -> Option<usize> {
+    pub(crate) fn neighbour(&self, n: usize, forward: bool) -> Option<usize> {
         let count = self.blocks().map_or(0, |(_, b)| b.len());
         if forward { (n + 1..=count).find(|i| self.editable_at(*i)) } else { (0..n).rev().find(|i| self.editable_at(*i)) }
     }

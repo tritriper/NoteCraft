@@ -84,7 +84,8 @@ fn after_text_the_block_is_inserted_after_in_one_undo_step_and_arrows_choose() {
     p.key(Key::ArrowUp);
     assert_eq!(options(&p).iter().position(|o| o.1), Some(2), "up from the first goes to the last");
     p.key(Key::Enter);
-    assert_eq!(kinds(&mut p), [kind("paragraph", 0, "hello"), kind("heading", 3, ""), kind("paragraph", 0, "last")]);
+    // The space before the `/` was there before the menu: it stays.
+    assert_eq!(kinds(&mut p), [kind("paragraph", 0, "hello "), kind("heading", 3, ""), kind("paragraph", 0, "last")]);
     typed(&mut p, "x");
     assert_eq!(kinds(&mut p)[1], kind("heading", 3, "x"), "the caret is in the new block");
     p.undo();
@@ -248,4 +249,242 @@ fn the_window_command_opens_the_menu_without_writing_and_refuses_where_it_cannot
     p.click(1);
     let refused = p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).unwrap_err();
     assert_eq!(refused.details["reason"], "no_menu", "{refused:?}");
+}
+
+/// Puts the caret `left` characters before the end of the block that was clicked.
+fn back(p: &mut Page, left: usize) {
+    p.key(Key::End);
+    for _ in 0..left {
+        p.key(Key::ArrowLeft);
+    }
+}
+
+#[test]
+fn a_caret_that_leaves_what_was_typed_closes_the_menu_and_nothing_is_lost() {
+    // Before a word: End would make the word part of the query.
+    let mut p = Page::new("slash-end", "see the code\n");
+    p.click(0);
+    back(&mut p, 4);
+    typed(&mut p, "/");
+    assert!(!names(&p).is_empty());
+    p.key(Key::End);
+    assert!(names(&p).is_empty());
+    p.key(Key::Enter);
+    assert_eq!(kinds(&mut p)[0], kind("paragraph", 0, "see the /code"));
+    // Opened by the command in the middle of a word.
+    let mut p = Page::new("slash-mid", "abcode\n");
+    p.click(0);
+    back(&mut p, 4);
+    p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).unwrap();
+    p.h.run();
+    p.key(Key::End);
+    p.key(Key::Enter);
+    assert_eq!(kinds(&mut p)[0], kind("paragraph", 0, "abcode"));
+    // Into the query, and away and back again.
+    for (tag, moves) in [("left", vec![Key::ArrowLeft]), ("home", vec![Key::Home]), ("round", vec![Key::ArrowLeft, Key::ArrowRight])] {
+        let mut p = Page::new(&format!("slash-{tag}"), "");
+        p.click(0);
+        typed(&mut p, "/tit");
+        for k in moves {
+            p.key(k);
+        }
+        assert!(names(&p).is_empty(), "{tag}");
+        p.key(Key::Enter);
+        let now = kinds(&mut p);
+        assert!(now.iter().all(|k| k.0 == "paragraph"), "{tag}: {now:?}");
+        assert_eq!(now.iter().map(|k| k.2.as_str()).collect::<String>(), "/tit", "{tag}");
+    }
+    // Another client moves the caret.
+    let mut p = Page::new("slash-client", "");
+    p.click(0);
+    typed(&mut p, "/tit");
+    let id = p.id().to_owned();
+    let found = p.h.state_mut().run_command("page.get", &json!({ "page": id, "format": "blocks" })).unwrap();
+    let block = found["blocks"][0]["block"].clone();
+    p.h.state_mut().run_command("select.set", &json!({ "page": id, "block": block, "from": 0, "to": 0 })).unwrap();
+    p.h.run();
+    assert!(names(&p).is_empty());
+}
+
+#[test]
+fn backspace_in_the_query_keeps_the_menu_and_a_choice_takes_only_the_slash_and_the_query() {
+    let mut p = Page::new("slash-back", "one two\n");
+    p.click(0);
+    p.key(Key::End);
+    typed(&mut p, " /quox");
+    p.key(Key::Backspace);
+    assert_eq!(names(&p), ["Quote"]);
+    p.key(Key::Enter);
+    assert_eq!(kinds(&mut p), [kind("paragraph", 0, "one two "), kind("quote", 0, "")]);
+}
+
+#[test]
+fn after_every_choice_what_is_typed_goes_into_the_page() {
+    let mut p = Page::new("slash-all", "");
+    p.click(0);
+    typed(&mut p, "/");
+    let listed = names(&p);
+    let table = "| a |\n|---|\n| 1 |\n";
+    for (tag, body) in [("empty", String::new()), ("table", format!("hello\n\n{table}")), ("rule", "x\n\n---\n".to_owned())] {
+        // Only a divider leaves the caret somewhere else than the block it made or changed.
+        for name in listed.iter().filter(|n| body.is_empty() || *n == "Divider") {
+            let mut p = Page::new(&format!("slash-z-{tag}"), &body);
+            p.click(0);
+            if !body.is_empty() {
+                p.key(Key::End);
+                p.key(Key::Enter);
+            }
+            typed(&mut p, "/");
+            let at = names(&p).iter().position(|n| n == name).unwrap();
+            for _ in 0..at {
+                p.key(Key::ArrowDown);
+            }
+            p.key(Key::Enter);
+            if name == "Link to page" {
+                p.key(Key::Enter);
+            }
+            typed(&mut p, "z");
+            assert!(p.body().contains('z'), "{tag}, {name}: {:?} {}", p.body(), p.h.state().status());
+        }
+    }
+}
+
+/// Puts the caret at the end of the `n`th block or list item.
+fn at_end_of(p: &mut Page, n: usize) {
+    let roles = [Role::Paragraph, Role::ListItem];
+    let mut all: Vec<egui::Rect> = roles.into_iter().flat_map(|r| p.h.query_all_by_role(r).map(|n| n.rect()).collect::<Vec<_>>()).collect();
+    all.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    let at = all[n].center();
+    p.click_at(at);
+    p.key(Key::End);
+}
+
+#[test]
+fn in_a_nested_list_the_new_block_stays_beside_its_item_and_no_item_is_lost() {
+    for (entry, typed_after) in [("/quote", "Z"), ("/div", ""), ("/code", "Z"), ("/text", "Z")] {
+        // After an item with text, and on an empty item.
+        for (tag, body, pre) in [("full", "- a\n  - b\n  - c\n", " "), ("empty", "- a\n  - b\n  - \n  - c\n", "")] {
+            let mut p = Page::new(&format!("slash-nest-{tag}"), body);
+            at_end_of(&mut p, if tag == "full" { 1 } else { 2 });
+            typed(&mut p, &format!("{pre}{entry}"));
+            p.key(Key::Enter);
+            typed(&mut p, typed_after);
+            let file = p.body();
+            let at = |what: &str| file.find(what).unwrap_or_else(|| panic!("{tag} {entry}: {what:?} is not in {file:?}"));
+            let new = match entry {
+                "/div" => at("---"),
+                _ => at("Z"),
+            };
+            assert!(at("- b") < new && new < at("  - c"), "{tag} {entry}: {file:?}");
+            let items = kinds(&mut p).iter().filter(|k| k.0 == "bulleted").count();
+            // An empty item turned into a quote is the quote, in its place.
+            let were = if tag == "full" || entry == "/quote" { 3 } else { 4 };
+            assert!(items >= were, "{tag} {entry}: {file:?}");
+        }
+    }
+    // A list item holds no heading: it goes after the list, and every item stays where it was.
+    let mut p = Page::new("slash-nest-h", "- a\n  - b\n  - \n  - c\n");
+    at_end_of(&mut p, 2);
+    typed(&mut p, "/h1");
+    p.key(Key::Enter);
+    typed(&mut p, "Z");
+    let file = p.body();
+    assert!(file.find("  - c").unwrap() < file.find("# Z").unwrap(), "{file:?}");
+}
+
+#[test]
+fn the_window_command_works_on_the_new_paragraph_line() {
+    for (tag, body) in [("blank", ""), ("after-rule", "a\n\n---\n")] {
+        let mut p = Page::new(&format!("slash-new-{tag}"), body);
+        p.click(0);
+        if !body.is_empty() {
+            p.key(Key::ArrowDown);
+        }
+        p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).unwrap();
+        p.h.run();
+        typed(&mut p, "h2");
+        p.key(Key::Enter);
+        typed(&mut p, "Z");
+        assert_eq!(p.body(), format!("{body}{}## Z\n", if body.is_empty() { "" } else { "\n" }), "{tag}");
+    }
+}
+
+#[test]
+fn the_menu_leaves_the_typed_line_in_sight_and_scrolls_to_the_marked_entry() {
+    let body: String = (0..14).map(|i| format!("line {i}\n\n")).collect();
+    for (n, height) in [(1, 500.0), (7, 500.0), (10, 500.0), (3, 260.0)] {
+        let mut p = Page::new("slash-place", &body);
+        p.h.set_size(egui::vec2(1000.0, height));
+        p.h.run();
+        p.click(n);
+        p.key(Key::End);
+        typed(&mut p, " /");
+        let line = crate::editor::blocks(&p.h)[n].rect;
+        assert!(!names(&p).is_empty(), "{n}/{height}: {:?}", texts(&p.h));
+        let area = |p: &Page| p.h.ctx.memory(|m| m.area_rect(egui::Id::unique("nc-slash"))).unwrap();
+        let menu = area(&p);
+        assert!(menu.top() >= 0.0 && menu.bottom() <= height, "{n}/{height}: {menu:?}");
+        assert!(!menu.intersects(line.shrink(4.0)), "{n}/{height}: {menu:?} covers {line:?}");
+        // Up from the first entry: the last one.
+        p.key(Key::ArrowUp);
+        let marked = p.h.get_by_role_and_label(Role::ListBoxOption, "Link to page").rect();
+        assert!(area(&p).contains_rect(marked.shrink(1.0)), "{n}/{height}: {marked:?} is out of {:?}", area(&p));
+    }
+}
+
+#[test]
+fn the_focus_going_elsewhere_closes_the_menu_wherever_the_mouse_rests() {
+    let mut p = Page::new("slash-focus", "");
+    p.click(0);
+    typed(&mut p, "/");
+    let over = p.h.get_by_role_and_label(Role::ListBoxOption, "Heading 1").rect().center();
+    p.h.hover_at(over);
+    p.h.run();
+    p.key(Key::F6);
+    assert!(names(&p).is_empty());
+}
+
+#[test]
+fn pasting_a_slash_and_a_conflicted_or_read_only_page_open_no_menu() {
+    let mut p = Page::new("slash-paste", "");
+    p.click(0);
+    p.h.event(egui::Event::Paste("/".to_owned()));
+    p.h.run();
+    assert_eq!(texts(&p.h), ["/"]);
+    assert!(names(&p).is_empty());
+    let marked = "<<<<<<< HEAD\nours\n=======\ntheirs\n>>>>>>> other\n";
+    let mut p = Page::new("slash-conflict", marked);
+    typed(&mut p, "/");
+    assert!(names(&p).is_empty());
+    assert!(p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).is_err());
+    assert_eq!(p.body(), marked);
+    let mut p = Page::new("slash-ro", "text\n");
+    let manifest = p.project().join("notecraft").join("workspace.json");
+    let newer = std::fs::read_to_string(&manifest).unwrap().replace("notecraft-workspace1", "notecraft-workspace2");
+    std::fs::write(&manifest, newer).unwrap();
+    p.reopen();
+    p.click(0);
+    typed(&mut p, " /");
+    assert!(names(&p).is_empty());
+    assert!(p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).is_err());
+    assert_eq!(p.body(), "text\n");
+}
+
+#[test]
+fn hostile_text_around_and_after_the_slash_never_fails() {
+    let long = "a".repeat(5000);
+    let bodies = ["**bold**\n", "[x](y.md) é\u{301} 👨‍👩‍👧\n", "s\n\n| a |\n|---|\n\n<!-- c -->\n", "s\n\n> > - deep\n", "`\n", "\u{202e}rtl\n"];
+    let queries = ["\u{0}", "éééé", "\u{202e}h1", "]](", "İ", "**", "`", "<!--", "h1", long.as_str()];
+    for (i, body) in bodies.into_iter().enumerate() {
+        let mut p = Page::new(&format!("slash-hostile-{i}"), body);
+        p.click(0);
+        for q in queries {
+            p.key(Key::End);
+            p.type_text(" ");
+            p.type_text("/");
+            p.type_text(q);
+            p.key(Key::Enter);
+        }
+        assert!(!p.body().is_empty());
+    }
 }
