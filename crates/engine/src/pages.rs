@@ -31,6 +31,13 @@ pub(crate) fn strip_md(name: &str) -> Option<&str> {
     ext.eq_ignore_ascii_case(".md").then_some(stem)
 }
 
+/// A name or path as a file system that ignores case may compare it: two that fold alike can be
+/// one file. Lower, upper, lower covers what full case folding makes of `ß` and `ẞ` (`ss`), `ſ`
+/// (`s`) and ligatures such as `ﬁ`; `to_lowercase` alone does not.
+pub(crate) fn case_folded(name: &str) -> String {
+    name.to_lowercase().to_uppercase().to_lowercase()
+}
+
 /// Why a page is an adopted file: a Markdown file NoteCraft did not write (ADR 0015).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Adopted {

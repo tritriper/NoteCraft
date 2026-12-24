@@ -16,6 +16,7 @@ use crate::files::{DiskFiles, Files};
 use crate::history::{Change, History, HistoryEntry, Step};
 use crate::journal::{Planned, Tx, recover};
 use crate::lock::{LOCK_WAIT, Process, lock_error, me};
+use crate::pages::case_folded;
 use crate::registry::{Handler, Registry};
 use crate::roots::{Roots, outside};
 use crate::search::{IndexStatus, SearchCache};
@@ -558,7 +559,7 @@ impl Session {
             // Where names ignore case, an absent path reads as the other spelling of itself.
             let twin = want.is_none()
                 && now.is_some()
-                && step.changes.iter().any(|o| o.path != c.path && o.path.to_lowercase() == c.path.to_lowercase() && expected(o) == now);
+                && step.changes.iter().any(|o| o.path != c.path && case_folded(&o.path) == case_folded(&c.path) && expected(o) == now);
             if !twin {
                 self.note_seen(&c.path, now.as_deref());
             }
@@ -631,7 +632,9 @@ impl Session {
             }
         }
         let mut changes = self.commit_step(command, actor, first)?;
-        let done = match self.commit_step(command, actor, second) {
+        // A journal the first step could not remove is finished before anything else is written: its
+        // recovery needs the temporaries where the first step left them.
+        let done = match self.recover_pending(false).and_then(|()| self.commit_step(command, actor, second)) {
             Ok(more) => {
                 changes.extend(more);
                 changes.retain(|c| !temps.contains(&c.path));
@@ -640,7 +643,7 @@ impl Session {
             Err(e) => {
                 let back = changes.into_iter().rev().map(|c| (c.path, c.before)).collect();
                 // The way back has no two files that differ only in case: it is one step.
-                Err(match self.commit_step(command, actor, back) {
+                Err(match self.recover_pending(false).and_then(|()| self.commit_step(command, actor, back)) {
                     Ok(_) => e,
                     Err(_) => e.with_detail("unrestored", json!(temps)),
                 })
@@ -725,11 +728,11 @@ struct Twin {
 }
 
 fn case_twins(ops: &[Staged]) -> Vec<Twin> {
-    let removed: HashMap<String, &str> = ops.iter().filter(|(_, v)| v.is_none()).map(|(p, _)| (p.to_lowercase(), p.as_str())).collect();
+    let removed: HashMap<String, &str> = ops.iter().filter(|(_, v)| v.is_none()).map(|(p, _)| (case_folded(p), p.as_str())).collect();
     ops.iter()
         .filter(|(_, v)| v.is_some())
         .filter_map(|(new, _)| {
-            let old = removed.get(&new.to_lowercase()).filter(|old| **old != new.as_str())?;
+            let old = removed.get(&case_folded(new)).filter(|old| **old != new.as_str())?;
             Some(Twin { old: (*old).to_string(), new: new.clone() })
         })
         .collect()
@@ -885,4 +888,137 @@ fn rollback(files: &mut dyn Files, journal: Vec<Staged>) -> Vec<String> {
         }
     }
     unrestored
+}
+
+/// The two commits of a case-only rename over the disk port, which takes the journaled path.
+#[cfg(test)]
+mod case_only_tests {
+    use super::*;
+    use crate::files::FileError;
+    use std::path::PathBuf;
+
+    /// The disk port, failing once.
+    struct Once {
+        inner: Box<dyn Files>,
+        /// Fails the rename that gives a file this name.
+        rename_to: Option<&'static str>,
+        /// Fails the first removal of a journal.
+        journal_removal: bool,
+    }
+
+    fn refused(path: &str) -> FileError {
+        FileError { path: path.to_string(), message: "simulated I/O error".to_string() }
+    }
+
+    impl Files for Once {
+        fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+            self.inner.read(path)
+        }
+        fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
+            self.inner.read_head(path, max)
+        }
+        fn list(&self, folder: &str) -> Result<Vec<crate::files::DirEntry>, FileError> {
+            self.inner.list(folder)
+        }
+        fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+            self.inner.write(path, bytes)
+        }
+        fn remove(&mut self, path: &str) -> Result<(), FileError> {
+            if self.journal_removal && path.starts_with(".local/journal/") {
+                self.journal_removal = false;
+                return Err(refused(path));
+            }
+            self.inner.remove(path)
+        }
+        fn stage(&mut self, path: &str, bytes: &[u8]) -> Result<String, FileError> {
+            self.inner.stage(path, bytes)
+        }
+        fn rename(&mut self, from: &str, to: &str) -> Result<(), FileError> {
+            if self.rename_to == Some(to) {
+                self.rename_to = None;
+                return Err(refused(to));
+            }
+            self.inner.rename(from, to)
+        }
+        fn journals(&self) -> Result<Vec<String>, FileError> {
+            self.inner.journals()
+        }
+        fn journaled(&self) -> bool {
+            self.inner.journaled()
+        }
+    }
+
+    struct Project(PathBuf);
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const ID: &str = "01JDX3Q5A0Z9V8K3F9AAAAAAA1";
+    const OLD: &str = "pages/Name-aaaaaaa1.md";
+    const NEW: &str = "pages/name-aaaaaaa1.md";
+
+    /// A workspace holding one page with a child, its session failing as `once` says.
+    fn workspace(tag: &str, rename_to: Option<&'static str>, journal_removal: bool) -> (Project, PathBuf, Session) {
+        let project = Project(std::env::temp_dir().join(format!("notecraft-case-only-{}-{tag}", std::process::id())));
+        std::fs::create_dir_all(&project.0).unwrap();
+        let mut s = Session::new(Registry::builtin());
+        let made = s.run("workspace.create", &json!({ "path": project.0.to_str().unwrap() }), &Actor::app()).unwrap();
+        let dir = PathBuf::from(made["path"].as_str().unwrap()).join("notecraft");
+        std::fs::create_dir_all(dir.join("pages/Name-aaaaaaa1")).unwrap();
+        std::fs::write(dir.join(OLD), format!("---\nid: {ID}\ntitle: name\n---\nbody\n")).unwrap();
+        std::fs::write(dir.join("pages/Name-aaaaaaa1/data.csv"), "a,b\n").unwrap();
+        let inner = s.files.take().unwrap();
+        assert!(inner.journaled());
+        s.files = Some(Box::new(Once { inner, rename_to, journal_removal }));
+        (project, dir, s)
+    }
+
+    /// Every file below `pages/` with its bytes.
+    fn pages(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.join("pages")];
+        while let Some(folder) = stack.pop() {
+            for e in std::fs::read_dir(folder).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push((p.strip_prefix(dir).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn journals(s: &Session) -> usize {
+        s.files.as_deref().unwrap().journals().unwrap().len()
+    }
+
+    fn rename(s: &mut Session) -> CmdResult {
+        s.run("page.renameFile", &json!({ "page": ID }), &Actor::app())
+    }
+
+    #[test]
+    fn a_failure_in_the_second_commit_takes_the_first_one_back() {
+        let (_project, dir, mut s) = workspace("half", Some(NEW), false);
+        let before = pages(&dir);
+        rename(&mut s).unwrap_err();
+        assert_eq!(pages(&dir), before);
+        assert_eq!(journals(&s), 0);
+        assert!(!s.can_undo() && !s.read_only());
+    }
+
+    #[test]
+    fn a_journal_left_by_the_first_commit_is_recovered_before_the_second() {
+        let (_project, dir, mut s) = workspace("journal", None, true);
+        rename(&mut s).unwrap();
+        let names: Vec<String> = pages(&dir).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(names, [NEW, "pages/name-aaaaaaa1/data.csv"]);
+        assert_eq!(journals(&s), 0);
+        assert!(!s.read_only());
+    }
 }

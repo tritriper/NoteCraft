@@ -20,7 +20,7 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::linkpath::{self, Dest};
 use crate::mentions::Mentions;
-use crate::pages::{Adopted, Page, ROOT, Tree, scan, strip_md};
+use crate::pages::{Adopted, Page, ROOT, Tree, case_folded, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -520,7 +520,10 @@ fn relocate(
         let new = if moving { plan.map(old).unwrap_or_else(|| old.clone()) } else { old.clone() };
         let known = resolver.by_path.get(old.as_str()).copied();
         let is_root = *old == page.path;
-        if let (true, false, Some(q)) = (moving, is_root, known)
+        // Per file: a page whose file ends in `.MD` can be renamed and keep its child folder, and a
+        // file whose path stays must never be removed.
+        let relocated = new != *old;
+        if let (true, false, Some(q)) = (relocated, is_root, known)
             && q.unreadable().is_some()
         {
             // Its id follows its path, which changes: it cannot be rewritten, so it cannot move.
@@ -556,6 +559,10 @@ fn relocate(
                 }
             }
             if let Some(changed) = changed {
+                // A page that stays where it is and cannot be read is not rewritten either.
+                if !is_root && q.unreadable().is_some() {
+                    return Err(unreadable(q));
+                }
                 if frontmatter::has_conflict_markers(&text) {
                     return Err(conflicted(old));
                 }
@@ -564,7 +571,7 @@ fn relocate(
             }
             if let (true, Some(key)) = (is_root, order_key) {
                 text = keyed_text(ctx, q, &text, "order", Some(&frontmatter::scalar(key)))?;
-            } else if moving && matches!(q.adopted, Some(Adopted::NoFrontMatter | Adopted::NoId)) {
+            } else if relocated && matches!(q.adopted, Some(Adopted::NoFrontMatter | Adopted::NoId)) {
                 // The derived id follows the path, which changes: the first write fixes it.
                 text = keyed_text(ctx, q, &text, "id", Some(&q.id.to_string()))?;
             }
@@ -577,7 +584,7 @@ fn relocate(
         if is_root {
             root_rev = rev_of(&out);
         }
-        if moving {
+        if relocated {
             ctx.write(&new, &out);
             ctx.remove(old);
         } else if known.is_some() {
@@ -620,10 +627,10 @@ fn name_taken(path: &str) -> CmdError {
 /// entry `old` that the rename would replace or merge with. An empty folder is no obstacle to a
 /// folder.
 fn taken(ctx: &Ctx<'_>, folder: &str, old: &str, new: &str, is_dir: bool) -> Result<bool, CmdError> {
-    let want = new.to_lowercase();
+    let want = case_folded(new);
     for e in ctx.list(folder)? {
         if e.name != old
-            && e.name.to_lowercase() == want
+            && case_folded(&e.name) == want
             && !(is_dir && e.kind == EntryKind::Dir && ctx.list(&format!("{folder}/{}", e.name))?.is_empty())
         {
             return Ok(true);

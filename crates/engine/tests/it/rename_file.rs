@@ -248,7 +248,50 @@ fn a_case_only_rename_works_on_disk_and_undoes() {
     assert_eq!(w.tree(), before);
 }
 
+#[test]
+fn renaming_a_page_whose_file_ends_in_capital_md_keeps_its_whole_child_folder() {
+    let w = &mut W::new();
+    w.put("pages/name-aaaaaaa1.MD", &page_text("AAAAAAA1", "name", "body\n"));
+    w.put("pages/name-aaaaaaa1/kid-kkkkkkk1.md", &page_text("KKKKKKK1", "Kid", "no links\n"));
+    w.put("pages/name-aaaaaaa1/kid-kkkkkkk1/grand-ggggggg1.md", &page_text("GGGGGGG1", "Grand", "[up](../../name-aaaaaaa1.MD)\n"));
+    w.put("pages/name-aaaaaaa1/adopted.md", "no front matter\n");
+    w.put("pages/name-aaaaaaa1/broken-bbbbbbb1.md", "---\n: [\n---\nbroken\n");
+    w.put("pages/name-aaaaaaa1/data.csv", "a,b\n");
+    let before = w.tree();
+
+    let r = w.ok("page.renameFile", json!({ "page": hid("AAAAAAA1") }));
+    assert_eq!(r["path"], json!("pages/name-aaaaaaa1.md"));
+    let after = w.tree();
+    let mut expected = before.clone();
+    let root = expected.remove("pages/name-aaaaaaa1.MD").unwrap();
+    expected.insert("pages/name-aaaaaaa1.md".to_string(), root);
+    let grand = "pages/name-aaaaaaa1/kid-kkkkkkk1/grand-ggggggg1.md";
+    let relinked = String::from_utf8(before[grand].clone().unwrap()).unwrap().replace("name-aaaaaaa1.MD", "name-aaaaaaa1.md");
+    expected.insert(grand.to_string(), Some(relinked.into_bytes()));
+    assert_eq!(after, expected, "nothing else changes and nothing is lost");
+
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.tree(), before);
+}
+
+#[test]
+fn a_name_held_by_a_spelling_a_file_system_would_fold_together_is_taken() {
+    let w = &mut W::new();
+    w.put("pages/old-aaaaaaa1.md", &page_text("AAAAAAA1", "Strasse", ""));
+    w.put("pages/Straße-aaaaaaa1.md", "squatter\n");
+    let before = w.tree();
+    let e = w.err("page.renameFile", json!({ "page": hid("AAAAAAA1") }));
+    assert_eq!((code(&e), reason(&e).as_str()), ("invalid_params", "exists"), "{e}");
+    assert_eq!(w.tree(), before);
+}
+
 // ---- a file system that ignores case ----
+
+/// Full case folding, as far as the standard library gives it: `ß`, `ẞ` and `ss` are one name,
+/// as are `ſ` and `s`, or the ligature `ﬁ` and `fi`.
+fn fold(name: &str) -> String {
+    name.to_lowercase().to_uppercase().to_lowercase()
+}
 
 /// An in-memory file system that finds names ignoring case and keeps the spelling a file was
 /// first created with, even when written over.
@@ -261,7 +304,7 @@ struct Folding {
 
 impl Folding {
     fn spelled(&self, path: &str) -> Option<String> {
-        self.files.lock().unwrap().keys().find(|k| k.to_lowercase() == path.to_lowercase()).cloned()
+        self.files.lock().unwrap().keys().find(|k| fold(k) == fold(path)).cloned()
     }
     fn snapshot(&self) -> BTreeMap<String, Vec<u8>> {
         self.files.lock().unwrap().clone()
@@ -273,17 +316,15 @@ impl Files for Folding {
         Ok(self.spelled(path).and_then(|k| self.files.lock().unwrap().get(&k).cloned()))
     }
     fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
-        let prefix = format!("{}/", folder.to_lowercase());
+        let depth = folder.split('/').count();
         let mut out: BTreeMap<String, EntryKind> = BTreeMap::new();
         for k in self.files.lock().unwrap().keys() {
-            if !k.to_lowercase().starts_with(&prefix) {
+            let parts: Vec<&str> = k.split('/').collect();
+            if parts.len() <= depth || fold(&parts[..depth].join("/")) != fold(folder) {
                 continue;
             }
-            let rest = &k[prefix.len()..];
-            match rest.split_once('/') {
-                Some((dir, _)) => out.insert(dir.to_string(), EntryKind::Dir),
-                None => out.insert(rest.to_string(), EntryKind::File),
-            };
+            let kind = if parts.len() == depth + 1 { EntryKind::File } else { EntryKind::Dir };
+            out.insert(parts[depth].to_string(), kind);
         }
         Ok(out.into_iter().map(|(name, kind)| DirEntry { name, kind }).collect())
     }
@@ -339,4 +380,24 @@ fn a_case_only_rename_that_fails_half_way_puts_everything_back() {
     s.run("page.renameFile", &json!({ "page": hid("AAAAAAA1") }), &Actor::app()).unwrap_err();
     assert_eq!(fs.snapshot(), before);
     assert!(!s.can_undo());
+}
+
+#[test]
+fn names_that_only_full_case_folding_makes_equal_lose_nothing() {
+    for (old, slug) in [("Straße", "strasse"), ("STRAẞE", "strasse"), ("ſun", "sun"), ("ﬁn", "fin")] {
+        let mut fs = Folding::default();
+        fs.write(&format!("pages/{old}-aaaaaaa1.md"), page_text("AAAAAAA1", old, "body\n").as_bytes()).unwrap();
+        fs.write(&format!("pages/{old}-aaaaaaa1/kid-kkkkkkk1.md"), page_text("KKKKKKK1", "Kid", "kid\n").as_bytes()).unwrap();
+        fs.write(&format!("pages/{old}-aaaaaaa1/data.csv"), b"a,b\n").unwrap();
+        let before = fs.snapshot();
+        let mut s = Session::with_files(registry(), Box::new(fs.clone()));
+        s.run("page.renameFile", &json!({ "page": hid("AAAAAAA1") }), &Actor::app()).unwrap();
+        let after = fs.snapshot();
+        let renamed: BTreeMap<String, Vec<u8>> = before.iter().map(|(k, v)| (k.replace(old, slug), v.clone())).collect();
+        assert_eq!(after, renamed, "{old}");
+        s.run("edit.undo", &json!({}), &Actor::app()).unwrap();
+        assert_eq!(fs.snapshot(), before, "{old}");
+        s.run("edit.redo", &json!({}), &Actor::app()).unwrap();
+        assert_eq!(fs.snapshot(), after, "{old}");
+    }
 }
