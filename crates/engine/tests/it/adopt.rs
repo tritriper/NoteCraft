@@ -220,7 +220,9 @@ fn a_folder_node_never_writes_over_a_file_whose_name_differs_only_in_case() {
     }
     assert_eq!(w.files(), before, "nothing was written");
     w.ok("page.move", json!({ "page": child["page"], "parent": null }));
-    assert!(!w.ws.join("pages/Notes.md").exists(), "a move next to the node leaves it alone");
+    // By name: where case does not matter, `Notes.md` is there as `notes.md`.
+    let names: Vec<_> = std::fs::read_dir(w.ws.join("pages")).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(!names.iter().any(|n| n == "Notes.md"), "a move next to the node leaves it alone: {names:?}");
     assert_eq!(w.text("pages/notes.md").lines().last(), Some("mine"));
 }
 
