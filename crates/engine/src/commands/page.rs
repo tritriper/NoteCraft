@@ -230,20 +230,10 @@ pub(super) fn unreadable(page: &Page) -> CmdError {
         .with_detail("path", page.path.as_str())
 }
 
-/// The workspace's creation time when it is a `YYYY-MM-DDThh:mm:ssZ` timestamp. The manifest is a
-/// file anyone can edit, so nothing else is copied from it.
-fn workspace_created(ctx: &Ctx<'_>) -> Option<String> {
-    const SHAPE: &[u8] = b"0000-00-00T00:00:00Z";
-    let created = ctx.session().workspace()?.manifest().workspace.created.as_deref()?;
-    let fits = created.len() == SHAPE.len() && created.bytes().zip(SHAPE).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == *s });
-    fits.then(|| created.to_string())
-}
-
-/// The text of an adopted file after its first write: a front matter with the derived `id`, the
-/// `title` (the file stem unless the file has one) and `created`, then `key`, on top of the body
-/// bytes, which stay as they are (file-format §4.1, ADR 0015). Everything but `key` is the same
-/// on every clone, so that Git can merge two first writes: `created` is the workspace's, never the
-/// time of the write (ADR 0015, amendment US-L1-17).
+/// The text of an adopted file after its first write: a front matter with the derived `id` and the
+/// `title` (the file stem unless the file has one), then `key`, on top of the body bytes, which
+/// stay as they are (file-format §2.1, ADR 0015). Never `created`, which is not known. Everything
+/// but `key` is the same on every clone, so that Git can merge two first writes.
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
     if kind == Adopted::Folder
@@ -260,18 +250,9 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
         text.to_string()
     };
     out = frontmatter::set_key(&out, "id", Some(&page.id.to_string())).map_err(fail)?;
-    for name in ["title", "created"] {
-        if name == key || frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == name) {
-            continue;
-        }
-        let v = match name {
-            "title" => frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")),
-            _ => match workspace_created(ctx) {
-                Some(created) => created,
-                None => continue,
-            },
-        };
-        out = frontmatter::set_key(&out, name, Some(&v)).map_err(fail)?;
+    if key != "title" && !frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == "title") {
+        let title = frontmatter::scalar(page.meta.title.as_deref().unwrap_or(""));
+        out = frontmatter::set_key(&out, "title", Some(&title)).map_err(fail)?;
     }
     frontmatter::set_key(&out, key, value).map_err(fail)
 }

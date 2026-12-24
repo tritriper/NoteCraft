@@ -315,6 +315,32 @@ fn at_l1_17_b_a_rename_and_a_move_write_the_same_id_and_differ_only_in_their_own
 const DOT: [&str; 3] = [".sync", ".obsidian", ".tools"];
 
 #[test]
+fn at_l1_17_d_the_first_write_adds_id_and_title_only_and_a_copy_is_a_new_page() {
+    let mut w = W::new();
+    w.put("pages/notes.md", b"body\n");
+    w.put("pages/keyed.md", b"---\ntags: [a]\n---\nbody\n");
+    w.reopen();
+    let (notes, keyed) = (w.id_of("notes.md"), w.id_of("keyed.md"));
+    assert_eq!(w.ok("page.get", json!({ "page": notes }))["created"], Value::Null);
+
+    for id in [&notes, &keyed] {
+        w.ok("page.setIcon", json!({ "page": id, "icon": "🎬" }));
+        assert_eq!(w.ok("page.get", json!({ "page": id }))["created"], Value::Null);
+    }
+    assert_eq!(front_matter(&w.text("pages/notes.md")), [format!("id: {notes}"), "title: notes".to_string(), "icon: 🎬".to_string()]);
+    assert_eq!(
+        front_matter(&w.text("pages/keyed.md")),
+        [format!("id: {keyed}"), "title: keyed".to_string(), "icon: 🎬".to_string(), "tags: [a]".to_string()]
+    );
+    // A copy of an adopted file is a new page: it has a creation time, the original none.
+    w.put("pages/third.md", b"body\n");
+    let third = w.id_of("third.md");
+    let copy = w.ok("page.duplicate", json!({ "page": third }));
+    assert!(w.ok("page.get", json!({ "page": copy["page"] }))["created"].is_string(), "{copy}");
+    assert!(!w.text("pages/third.md").contains("created"));
+}
+
+#[test]
 fn at_l1_17_c_dot_folders_are_never_listed_written_or_removed() {
     let mut w = W::new();
     let parent = w.ok("page.create", json!({ "title": "Parent" }));
