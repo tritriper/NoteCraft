@@ -135,3 +135,29 @@ fn at_l1_10_d_the_text_read_for_results_does_not_grow_with_the_number_of_pages()
     let (small, large) = (scanned(1_000), scanned(10_000));
     assert!(large <= small, "{small} -> {large}");
 }
+
+#[test]
+fn text_in_each_kind_of_container_is_found_code_as_written_headings_as_headings() {
+    let code = "```rust\nlet v: Vec<String> = a[0];\n```";
+    let quoted = |s: &str| s.replace('\n', "\n> ");
+    let toggle = |s: &str| format!("<details>\n<summary>t</summary>\n\n{s}\n\n</details>\n");
+    for (name, body) in [
+        ("toggle", toggle(code)),
+        ("quote", format!("> {}\n", quoted(code))),
+        ("callout", format!("> [!NOTE]\n> {}\n", quoted(code))),
+        ("toggle in quote in toggle", toggle(&format!("> {}", quoted(&toggle(code))))),
+        ("item", format!("- a\n\n  {}\n", code.replace('\n', "\n  "))),
+    ] {
+        let ix = index(&[("p", "P", &body)]);
+        for word in ["String", "a[0]"] {
+            assert_eq!(keys(&find(&ix, word)), ["p"], "{name}: {word}");
+        }
+    }
+    for body in [toggle("## garden\n\nx"), "> ## garden\n".to_string(), "> [!TIP]\n> ## garden\n".to_string(), toggle(&toggle("## garden"))] {
+        let ix = index(&[("body", "Zed", "garden\n"), ("heading", "Yod", &body)]);
+        assert_eq!(keys(&find(&ix, "garden")), ["heading", "body"], "{body:?}");
+    }
+    // A body that starts with two rules is all text: it has no front matter.
+    let ix = index(&[("p", "P", "---\nalpha\n---\n\nbeta\n")]);
+    assert_eq!(keys(&find(&ix, "alpha")), ["p"]);
+}

@@ -123,10 +123,13 @@ fn splice<'a>(outer: &[&'a str], old: &[&str], new: &[&str], eol: &'a str, prefi
             out.push(line);
             continue;
         }
+        let indented = text.starts_with([' ', '\t']);
         let before = same_count
             .then(|| outer.get(i).zip(old.get(i)))
             .flatten()
-            .and_then(|(o, t)| split_end(o).0.strip_suffix(t).filter(|p| !p.is_empty() && !t.is_empty()));
+            .and_then(|(o, t)| split_end(o).0.strip_suffix(t).filter(|p| !p.is_empty() && !t.is_empty()))
+            // Without a space after the mark, the first blank of the text would be taken for it.
+            .filter(|p| !indented || p.ends_with(' '));
         let written = match before {
             Some(p) if !text.is_empty() => format!("{p}{text}"),
             _ => prefix(text),
@@ -141,6 +144,13 @@ fn quote_prefixed(text: &str) -> String {
     if text.is_empty() { ">".to_string() } else { format!("> {text}") }
 }
 
+/// Whether the text of a quote line starts with a tab among its blanks: what it means then depends
+/// on the column the line starts in.
+fn tabbed(rest: &str) -> bool {
+    let blanks = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+    rest.get(..blanks).is_some_and(|b| b.contains('\t'))
+}
+
 /// The text of a quote line after its mark; `None` when the line is not one the model can hold.
 fn unquote(line: &str) -> Option<&str> {
     let rest = line.trim_start_matches(' ');
@@ -148,10 +158,12 @@ fn unquote(line: &str) -> Option<&str> {
         return None;
     }
     let rest = rest.strip_prefix('>')?;
-    let rest = rest.strip_prefix(' ').unwrap_or(rest);
-    // A tab after the mark would be another number of columns without it.
-    let blanks = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-    (!rest.get(..blanks)?.contains('\t')).then_some(rest)
+    // A tab right after the mark would be another number of columns without it; one after the
+    // space is kept when it reads the same (see `read_quote`).
+    match rest.strip_prefix(' ') {
+        Some(rest) => Some(rest),
+        None => (!tabbed(rest)).then_some(rest),
+    }
 }
 
 /// A line that is the first line of a callout: the kind and the icon.
@@ -168,13 +180,22 @@ fn callout_mark(line: &str) -> Option<(CalloutKind, Option<&str>)> {
     is_icon(icon).then_some((kind, Some(icon)))
 }
 
-/// Whether `s` can stand after the kind of a callout: one short run of characters that are no
-/// ASCII letters, blanks or marks (an emoji; keycaps start with a digit, `#` or `*`).
+/// Whether `c` is a symbol an emoji is made of.
+fn pictured(c: char) -> bool {
+    matches!(c, '\u{A9}' | '\u{AE}' | '\u{203C}' | '\u{2049}' | '\u{2100}'..='\u{2BFF}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}' | '\u{1F000}'..='\u{1FAFF}')
+}
+
+/// Whether `s` can stand after the kind of a callout: one short emoji. Words in any script are
+/// text.
 fn is_icon(s: &str) -> bool {
-    !s.is_empty()
-        && s.chars().count() <= 16
-        && !s.is_ascii()
-        && s.chars().all(|c| !c.is_whitespace() && !c.is_control() && (!c.is_ascii() || c.is_ascii_digit() || matches!(c, '#' | '*')))
+    // Keycaps start with a digit, `#` or `*` and end in the enclosing mark.
+    let keycap = s.ends_with('\u{20E3}');
+    let part = |c: char| {
+        pictured(c)
+            || matches!(c, '\u{200D}' | '\u{FE0F}' | '\u{20E3}' | '\u{E0020}'..='\u{E007F}')
+            || (keycap && (c.is_ascii_digit() || matches!(c, '#' | '*')))
+    };
+    s.chars().count() <= 16 && (keycap || s.chars().any(pictured)) && s.chars().all(part)
 }
 
 /// Whether a quote's first line would be taken for a callout mark, any backslashes before it
@@ -202,7 +223,18 @@ fn read_quote(src: &str) -> Option<Container> {
     {
         line.0 = t;
     }
-    let inner = texts.iter().map(|(t, e)| format!("{t}{e}")).collect();
+    let mut inner: String = texts.iter().map(|(t, e)| format!("{t}{e}")).collect();
+    // A last line without text needs its line ending to be a line of the inner Markdown.
+    if texts.last().is_some_and(|(t, e)| t.is_empty() && e.is_empty()) {
+        inner.push_str(eol_of(src));
+    }
+    if texts.iter().any(|(t, _)| tabbed(t)) {
+        // The lines of the quote, the mark line apart, must mean what they mean without the marks.
+        let outer: String = all.iter().skip(all.len() - texts.len()).copied().collect();
+        if !crate::same_inside(&outer, &inner) {
+            return None;
+        }
+    }
     Some(Container { wrap, inner })
 }
 
@@ -284,9 +316,9 @@ fn is_reference(tail: &str) -> bool {
     name > 0 && body.get(name..).is_some_and(|r| r.starts_with(';'))
 }
 
-fn summary_line(title: &str) -> String {
+/// A title (or a part of one) as it is written between the summary tags.
+pub(crate) fn summary_text(title: &str) -> String {
     let mut out = String::with_capacity(title.len() + 19);
-    out.push_str("<summary>");
     for (at, c) in title.char_indices() {
         match c {
             '<' => out.push_str("&lt;"),
@@ -294,8 +326,11 @@ fn summary_line(title: &str) -> String {
             c => out.push(c),
         }
     }
-    out.push_str("</summary>");
     out
+}
+
+fn summary_line(title: &str) -> String {
+    format!("<summary>{}</summary>", summary_text(title))
 }
 
 /// The lines of a toggle: head (`<details>`, summary, blank), inner lines, tail (blank,
@@ -338,7 +373,7 @@ fn write_toggle(title: &str, inner: &str, old: Option<&str>) -> String {
             let texts: Vec<&str> = body.iter().map(|l| split_end(l).0).collect();
             out.extend(splice(body, &texts, &new, eol, str::to_string));
             // An empty toggle had one blank line; with content it needs one on each side.
-            if !new.is_empty() && tail.len() < 2 {
+            if new.last().is_some_and(|t| !t.trim().is_empty()) && tail.len() < 2 {
                 out.push((String::new(), eol));
             }
             let skip = usize::from(new.is_empty() && tail.len() > 1);

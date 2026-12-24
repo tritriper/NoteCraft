@@ -109,7 +109,83 @@ fn options() -> pulldown_cmark::Options {
         | pulldown_cmark::Options::ENABLE_STRIKETHROUGH
         | pulldown_cmark::Options::ENABLE_FOOTNOTES
         | pulldown_cmark::Options::ENABLE_GFM
-        | pulldown_cmark::Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+}
+
+/// The events of `body` after its front matter, with their bytes in `body`.
+fn events(body: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    let front = crate::front_end(body);
+    Parser::new_ext(body.get(front..).unwrap_or(""), options()).into_offset_iter().map(move |(e, s)| (e, s.start + front..s.end + front))
+}
+
+/// Finds the summary lines of toggles: the title there is inline Markdown (file-format §4.5), which
+/// the parser gives as HTML.
+#[derive(Default)]
+struct Summaries {
+    /// The HTML block being read started with `<details>`.
+    toggle: bool,
+    first: bool,
+}
+
+impl Summaries {
+    /// The bytes of the title on this line, when `event` is one.
+    fn title(&mut self, body: &str, event: &Event<'_>, span: &Range<usize>) -> Option<Range<usize>> {
+        match event {
+            Event::Start(Tag::HtmlBlock) => (self.toggle, self.first) = (false, true),
+            Event::Html(line) => {
+                let line = line.trim_end();
+                if std::mem::take(&mut self.first) {
+                    self.toggle = line == "<details>";
+                } else if std::mem::take(&mut self.toggle) {
+                    let inner = line.strip_prefix("<summary>")?.strip_suffix("</summary>")?;
+                    // The span may start with the indentation of the line.
+                    let start = span.start + body.get(span.clone())?.find("<summary>")? + "<summary>".len();
+                    return (body.get(start..start + inner.len()) == Some(inner)).then(|| start..start + inner.len());
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Stands before a title so that nothing in it starts a block.
+const LEAD: &str = "x ";
+
+/// A toggle title as Markdown: its character references read, and for each byte the byte of the
+/// file it came from.
+struct Title {
+    text: String,
+    map: Vec<usize>,
+}
+
+impl Title {
+    fn new(body: &str, range: Range<usize>) -> Title {
+        let mut text = LEAD.to_string();
+        let mut map = vec![range.start; LEAD.len()];
+        let mut at = range.start;
+        while let Some(rest) = body.get(at..range.end).filter(|r| !r.is_empty()) {
+            let named = [("&amp;", '&'), ("&lt;", '<'), ("&gt;", '>')].into_iter().find(|(n, _)| rest.starts_with(n));
+            let (c, used) = match named {
+                Some((n, c)) => (c, n.len()),
+                None => {
+                    let Some(c) = rest.chars().next() else { break };
+                    (c, c.len_utf8())
+                }
+            };
+            text.push(c);
+            map.extend((0..c.len_utf8()).map(|i| at + i.min(used - 1)));
+            at += used;
+        }
+        Title { text, map }
+    }
+
+    /// Where the bytes `range` of the title stand in `body`, when they are written there as they
+    /// read.
+    fn place(&self, body: &str, range: &Range<usize>) -> Option<Range<usize>> {
+        let start = *self.map.get(range.start)?;
+        let end = start + range.len();
+        (body.get(start..end).is_some_and(|b| self.text.get(range.clone()) == Some(b))).then_some(start..end)
+    }
 }
 
 /// Where a destination's bytes sit in the text, and whether they are in angle brackets.
@@ -131,33 +207,24 @@ struct Open {
 fn walk(body: &str, max_links: usize, visit: &mut dyn FnMut(Option<Found>, &str)) -> Result<(), TooManyLinks> {
     let mut count = 0usize;
     let mut stack: Vec<Open> = Vec::new();
-    let mut iter = Parser::new_ext(body, options()).into_offset_iter();
+    let mut summaries = Summaries::default();
+    let front = crate::front_end(body);
+    let mut iter = Parser::new_ext(body.get(front..).unwrap_or(""), options()).into_offset_iter();
     for (event, span) in iter.by_ref() {
-        match event {
-            Event::Start(Tag::Link { link_type, dest_url, .. }) => {
-                grow(&mut stack, span.end);
-                stack.push(Open { at: span.start + 1, parsed: dest_url.to_string(), inline: link_type == LinkType::Inline });
+        let span = span.start + front..span.end + front;
+        if let Some(range) = summaries.title(body, &event, &span) {
+            let title = Title::new(body, range);
+            let mut inside: Vec<Open> = Vec::new();
+            for (event, span) in Parser::new_ext(&title.text, options()).into_offset_iter() {
+                destination_event(&title.text, event, span, &mut inside, &mut count, max_links, &mut |found, raw| {
+                    visit(found.and_then(|(r, angle)| Some((title.place(body, &r)?, angle))), raw);
+                })?;
             }
-            Event::Start(Tag::Image { link_type, dest_url, .. }) => {
-                grow(&mut stack, span.end);
-                stack.push(Open { at: span.start + 2, parsed: dest_url.to_string(), inline: link_type == LinkType::Inline });
-            }
-            Event::End(TagEnd::Link | TagEnd::Image) => {
-                let Some(open) = stack.pop() else { continue };
-                if !open.inline {
-                    continue;
-                }
-                count += 1;
-                if count > max_links {
-                    return Err(TooManyLinks);
-                }
-                let found = destination(body, open.at).filter(|(range, _)| body.get(range.clone()) == Some(open.parsed.as_str()));
-                visit(found, &open.parsed);
-            }
-            _ => grow(&mut stack, span.end),
+            continue;
         }
+        destination_event(body, event, span, &mut stack, &mut count, max_links, visit)?;
     }
-    let mut defs: Vec<_> = iter.reference_definitions().iter().map(|(_, d)| (d.span.clone(), d.dest.to_string())).collect();
+    let mut defs: Vec<_> = iter.reference_definitions().iter().map(|(_, d)| (d.span.start + front..d.span.end + front, d.dest.to_string())).collect();
     defs.sort_by_key(|(span, _)| span.start);
     for (span, parsed) in defs {
         count += 1;
@@ -166,6 +233,42 @@ fn walk(body: &str, max_links: usize, visit: &mut dyn FnMut(Option<Found>, &str)
         }
         let found = definition_destination(body, &span).filter(|(range, _)| body.get(range.clone()) == Some(parsed.as_str()));
         visit(found, &parsed);
+    }
+    Ok(())
+}
+
+/// One event of [`walk`] over `text`.
+fn destination_event(
+    text: &str,
+    event: Event<'_>,
+    span: Range<usize>,
+    stack: &mut Vec<Open>,
+    count: &mut usize,
+    max_links: usize,
+    visit: &mut dyn FnMut(Option<Found>, &str),
+) -> Result<(), TooManyLinks> {
+    match event {
+        Event::Start(Tag::Link { link_type, dest_url, .. }) => {
+            grow(stack, span.end);
+            stack.push(Open { at: span.start + 1, parsed: dest_url.to_string(), inline: link_type == LinkType::Inline });
+        }
+        Event::Start(Tag::Image { link_type, dest_url, .. }) => {
+            grow(stack, span.end);
+            stack.push(Open { at: span.start + 2, parsed: dest_url.to_string(), inline: link_type == LinkType::Inline });
+        }
+        Event::End(TagEnd::Link | TagEnd::Image) => {
+            let Some(open) = stack.pop() else { return Ok(()) };
+            if !open.inline {
+                return Ok(());
+            }
+            *count += 1;
+            if *count > max_links {
+                return Err(TooManyLinks);
+            }
+            let found = destination(text, open.at).filter(|(range, _)| text.get(range.clone()) == Some(open.parsed.as_str()));
+            visit(found, &open.parsed);
+        }
+        _ => grow(stack, span.end),
     }
     Ok(())
 }
@@ -253,6 +356,8 @@ pub struct TextLink {
     /// The bytes the words are written in, when they can be replaced: not for `[label]` and
     /// `[label][]`, whose words name their definition.
     words: Option<Range<usize>>,
+    /// In a toggle title, where the words are written with character references.
+    title: bool,
 }
 
 /// A link while its events are read.
@@ -270,8 +375,8 @@ struct Reading {
     replaceable: bool,
 }
 
-/// The links of a Markdown file or of one block's text, in order. More than `max_links` of them is
-/// an error.
+/// The links of a Markdown file or of one block's text, in order, those of toggle titles included.
+/// More than `max_links` of them is an error.
 pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooManyLinks> {
     let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
     let body = text.get(bom..).unwrap_or("");
@@ -280,63 +385,106 @@ pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooMany
         return Ok(out);
     }
     let mut open: Option<Reading> = None;
-    for (event, span) in Parser::new_ext(body, options()).into_offset_iter() {
-        match event {
-            Event::Start(Tag::Link { link_type, dest_url, .. }) if !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
-                let source = body.get(span.clone()).unwrap_or("");
-                // The words of `[words][label]` end before `][`.
-                let end = if link_type == LinkType::Reference { source.rfind("][").map(|e| span.start + e) } else { None };
-                open = Some(Reading {
-                    dest: dest_url.to_string(),
-                    at: span.start,
-                    inner: span.start + 1..end.unwrap_or(span.start + 1),
-                    depth: 0,
-                    said: String::new(),
-                    plain: true,
-                    began: false,
-                    replaceable: matches!(link_type, LinkType::Inline | LinkType::Reference),
-                });
+    let mut summaries = Summaries::default();
+    // The definitions of the file, read when a title first needs them.
+    let mut definitions: Option<String> = None;
+    for (event, span) in events(body) {
+        if let Some(range) = summaries.title(body, &event, &span) {
+            if !body.get(range.clone()).is_some_and(|t| t.contains('[')) {
+                continue;
             }
-            Event::End(TagEnd::Link) => {
-                let Some(r) = open.take() else { continue };
+            let title = Title::new(body, range);
+            let defs = definitions.get_or_insert_with(|| crate::reference_definitions(body.get(crate::front_end(body)..).unwrap_or("")));
+            let markdown = format!("{}\n\n{defs}", title.text);
+            let (mut inside, mut found) = (None, Vec::new());
+            for (event, span) in Parser::new_ext(&markdown, options()).into_offset_iter() {
+                link_event(&markdown, event, span, &mut inside, &mut found, max_links)?;
+            }
+            for mut link in found {
+                link.words = link.words.and_then(|w| title.place(body, &w)).map(|w| w.start + bom..w.end + bom);
+                link.at = title.map.get(link.at).copied().unwrap_or(0) + bom;
+                link.title = true;
                 if out.len() >= max_links {
                     return Err(TooManyLinks);
                 }
-                let words = (r.replaceable && r.plain && r.began).then(|| r.inner.start + bom..r.inner.end + bom);
-                out.push(TextLink { dest: r.dest, text: r.plain.then_some(r.said), at: r.at + bom, words });
+                out.push(link);
             }
-            event => {
-                let Some(r) = open.as_mut() else { continue };
-                match event {
-                    Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) => {
-                        let source = body.get(span.clone()).unwrap_or("");
-                        let width = match tag {
-                            Tag::Strong => 2,
-                            Tag::Emphasis => 1,
-                            _ => source.bytes().take_while(|b| *b == b'~').count(),
-                        };
-                        // A mark that begins where the words do and ends where they end.
-                        let after = body.get(span.end..).unwrap_or("");
-                        let covers = !r.began && span.start == r.inner.start && (after.starts_with(']') || span.end == r.inner.end);
-                        r.plain &= covers;
-                        r.inner = span.start + width..span.end.saturating_sub(width).max(span.start + width);
-                        r.depth += 1;
-                    }
-                    Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => r.depth = r.depth.saturating_sub(1),
-                    Event::Text(t) => {
-                        r.said.push_str(&t);
-                        r.began = true;
-                        if r.depth == 0 {
-                            r.inner.end = r.inner.end.max(span.end);
-                        }
-                    }
-                    Event::SoftBreak => r.said.push(' '),
-                    _ => r.plain = false,
-                }
-            }
+            continue;
+        }
+        let before = out.len();
+        link_event(body, event, span, &mut open, &mut out, max_links)?;
+        for link in out.iter_mut().skip(before) {
+            link.at += bom;
+            link.words = link.words.take().map(|w| w.start + bom..w.end + bom);
         }
     }
     Ok(out)
+}
+
+/// One event of [`text_links`] over `body`.
+fn link_event(
+    body: &str,
+    event: Event<'_>,
+    span: Range<usize>,
+    open: &mut Option<Reading>,
+    out: &mut Vec<TextLink>,
+    max_links: usize,
+) -> Result<(), TooManyLinks> {
+    match event {
+        Event::Start(Tag::Link { link_type, dest_url, .. }) if !matches!(link_type, LinkType::Autolink | LinkType::Email) => {
+            let source = body.get(span.clone()).unwrap_or("");
+            // The words of `[words][label]` end before `][`.
+            let end = if link_type == LinkType::Reference { source.rfind("][").map(|e| span.start + e) } else { None };
+            *open = Some(Reading {
+                dest: dest_url.to_string(),
+                at: span.start,
+                inner: span.start + 1..end.unwrap_or(span.start + 1),
+                depth: 0,
+                said: String::new(),
+                plain: true,
+                began: false,
+                replaceable: matches!(link_type, LinkType::Inline | LinkType::Reference),
+            });
+        }
+        Event::End(TagEnd::Link) => {
+            let Some(r) = open.take() else { return Ok(()) };
+            if out.len() >= max_links {
+                return Err(TooManyLinks);
+            }
+            let words = (r.replaceable && r.plain && r.began).then(|| r.inner.clone());
+            out.push(TextLink { dest: r.dest, text: r.plain.then_some(r.said), at: r.at, words, title: false });
+        }
+        event => {
+            let Some(r) = open.as_mut() else { return Ok(()) };
+            match event {
+                Event::Start(tag @ (Tag::Strong | Tag::Emphasis | Tag::Strikethrough)) => {
+                    let source = body.get(span.clone()).unwrap_or("");
+                    let width = match tag {
+                        Tag::Strong => 2,
+                        Tag::Emphasis => 1,
+                        _ => source.bytes().take_while(|b| *b == b'~').count(),
+                    };
+                    // A mark that begins where the words do and ends where they end.
+                    let after = body.get(span.end..).unwrap_or("");
+                    let covers = !r.began && span.start == r.inner.start && (after.starts_with(']') || span.end == r.inner.end);
+                    r.plain &= covers;
+                    r.inner = span.start + width..span.end.saturating_sub(width).max(span.start + width);
+                    r.depth += 1;
+                }
+                Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => r.depth = r.depth.saturating_sub(1),
+                Event::Text(t) => {
+                    r.said.push_str(&t);
+                    r.began = true;
+                    if r.depth == 0 {
+                        r.inner.end = r.inner.end.max(span.end);
+                    }
+                }
+                Event::SoftBreak => r.said.push(' '),
+                _ => r.plain = false,
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The text with new words in some links: see [`retitle_links`].
@@ -381,7 +529,11 @@ pub fn retitle_links(text: &str, max_links: usize, new: &str, wanted: &mut dyn F
             match &link.words {
                 Some(words) if words.start >= from => {
                     out.push_str(text.get(from..words.start).unwrap_or(""));
-                    out.push_str(&written);
+                    if link.title {
+                        out.push_str(&crate::container::summary_text(&written));
+                    } else {
+                        out.push_str(&written);
+                    }
                     from = words.end;
                 }
                 _ => skipped += 1,

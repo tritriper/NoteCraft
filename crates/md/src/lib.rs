@@ -19,7 +19,7 @@ mod patch;
 mod text;
 
 pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
-pub use headings::{Heading, headings, marks};
+pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
 pub use inline::{
     Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, block_holds, in_code, link_at, link_at_in, links_in as inline_links, pieces,
     reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
@@ -96,12 +96,21 @@ pub struct Document {
 }
 
 fn options() -> Options {
-    Options::ENABLE_TABLES
-        | Options::ENABLE_TASKLISTS
-        | Options::ENABLE_STRIKETHROUGH
-        | Options::ENABLE_FOOTNOTES
-        | Options::ENABLE_GFM
-        | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
+    Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_FOOTNOTES | Options::ENABLE_GFM
+}
+
+/// Where the front matter at the head of `body` ends; 0 when there is none. Only the head of a file
+/// is front matter (file-format §4.0): everything that reads Markdown takes it from here and then
+/// parses the rest without metadata blocks, or a later pair of `---` lines (two dividers, one in a
+/// quote) would swallow what stands between them.
+pub(crate) fn front_end(body: &str) -> usize {
+    if !body.starts_with("---") {
+        return 0;
+    }
+    match Parser::new_ext(body, options() | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS).into_offset_iter().next() {
+        Some((Event::Start(Tag::MetadataBlock(_)), span)) if span.start == 0 => span.end,
+        _ => 0,
+    }
 }
 
 /// Where the block whose content starts at `start` begins: at the start of its line when only
@@ -274,6 +283,23 @@ pub fn same_reading(a: &str, b: &str) -> bool {
     said(&a) == said(&b)
 }
 
+/// Whether the lines of a quote mean inside it what `inner` means on its own.
+pub(crate) fn same_inside(quote: &str, inner: &str) -> bool {
+    let unix = |s: &str| format!("{}\n", s.replace("\r\n", "\n").trim_end_matches('\n'));
+    let (quote, inner) = (unix(quote), unix(inner));
+    let (definitions, mut outer) = said(&quote);
+    // The quote itself: its start first, its end before the end of the text.
+    let end = outer.len().checked_sub(2);
+    if !matches!(outer.first(), Some((_, Some(Event::Start(Tag::BlockQuote(_)))))) {
+        return false;
+    }
+    if let Some(end) = end.filter(|e| matches!(outer.get(*e), Some((_, Some(Event::End(_)))))) {
+        outer.remove(end);
+        outer.remove(0);
+    }
+    (definitions, outer) == said(&inner)
+}
+
 /// What [`same_reading`] compares: the link reference definitions (they have no event), and each
 /// event with the text before it, which comes in pieces that depend on the source's form.
 fn said(source: &str) -> (Vec<String>, Vec<(String, Option<Event<'_>>)>) {
@@ -322,15 +348,8 @@ impl Document {
         // A byte order mark is not part of any block; the parser must not see it, or it would
         // not recognise a front matter after it.
         let bom = if source.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
-        // Only the head of the file can be front matter. Left on for the rest, the parser takes a
-        // later pair of `---` lines (two dividers, one in a quote) for one, and what stands between
-        // for its text.
-        let body = source.get(bom..).unwrap_or("");
-        let front = match Parser::new_ext(body, options()).into_offset_iter().next() {
-            Some((Event::Start(Tag::MetadataBlock(_)), span)) if span.start == 0 => Some(span.end),
-            _ => None,
-        };
-        Self::read(source, bom, front)
+        let front = front_end(source.get(bom..).unwrap_or(""));
+        Self::read(source, bom, (front > 0).then_some(front))
     }
 
     /// As [`Document::parse`], for the Markdown inside a container: it has no front matter and no
@@ -358,9 +377,7 @@ impl Document {
             push(BlockKind::FrontMatter, 0..end);
         }
         let after = front.unwrap_or(0);
-        let mut options = options();
-        options.remove(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-        for (event, span) in Parser::new_ext(body.get(after..).unwrap_or(""), options).into_offset_iter() {
+        for (event, span) in Parser::new_ext(body.get(after..).unwrap_or(""), options()).into_offset_iter() {
             let span = span.start + after..span.end + after;
             match event {
                 Event::Start(tag) => {

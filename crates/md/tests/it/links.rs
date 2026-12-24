@@ -2,7 +2,7 @@
 //! a destination change: inline links, inline images and reference definitions are offered;
 //! autolinks, code and the front matter are left alone.
 
-use notecraft_md::links::{TooManyLinks, rewrite_link_destinations};
+use notecraft_md::links::{TooManyLinks, destinations, retitle_links, rewrite_link_destinations, text_links};
 
 /// Rewrites every destination `old` to `new`; `Ok(None)` when nothing changed.
 fn swap(text: &str, old: &str, new: &str) -> Option<String> {
@@ -112,4 +112,52 @@ fn hostile_text_never_panics() {
     }
     let deep = "[".repeat(10_000) + "a" + &"](b.md)".repeat(10_000);
     let _ = rewrite_link_destinations(&deep, 100_000, &mut |_| None);
+}
+
+#[test]
+fn links_after_rule_lines_in_a_quote_are_seen_and_rewritten() {
+    // A `---` pair further down was read as metadata and hid what stood between.
+    for source in ["> ---\n>\n> [B](b.md)\n\n---\n", "---\ntitle: t\n---\n\n> ---\n>\n> [B](b.md)\n\n---\n", "a\n\n---\n[B](b.md)\n---\n"] {
+        assert_eq!(text_links(source, 10).unwrap().len(), 1, "{source:?}");
+        assert_eq!(destinations(source, 10).unwrap().len(), 1, "{source:?}");
+        let moved = rewrite_link_destinations(source, 10, &mut |_| Some("c.md".to_string())).unwrap();
+        assert_eq!(moved, Some(source.replace("b.md", "c.md")), "{source:?}");
+    }
+    // The front matter at the head is still no text.
+    assert_eq!(text_links("---\nx: \"[B](b.md)\"\n---\n", 10).unwrap(), []);
+}
+
+#[test]
+fn links_in_a_toggle_title_are_links() {
+    let toggle = |title: &str| format!("<details>\n<summary>{title}</summary>\n\n</details>\n");
+    for (title, dest) in [
+        ("[B](b.md)", "b.md"),
+        ("see [B](b.md) &lt;now> & then", "b.md"),
+        ("[B](&lt;b c.md>)", "b c.md"),
+        ("- [B](b.md)", "b.md"),
+        ("    [B](b.md)", "b.md"),
+    ] {
+        for source in
+            [toggle(title), format!("> {}", toggle(title).replace('\n', "\n> ")), format!("- a\n\n  {}", toggle(title).replace('\n', "\n  "))]
+        {
+            let links = text_links(&source, 10).unwrap();
+            assert_eq!(links.iter().map(|l| (l.dest.as_str(), l.text.as_deref())).collect::<Vec<_>>(), [(dest, Some("B"))], "{source:?}");
+            assert_eq!(destinations(&source, 10).unwrap().iter().map(|d| (d.dest.as_str(), d.offered)).collect::<Vec<_>>(), [(dest, true)]);
+            let moved = rewrite_link_destinations(&source, 10, &mut |_| Some("d/e.md".to_string())).unwrap().unwrap();
+            assert_eq!(moved, source.replace(if dest == "b c.md" { "b c.md" } else { "b.md" }, "d/e.md"), "{source:?}");
+            let renamed = retitle_links(&source, 10, "A < B &amp; C", &mut |_| true).unwrap();
+            let renamed = renamed.text.unwrap();
+            assert_eq!(text_links(&renamed, 10).unwrap()[0].text.as_deref(), Some("A < B &amp; C"), "{renamed:?}");
+            // The title stays a title: the block is still a toggle.
+            let at = renamed.find("<details>").unwrap();
+            let summary = renamed[at..].lines().nth(1).unwrap();
+            assert!(
+                !summary.trim_start_matches([' ', '>']).trim_start_matches("<summary>").trim_end_matches("</summary>").contains('<'),
+                "{renamed:?}"
+            );
+        }
+    }
+    // A reference link in a title finds its definition further down.
+    let source = format!("{}\n[r]: b.md\n", toggle("[B][r]"));
+    assert_eq!(text_links(&source, 10).unwrap().iter().map(|l| l.dest.as_str()).collect::<Vec<_>>(), ["b.md"]);
 }

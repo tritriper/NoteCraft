@@ -261,3 +261,26 @@ fn rule_lines_later_in_a_page_are_not_taken_for_a_second_front_matter() {
     let kinds: Vec<BlockKind> = Document::parse("a\n\n---\nb\n---\n").blocks().iter().map(|b| b.kind).collect();
     assert_eq!(kinds, [BlockKind::Paragraph, BlockKind::Divider, BlockKind::Heading]);
 }
+
+#[test]
+fn a_tab_after_the_space_of_a_quote_mark_is_content() {
+    let code = "> ```\n> \tx\n> ```";
+    let c = read_container(code).unwrap();
+    assert_eq!(c.inner.trim_end(), "```\n\tx\n```");
+    assert_eq!(write_container(&c.wrap, &c.inner, Some(code)).unwrap(), code);
+    // Written into a quote without a space after its marks.
+    assert_eq!(write_container(&Wrap::Quote, "```\n\tx\n  y\n```\n", Some(">```\n>x\n>y\n>```")).unwrap(), ">```\n> \tx\n>   y\n>```");
+    // Where the tab would be another number of columns, the quote stays as written.
+    assert_eq!(read_container("> \ttext"), None);
+}
+
+#[test]
+fn a_word_is_not_an_emoji() {
+    for source in ["> [!WARNING] Внимание\n> x", "> [!NOTE] 注意\n> x", "> [!NOTE] «»\n> x"] {
+        assert_eq!(read_container(source).unwrap().wrap, Wrap::Quote, "{source:?}");
+    }
+    for icon in ["💡", "⚠️", "1️⃣", "🏴\u{E0067}\u{E007F}", "👩‍🚀", "©"] {
+        let c = read_container(&format!("> [!NOTE] {icon}\n> x")).unwrap();
+        assert_eq!(c.wrap, Wrap::Callout { kind: CalloutKind::Note, icon: Some(icon.to_string()) }, "{icon:?}");
+    }
+}
