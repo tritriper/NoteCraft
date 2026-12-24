@@ -319,16 +319,13 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-V2-03", mode: "all", lot: "L5", summary: "Desktop app connected to a server workspace (V2)", commands: &[] },
 ];
 
-/// Rows whose commands exist but whose story has not landed: they never count as covered, and the
-/// generated checklist prints the reason. F-BL-05/08/09 name `block.insert`, which makes paragraphs,
-/// headings (US-L1-03), lists and to-dos (US-L1-04) only.
+/// Rows whose commands exist but whose story has not landed, or landed without part of what the row
+/// says: they never count as covered, and the generated checklist prints the reason.
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-DB-03", "rows are L2"),
     ("F-GT-03", "watcher, rescan on focus and open-page reload are US-L1-13"),
     ("F-GT-06", "the rebuildable cache is US-L2-14"),
-    ("F-BL-05", "block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story"),
-    ("F-BL-08", "block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story"),
-    ("F-BL-09", "block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story"),
+    ("F-BL-07", "a code block takes a language, but it is shown as plain text: there is no highlighter yet"),
 ];
 
 /// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.

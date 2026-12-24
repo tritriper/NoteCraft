@@ -236,6 +236,14 @@ pub(crate) fn link_field_id() -> Id {
     Id::unique("nc-link-field")
 }
 
+/// A control of a block: a to-do's box, a toggle's triangle, the button over a callout or code.
+#[derive(Debug, Clone, Copy)]
+enum Control {
+    Tick,
+    Switch,
+    Menu,
+}
+
 /// What the pointer did in a block.
 enum Pointer {
     /// A click, `shift` extending the selection; no cursor: the block's end.
@@ -777,31 +785,16 @@ impl NotecraftApp {
         }
         match input {
             Input::Text(text) => {
-                if !text.is_empty() && (!virtual_line || self.start_paragraph()) && self.run_command("text.insert", &json!({ "text": text })).is_ok()
+                if !text.is_empty()
+                    && (!virtual_line || self.start_paragraph())
+                    && self.run_command("text.insert", &json!({ "text": text })).is_ok()
+                    && self.caret().and_then(|c| self.kind_at(c.0)) != Some(BlockType::Code)
                 {
-                    if self.caret().and_then(|c| self.kind_at(c.0)) != Some(BlockType::Code) {
-                        self.picker_trigger(&text);
-                    }
+                    self.picker_trigger(&text);
                 }
             }
             Input::Key(Key::Escape, _) => return false,
-            Input::Key(Key::Enter, mods) => {
-                if mods.command && !mods.alt {
-                    match self.kind_at(n) {
-                        Some(BlockType::Code) => self.leave_code(n),
-                        Some(BlockType::Toggle) => {
-                            self.set_open(n, None);
-                        }
-                        _ => self.toggle_todo(n),
-                    }
-                } else if mods.is_none() || (mods.shift_only() && self.kind_at(n) == Some(BlockType::Code)) {
-                    if virtual_line {
-                        self.start_paragraph();
-                    } else {
-                        let _ = self.run_command("text.splitBlock", &json!({}));
-                    }
-                }
-            }
+            Input::Key(Key::Enter, mods) => self.enter_key(n, mods, virtual_line),
             Input::Key(key @ (Key::Backspace | Key::Delete), mods) => {
                 if virtual_line {
                     if key == Key::Backspace {
@@ -819,20 +812,11 @@ impl NotecraftApp {
                     let _ = self.run_command("text.delete", &json!({ "direction": direction, "unit": unit }));
                 }
             }
-            Input::Key(Key::Tab, mods) => match self.kind_at(n) {
-                // In code Tab is a character; Shift+Tab leaves the text, as Escape does.
-                Some(BlockType::Code) if mods.shift => return false,
-                Some(BlockType::Code) => {
-                    let _ = self.run_command("text.insert", &json!({ "text": "\t" }));
+            Input::Key(Key::Tab, mods) => {
+                if !self.tab_key(n, mods.shift) {
+                    return false;
                 }
-                kind => {
-                    // A list item keeps what the command said.
-                    let item = self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(Block::is_item);
-                    if (kind.is_none() || !self.nest(n, !mods.shift)) && !item {
-                        self.status = tr(if mods.shift { "Already at the top level." } else { "Nothing to indent under." }).to_owned();
-                    }
-                }
-            },
+            }
             Input::Heading(level) => self.turn_into_heading(n, level),
             Input::Mark(mark) => {
                 if virtual_line || self.caret().is_none_or(|c| c.1 == c.2) {
@@ -890,6 +874,46 @@ impl NotecraftApp {
             && self.editor.focused.is_some_and(|f| f < count)
         {
             self.editor.focused = Some(at);
+        }
+        true
+    }
+
+    /// Enter in block `n`: splits it (in code, a new line). With `Mod` it ticks a to-do, opens or
+    /// closes a toggle, or leaves a code block.
+    fn enter_key(&mut self, n: usize, mods: Modifiers, virtual_line: bool) {
+        let code = self.kind_at(n) == Some(BlockType::Code);
+        if mods.command && !mods.alt {
+            match self.kind_at(n) {
+                Some(BlockType::Code) => self.leave_code(n),
+                Some(BlockType::Toggle) => {
+                    self.set_open(n, None);
+                }
+                _ => self.toggle_todo(n),
+            }
+        } else if mods.is_none() || (mods.shift_only() && code) {
+            if virtual_line {
+                self.start_paragraph();
+            } else {
+                let _ = self.run_command("text.splitBlock", &json!({}));
+            }
+        }
+    }
+
+    /// Tab or Shift+Tab in block `n`; `false` leaves the text.
+    fn tab_key(&mut self, n: usize, shift: bool) -> bool {
+        match self.kind_at(n) {
+            // In code Tab is a character; Shift+Tab leaves the text, as Escape does.
+            Some(BlockType::Code) if shift => return false,
+            Some(BlockType::Code) => {
+                let _ = self.run_command("text.insert", &json!({ "text": "\t" }));
+            }
+            kind => {
+                // A list item keeps what the command said.
+                let item = self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(Block::is_item);
+                if (kind.is_none() || !self.nest(n, !shift)) && !item {
+                    self.status = tr(if shift { "Already at the top level." } else { "Nothing to indent under." }).to_owned();
+                }
+            }
         }
         true
     }
@@ -1177,10 +1201,8 @@ impl NotecraftApp {
         }) {
             self.editor.link = None;
         }
-        let mut ticked: Option<usize> = None;
+        let mut used: Option<(usize, Control)> = None;
         let mut acts: Vec<LinkAct> = Vec::new();
-        let mut switched: Option<usize> = None;
-        let mut menu_of: Option<usize> = None;
         for n in 0..blocks.len() + extra {
             if self.hidden(n) {
                 continue;
@@ -1267,16 +1289,12 @@ impl NotecraftApp {
                 && (b.is_item() || b.kind == BlockType::Toggle)
                 && self.mark(ui, id, rect, b, editable)
             {
-                if b.kind == BlockType::Toggle {
-                    switched = Some(n);
-                } else {
-                    ticked = Some(n);
-                }
+                used = Some((n, if b.kind == BlockType::Toggle { Control::Switch } else { Control::Tick }));
             }
             if let Some(title) = title
                 && self.header_button(ui, id, rect, (&title, block.and_then(|b| b.icon.as_deref())), editable)
             {
-                menu_of = Some(n);
+                used = Some((n, Control::Menu));
             }
             if let Some((b, galley)) = text.zip(drawn) {
                 self.link_widgets(ui, n, id, &b.text, (&galley, origin, rect), &mut acts);
@@ -1296,30 +1314,8 @@ impl NotecraftApp {
             }
             ui.ctx().request_repaint();
         }
-        if let Some(n) = switched {
-            // The focus goes to the title, which stays on screen.
-            self.editor.focused = Some(n);
-            if self.caret().is_none_or(|c| c.0 != n) {
-                self.select_end(n);
-            }
-            self.set_open(n, None);
-            ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
-            ui.ctx().request_repaint();
-        } else if let Some(n) = menu_of {
-            self.editor.focused = Some(n);
-            if self.caret().is_none_or(|c| c.0 != n) {
-                self.select_end(n);
-            }
-            self.open_block_menu(n);
-            ui.ctx().request_repaint();
-        } else if let Some(n) = ticked {
-            self.editor.focused = Some(n);
-            if self.caret().is_none_or(|c| c.0 != n) {
-                self.select_end(n);
-            }
-            self.toggle_todo(n);
-            ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
-            ui.ctx().request_repaint();
+        if let Some((n, control)) = used {
+            self.use_control(ui, &page, n, control);
         } else if let Some((n, what)) = pointed {
             self.editor.close_panels();
             self.editor.focused = Some(n);
@@ -1346,6 +1342,29 @@ impl NotecraftApp {
             ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
             ui.ctx().request_repaint();
         }
+    }
+
+    /// A click on a control of block `n`: the caret goes to the block, then the control acts. The
+    /// focus goes to the text, which stays on screen.
+    fn use_control(&mut self, ui: &mut Ui, page: &str, n: usize, control: Control) {
+        self.editor.focused = Some(n);
+        if self.caret().is_none_or(|c| c.0 != n) {
+            self.select_end(n);
+        }
+        match control {
+            Control::Tick => self.toggle_todo(n),
+            Control::Switch => {
+                self.set_open(n, None);
+            }
+            // The menu takes the focus itself.
+            Control::Menu => {
+                self.open_block_menu(n);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
+        ui.memory_mut(|mem| mem.request_focus(block_widget(page, n)));
+        ui.ctx().request_repaint();
     }
 
     /// Role, name, text and whether the block can be edited (rule 21); raw blocks say why not.
