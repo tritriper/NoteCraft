@@ -17,7 +17,6 @@ use super::page::{
     stage_rewrites, unreadable, unsupported_order,
 };
 use crate::ctx::Ctx;
-use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::linkpath::{self, Dest, Named, Resolver, token_of};
@@ -26,6 +25,7 @@ use crate::pages::{Adopted, Page, ROOT, Tree, case_folded, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
+use notecraft_model::emoji;
 
 /// The most pages one `page.list` returns.
 const LIST_MAX_ITEMS: usize = 100_000;

@@ -211,6 +211,7 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
         "section.replace" => vec![json!({ "page": C, "heading": "Notes", "markdown": "x" })],
         // They act on the selection, made before the file became conflicted.
         "text.delete" => vec![json!({ "direction": "backward" })],
+        "text.indentLines" | "text.outdentLines" => vec![json!({})],
         "text.insert" => vec![json!({ "text": "x" })],
         "text.splitBlock" => vec![json!({})],
         "text.toggleMark" => vec![json!({ "mark": "bold" })],

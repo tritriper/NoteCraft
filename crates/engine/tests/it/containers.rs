@@ -188,7 +188,7 @@ fn the_written_forms_are_those_of_the_file_format() {
     }
     assert_eq!(
         w.body(),
-        "> a **quoted** line\n\n> [!WARNING] 🔥\n> careful\n\n```rust\nfn a() {\n\n    b();\n}\n```\n\n---\n\n<details>\n<summary>More & &lt;more></summary>\n\n</details>\n"
+        "> a **quoted** line\n\n> [!WARNING]\n> 🔥 careful\n\n```rust\nfn a() {\n\n    b();\n}\n```\n\n---\n\n<details>\n<summary>More & &lt;more></summary>\n\n</details>\n"
     );
 }
 
@@ -241,11 +241,6 @@ fn at_l1_05_c_changing_a_callout_kind_changes_the_marker() {
         assert_eq!(w.body(), format!("> [!{marker}]\n> a\n> \n>b\n\nx\n"));
         assert_eq!(w.blocks()[0]["kind"], kind);
     }
-    w.ok("block.setProps", json!({ "block": callout, "props": { "icon": "🎬" } }));
-    assert_eq!(w.body(), "> [!NOTE] 🎬\n> a\n> \n>b\n\nx\n");
-    assert_eq!(w.blocks()[0]["icon"], "🎬");
-    w.ok("block.setProps", json!({ "block": callout, "props": { "icon": "" } }));
-    assert_eq!(w.body(), "> [!NOTE]\n> a\n> \n>b\n\nx\n");
     for props in [json!({ "kind": "danger" }), json!({ "icon": "ab" }), json!({ "icon": "🎬🎬" }), json!({ "language": "c" })] {
         assert_eq!(w.err("block.setProps", json!({ "block": callout, "props": props })).code.as_str(), "invalid_params");
     }
@@ -935,4 +930,130 @@ fn tab_in_code_inside_a_quote_types_a_tab() {
     // Tab-indented code in a hand-written quote is code.
     let mut w = W::new("> ```go\n> func a() {\n> \tb()\n> }\n> ```\n");
     assert_eq!(w.shape(), ["quote:0:", "code:1:func a() {\n\tb()\n}"]);
+}
+
+#[test]
+fn at_l1_05_c_the_emoji_of_a_callout_starts_its_first_paragraph() {
+    for eol in ["\n", "\r\n"] {
+        let mut w = W::new(&"> [!NOTE]\n> a\n\ntail\n".replace('\n', eol));
+        let callout = w.id(0);
+        for (icon, written, text) in [("🎬", "> 🎬 a", "🎬 a"), ("🔥", "> 🔥 a", "🔥 a"), ("", "> a", "a")] {
+            w.ok("block.setProps", json!({ "block": callout, "props": { "icon": icon } }));
+            assert_eq!(w.body(), format!("> [!NOTE]\n{written}\n\ntail\n").replace('\n', eol));
+            assert_eq!(w.blocks()[0]["markdown"], text);
+            assert_eq!(w.blocks()[0]["icon"].as_str().unwrap_or(""), icon);
+        }
+    }
+    // Under a callout that starts with a list the emoji has a paragraph of its own.
+    let mut w = W::new("> [!TIP]\n> - x\n");
+    let callout = w.id(0);
+    w.ok("block.setProps", json!({ "block": callout, "props": { "icon": "🎬" } }));
+    assert_eq!(w.body(), "> [!TIP]\n> 🎬 \n>\n> - x\n");
+    assert_eq!(w.blocks()[0]["icon"], "🎬");
+    // An emoji that no space follows, or a sign, is text.
+    for body in ["> [!NOTE]\n> 🎬x\n", "> [!NOTE]\n> © a\n"] {
+        assert_eq!(W::new(body).blocks()[0].get("icon"), None, "{body:?}");
+    }
+}
+
+#[test]
+fn an_emoji_on_the_mark_line_is_read_and_moves_at_the_next_change_of_the_callout() {
+    let body = "> [!NOTE] 🎬\n> a\n> b\n\ntail\n";
+    let mut w = W::new(body);
+    assert_eq!(w.blocks()[0]["type"], "callout");
+    assert_eq!(w.blocks()[0]["icon"], "🎬");
+    assert_eq!(w.blocks()[0]["markdown"], "🎬 a\nb");
+    let tail = w.id(1);
+    w.ok("block.setText", json!({ "block": tail, "markdown": "end" }));
+    assert_eq!(w.body(), body.replace("tail", "end"), "another block's change leaves it");
+    let callout = w.id(0);
+    w.ok("block.setProps", json!({ "block": callout, "props": { "kind": "tip" } }));
+    assert_eq!(w.body(), "> [!TIP]\n> 🎬 a\n> b\n\nend\n");
+    // Without a text, and before a list.
+    for (body, text) in [("> [!NOTE] 🎬\n", "🎬 "), ("> [!NOTE] 🎬\n> - x\n", "🎬 ")] {
+        let mut w = W::new(body);
+        assert_eq!(w.blocks()[0]["markdown"], text, "{body:?}");
+        let callout = w.id(0);
+        w.ok("block.setProps", json!({ "block": callout, "props": { "kind": "tip" } }));
+        assert!(w.body().starts_with("> [!TIP]\n> 🎬 "), "{:?}", w.body());
+        assert_eq!(w.blocks()[0]["icon"], "🎬");
+    }
+    // Words on the mark line make a quote, and none of them is lost.
+    let mut w = W::new("> [!NOTE] Careful now\n> a\n\ntail\n");
+    assert_eq!(w.blocks()[0]["type"], "quote");
+    assert_eq!(w.blocks()[0]["markdown"], "[!NOTE] Careful now\na");
+    let quote = w.id(0);
+    w.ok("block.setText", json!({ "block": quote, "markdown": "[!NOTE] Careful now\nb" }));
+    assert!(w.body().contains("Careful now"), "{:?}", w.body());
+}
+
+#[test]
+fn at_l1_05_f_enter_in_an_empty_last_paragraph_moves_it_out_of_its_container() {
+    let holders = ["> q\n>\n> &nbsp;\n", "> [!TIP]\n> q\n>\n> &nbsp;\n", "<details>\n<summary>q</summary>\n\n&nbsp;\n\n</details>\n"];
+    for body in holders {
+        for eol in ["\n", "\r\n"] {
+            let body = format!("{body}\nafter\n").replace('\n', eol);
+            let mut w = W::new(&body);
+            w.caret(1, 0);
+            w.enter();
+            let shape = w.shape();
+            assert_eq!(&shape[1..], ["paragraph:0:", "paragraph:0:after"], "{body:?}");
+            w.typed("!");
+            assert_eq!(w.shape()[1], "paragraph:0:!", "the caret went with it");
+            w.undo();
+            w.undo();
+            assert_eq!(w.body(), body);
+        }
+    }
+    // One level at a time, as in lists; and only the last one.
+    let mut w = W::new("> q\n>\n> > r\n> >\n> > &nbsp;\n");
+    w.caret(2, 0);
+    w.enter();
+    assert_eq!(w.shape(), ["quote:0:q", "quote:1:r", "paragraph:1:"]);
+    w.enter();
+    assert_eq!(w.shape(), ["quote:0:q", "quote:1:r", "paragraph:0:"]);
+    let mut w = W::new("- a\n\n  > q\n  >\n  > &nbsp;\n");
+    w.caret(2, 0);
+    w.enter();
+    assert_eq!(w.shape(), ["bulleted:0:a", "quote:1:q", "paragraph:1:"]);
+    let mut w = W::new("> q\n>\n> &nbsp;\n>\n> z\n");
+    w.caret(1, 0);
+    w.enter();
+    assert_eq!(w.shape(), ["quote:0:q", "paragraph:1:", "paragraph:1:", "paragraph:1:z"]);
+}
+
+#[test]
+fn lines_of_code_are_indented_with_the_indentation_the_block_uses() {
+    for (code, from, to, indented) in [
+        // None yet: four spaces.
+        ("ab\ncd", 3, 3, "ab\n    cd"),
+        // The smallest there is.
+        ("a\n  b\n      c", 0, 0, "  a\n  b\n      c"),
+        ("a\n\tb", 0, 0, "\ta\n\tb"),
+        // The selected lines, the empty one left empty; a selection ending at a line start leaves it.
+        ("ab\n\ncd\nef", 1, 5, "    ab\n\n    cd\nef"),
+        ("ab\ncd", 0, 3, "    ab\ncd"),
+    ] {
+        let mut w = W::new(&format!("> ```\n> {}\n> ```\n\ntail\n", code.replace('\n', "\n> ")));
+        let block = w.id(1);
+        w.ok("select.set", json!({ "block": block, "from": from, "to": to }));
+        w.ok("text.indentLines", json!({}));
+        assert_eq!(w.blocks()[1]["markdown"], indented, "{code:?}");
+        assert!(w.body().ends_with("\n\ntail\n"));
+        w.ok("text.outdentLines", json!({}));
+        assert_eq!(w.blocks()[1]["markdown"], code, "{code:?}: and back");
+    }
+    // The caret stays with its character.
+    let mut w = W::new("```\nab\n```\n");
+    w.caret(0, 1);
+    w.ok("text.indentLines", json!({}));
+    w.typed("!");
+    assert_eq!(w.blocks()[0]["markdown"], "    a!b");
+    // Nothing to take away writes nothing; only code has lines to indent.
+    let mut w = W::new("```\nab\n```\n\np\n");
+    w.caret(0, 0);
+    assert_eq!(w.ok("text.outdentLines", json!({}))["changed"], false);
+    assert_eq!(w.body(), "```\nab\n```\n\np\n");
+    w.caret(1, 0);
+    assert_eq!(w.err("text.indentLines", json!({})).code.as_str(), "disabled");
 }

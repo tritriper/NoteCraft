@@ -10,7 +10,7 @@ use notecraft_md::{
     BlockKind, Code, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, TextBlock, TextError, TextKind, Wrap, read_code, read_container,
     render_text, rewrite_list, same_reading, write_code, write_container,
 };
-use notecraft_model::Id;
+use notecraft_model::{Id, emoji};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::ops::Range;
@@ -278,6 +278,14 @@ fn block_kind(content: &Content) -> BlockKind {
         Content::Divider => BlockKind::Divider,
         Content::Raw(text) => Document::parse_fragment(text).kind(0).unwrap_or(BlockKind::Other),
     }
+}
+
+/// The emoji that starts `text`, followed by a space, and what follows: a callout's emoji
+/// (file-format §4.5).
+pub(super) fn opening_emoji(text: &str) -> Option<(&str, &str)> {
+    let end = text.find(' ').unwrap_or(text.len());
+    let (head, rest) = (text.get(..end)?, text.get(end..)?);
+    emoji::is_single_emoji(head).then(|| (head, rest.strip_prefix(' ').unwrap_or(rest)))
 }
 
 /// How blocks are written.

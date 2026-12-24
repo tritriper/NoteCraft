@@ -12,13 +12,13 @@ use serde_json::{Map, Value, json};
 use super::tree::OPS_MAX;
 use crate::conflicts;
 use crate::ctx::Ctx;
-use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
 use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, case_folded, conflict_ids, identify, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
+use notecraft_model::emoji;
 
 /// A title, in characters (file-format §10).
 const TITLE_MAX: usize = 1_000;

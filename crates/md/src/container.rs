@@ -3,7 +3,9 @@
 //! holds verbatim text. Writing goes over the old source when there is one, so that only the lines
 //! that changed change. Whatever the model cannot hold exactly is not read (it stays a raw block).
 
-use crate::TextError;
+use notecraft_model::emoji::is_single_emoji;
+
+use crate::{BlockKind, Document, TextError};
 
 /// The five callout kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,9 +45,9 @@ impl CalloutKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wrap {
     Quote,
+    /// Its emoji, when it has one, starts its first paragraph (file-format §4.5).
     Callout {
         kind: CalloutKind,
-        icon: Option<String>,
     },
     /// The title is one line of inline Markdown.
     Toggle {
@@ -166,7 +168,8 @@ fn unquote(line: &str) -> Option<&str> {
     }
 }
 
-/// A line that is the first line of a callout: the kind and the icon.
+/// A line that is the first line of a callout: the kind, and the emoji of a callout written with it
+/// on that line (read, and moved to the first paragraph at the callout's next change).
 fn callout_mark(line: &str) -> Option<(CalloutKind, Option<&str>)> {
     let line = line.trim_end_matches([' ', '\t']);
     let inner = line.strip_prefix("[!")?;
@@ -177,25 +180,7 @@ fn callout_mark(line: &str) -> Option<(CalloutKind, Option<&str>)> {
         return Some((kind, None));
     }
     let icon = rest.strip_prefix(' ')?.trim_start_matches(' ');
-    is_icon(icon).then_some((kind, Some(icon)))
-}
-
-/// Whether `c` is a symbol an emoji is made of.
-fn pictured(c: char) -> bool {
-    matches!(c, '\u{A9}' | '\u{AE}' | '\u{203C}' | '\u{2049}' | '\u{2100}'..='\u{2BFF}' | '\u{3030}' | '\u{303D}' | '\u{3297}' | '\u{3299}' | '\u{1F000}'..='\u{1FAFF}')
-}
-
-/// Whether `s` can stand after the kind of a callout: one short emoji. Words in any script are
-/// text.
-fn is_icon(s: &str) -> bool {
-    // Keycaps start with a digit, `#` or `*` and end in the enclosing mark.
-    let keycap = s.ends_with('\u{20E3}');
-    let part = |c: char| {
-        pictured(c)
-            || matches!(c, '\u{200D}' | '\u{FE0F}' | '\u{20E3}' | '\u{E0020}'..='\u{E007F}')
-            || (keycap && (c.is_ascii_digit() || matches!(c, '#' | '*')))
-    };
-    s.chars().count() <= 16 && (keycap || s.chars().any(pictured)) && s.chars().all(part)
+    is_single_emoji(icon).then_some((kind, Some(icon)))
 }
 
 /// Whether a quote's first line would be taken for a callout mark, any backslashes before it
@@ -215,8 +200,10 @@ fn read_quote(src: &str) -> Option<Container> {
         .collect::<Option<_>>()?;
     let first = texts.first()?.0;
     let mut wrap = Wrap::Quote;
-    if let Some((kind, icon)) = callout_mark(first) {
-        wrap = Wrap::Callout { kind, icon: icon.map(str::to_string) };
+    let mut moved = None;
+    if let Some((kind, emoji)) = callout_mark(first) {
+        wrap = Wrap::Callout { kind };
+        moved = emoji;
         texts.remove(0);
     } else if let Some(t) = first.strip_prefix('\\').filter(|t| marks_like(t))
         && let Some(line) = texts.first_mut()
@@ -235,7 +222,26 @@ fn read_quote(src: &str) -> Option<Container> {
             return None;
         }
     }
+    if let Some(emoji) = moved {
+        inner = opened_with(emoji, inner, eol_of(src));
+    }
     Some(Container { wrap, inner })
+}
+
+/// `inner` with `emoji` at the start of its first paragraph, a paragraph of its own where it starts
+/// with something else.
+fn opened_with(emoji: &str, mut inner: String, eol: &str) -> String {
+    let doc = Document::parse_fragment(&inner);
+    let first = doc.blocks().first().filter(|b| b.kind == BlockKind::Paragraph);
+    let Some(span) = first.map(|b| b.span.clone()) else {
+        let gap = if inner.is_empty() { "" } else { eol };
+        return format!("{emoji} {eol}{gap}{inner}");
+    };
+    let written = inner.get(span.clone()).unwrap_or("");
+    let at = span.start + written.len() - written.trim_start_matches([' ', '\t']).len();
+    let taken = if written.trim() == "&nbsp;" { "&nbsp;".len() } else { 0 };
+    inner.replace_range(at..at + taken, &format!("{emoji} "));
+    inner
 }
 
 fn write_quote(wrap: &Wrap, inner: &str, old: Option<&str>) -> String {
@@ -259,13 +265,12 @@ fn write_quote(wrap: &Wrap, inner: &str, old: Option<&str>) -> String {
     }
     let texts: Vec<&str> = outer.iter().filter_map(|l| unquote(split_end(l).0)).collect();
     let mut out: Vec<(String, &str)> = Vec::with_capacity(new.len() + 1);
-    if let Wrap::Callout { kind, icon } = wrap {
-        let icon = icon.as_deref().map(|i| format!(" {i}")).unwrap_or_default();
-        let plain = format!("> {}{icon}", kind.marker());
+    if let Wrap::Callout { kind } = wrap {
+        let plain = format!("> {}", kind.marker());
         let line = match mark.map(split_end) {
             Some((t, end)) => {
-                // The same kind and icon keep the line as it is written.
-                let same = unquote(t).and_then(callout_mark).is_some_and(|(k, i)| k == *kind && i == icon.strip_prefix(' '));
+                // The same kind, alone on its line, keeps the line as it is written.
+                let same = unquote(t).and_then(callout_mark) == Some((*kind, None));
                 (if same { t.to_string() } else { plain }, end)
             }
             None => (plain, eol),

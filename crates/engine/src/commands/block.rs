@@ -16,17 +16,17 @@ use notecraft_store::digest;
 use serde_json::{Map, Value, json};
 
 use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
-use super::page_blocks::{At, Content, DEPTH_MAX, Node, Open, contents, normalize};
+use super::page_blocks::{At, Content, DEPTH_MAX, Node, Open, contents, normalize, opening_emoji};
 use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
-use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
 use crate::pages::{Adopted, Page, Tree, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
+use notecraft_model::emoji;
 
 /// Markdown of one block, in bytes (commands.md §1.0: any string).
 const MARKDOWN_MAX: usize = 1 << 20;
@@ -405,9 +405,9 @@ fn blocks_json(open: &Open) -> Vec<Value> {
                     out
                 }
                 Content::Box { wrap: Wrap::Quote, text } => json!({ "block": id, "type": "quote", "markdown": text }),
-                Content::Box { wrap: Wrap::Callout { kind, icon }, text } => {
+                Content::Box { wrap: Wrap::Callout { kind }, text } => {
                     let mut out = json!({ "block": id, "type": "callout", "kind": kind.name(), "markdown": text });
-                    if let (Some(icon), Some(o)) = (icon, out.as_object_mut()) {
+                    if let (Some((icon, _)), Some(o)) = (opening_emoji(text), out.as_object_mut()) {
                         o.insert("icon".to_string(), json!(icon));
                     }
                     out
@@ -538,7 +538,7 @@ impl Type {
             Type::Text(kind) => Content::Text(TextBlock { kind, text }),
             Type::Item(kind) => Content::Item { kind, text },
             Type::Quote => boxed(Wrap::Quote, text),
-            Type::Callout => boxed(Wrap::Callout { kind: CalloutKind::Note, icon: None }, text),
+            Type::Callout => boxed(Wrap::Callout { kind: CalloutKind::Note }, text),
             Type::Toggle => boxed(Wrap::Toggle { title: text.clone() }, text),
             Type::Code => Content::Code(Code { language: String::new(), code: text }),
             Type::Divider => Content::Divider,
@@ -608,14 +608,19 @@ fn apply_props(content: &mut Content, props: &Map<String, Value>) -> Result<(), 
                 code.language = language.to_string();
             }
         }
-        Content::Box { wrap: Wrap::Callout { kind, icon }, .. } => {
+        Content::Box { wrap: Wrap::Callout { kind }, text: held } => {
             if let Some(name) = text("kind") {
                 *kind =
                     CalloutKind::from_name(name).ok_or_else(|| invalid("props.kind", "a callout is a note, tip, important, warning or caution"))?;
             }
             if let Some(wanted) = text("icon") {
-                *icon =
-                    if wanted.is_empty() { None } else { Some(emoji::as_icon(wanted).ok_or_else(|| invalid("props.icon", "an icon is one emoji"))?) };
+                let rest = opening_emoji(held).map_or(held.as_str(), |found| found.1);
+                *held = if wanted.is_empty() {
+                    rest.trim_start_matches('\n').to_string()
+                } else {
+                    let icon = emoji::as_icon(wanted).ok_or_else(|| invalid("props.icon", "an icon is one emoji"))?;
+                    format!("{icon} {rest}")
+                };
             }
         }
         _ => {}
@@ -1169,6 +1174,16 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
         return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
     }
     let depth = c.open.node(c.i).map_or(0, |n| n.depth);
+    // Enter in an empty last paragraph of a quote, callout or toggle: it goes after the container.
+    let holder = c.open.parent(c.i).filter(|p| c.open.node(*p).is_some_and(|n| matches!(n.content, Content::Box { .. })));
+    if let Some(holder) = holder.filter(|_| c.content.is_paragraph() && c.chars.is_empty())
+        && c.i + 1 == c.open.subtree_end(holder)
+    {
+        lift(&mut c.open, c.i);
+        set_selection(ctx, page, c.block, 0, 0);
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
+    }
     // Enter in an empty item: one level out; at the top of its list it becomes a paragraph.
     if c.content.is_item() && c.chars.is_empty() {
         if c.open.parent(c.i).and_then(|p| c.open.node(p)).is_some_and(|n| n.content.is_item()) {
@@ -1237,6 +1252,84 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     c.open.nodes.insert(at.min(c.open.nodes.len()), node);
     let rev = stage(ctx, &mut c.open, "text")?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
+}
+
+// ---- lines of code ----
+
+/// The indentation `code` already uses: a tab, else the smallest run of spaces, else 4 spaces.
+fn indent_unit(code: &str) -> String {
+    let lines = || code.split('\n').filter(|l| !l.trim().is_empty());
+    if lines().any(|l| l.starts_with('\t')) {
+        return "\t".to_string();
+    }
+    let spaces = lines().map(|l| l.len() - l.trim_start_matches(' ').len()).filter(|n| *n > 0).min();
+    " ".repeat(spaces.unwrap_or(4))
+}
+
+/// `code` with the lines of the characters `[from, to]` one level further in (`deeper`) or out, and
+/// where those two offsets are then. A selection that ends where a line starts leaves that line.
+fn reindented(code: &str, from: usize, to: usize, deeper: bool) -> (String, usize, usize) {
+    let unit = indent_unit(code);
+    let wide = if unit == "\t" { 4 } else { unit.len() };
+    let line_of = |at: usize| code.chars().take(at).filter(|c| *c == '\n').count();
+    let first = line_of(from);
+    let last = line_of(if to > from { to - 1 } else { to });
+    let mut out = String::with_capacity(code.len());
+    // Where each line starts, before and after.
+    let (mut start, mut now) = (0, 0);
+    let (mut new_from, mut new_to) = (from, to);
+    for (n, line) in code.split('\n').enumerate() {
+        if n > 0 {
+            out.push('\n');
+        }
+        let chosen = (first..=last).contains(&n);
+        let (added, taken) = if !chosen {
+            (0, 0)
+        } else if deeper {
+            (if line.is_empty() && first != last { 0 } else { unit.len() }, 0)
+        } else if line.starts_with('\t') {
+            (0, 1)
+        } else {
+            (0, (line.len() - line.trim_start_matches(' ').len()).min(wide))
+        };
+        if added > 0 {
+            out.push_str(&unit);
+        }
+        out.push_str(line.get(taken..).unwrap_or(""));
+        let len = line.chars().count();
+        for (old, new) in [(from, &mut new_from), (to, &mut new_to)] {
+            if (start..=start + len).contains(&old) {
+                *new = now + (old - start + added).saturating_sub(taken);
+            }
+        }
+        start += len + 1;
+        now += len + added - taken + 1;
+    }
+    (out, new_from, new_to)
+}
+
+fn indent_lines(ctx: &mut Ctx<'_>, command: &str, deeper: bool) -> CmdResult {
+    let mut c = caret(ctx, command)?;
+    if !matches!(c.content, Content::Code(_)) {
+        return Err(CmdError::disabled(command, "not_in_code"));
+    }
+    let code = collect(&c.chars);
+    let (new, from, to) = reindented(&code, c.from, c.to, deeper);
+    if new == code {
+        return unchanged(&c);
+    }
+    let page = c.open.page.id;
+    c.node()?.set_text(new);
+    set_selection(ctx, page, c.block, from, to);
+    Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
+}
+
+fn text_indent_lines(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    indent_lines(ctx, "text.indentLines", true)
+}
+
+fn text_outdent_lines(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
+    indent_lines(ctx, "text.outdentLines", false)
 }
 
 // ---- inline marks and links (US-L1-14) ----
@@ -1362,7 +1455,7 @@ fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     apply_inline(ctx, c, &defs, change)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 15] {
+pub(crate) fn specs() -> [CommandSpec; 17] {
     let spec = |id, label, location, shortcut, params, mutates, enabled, run| CommandSpec {
         id,
         label,
@@ -1387,6 +1480,8 @@ pub(crate) fn specs() -> [CommandSpec; 15] {
         spec("text.insert", "Insert text", "Edit › Insert text", None, &INSERT_TEXT_FIELDS, true, caret_enabled, text_insert),
         spec("text.delete", "Delete text", "Edit › Delete text", None, &DELETE_TEXT_FIELDS, true, caret_enabled, text_delete),
         spec("text.splitBlock", "Split block", "Edit › Split block", Some("Enter"), &[], true, caret_enabled, split_block),
+        spec("text.indentLines", "Indent lines of code", "Edit › Indent lines", Some("Tab"), &[], true, caret_enabled, text_indent_lines),
+        spec("text.outdentLines", "Outdent lines of code", "Edit › Outdent lines", Some("Shift+Tab"), &[], true, caret_enabled, text_outdent_lines),
         spec("text.toggleMark", "Toggle mark", "Format › Mark", None, &TOGGLE_MARK_FIELDS, true, caret_enabled, text_toggle_mark),
         spec("text.setLink", "Set link", "Format › Link", Some("Mod+K"), &SET_LINK_FIELDS, true, caret_enabled, text_set_link),
     ]

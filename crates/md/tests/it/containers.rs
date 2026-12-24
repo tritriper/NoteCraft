@@ -9,8 +9,8 @@ use notecraft_md::{
 fn wraps() -> Vec<Wrap> {
     vec![
         Wrap::Quote,
-        Wrap::Callout { kind: CalloutKind::Note, icon: None },
-        Wrap::Callout { kind: CalloutKind::Caution, icon: Some("💡".to_string()) },
+        Wrap::Callout { kind: CalloutKind::Note },
+        Wrap::Callout { kind: CalloutKind::Caution },
         Wrap::Toggle { title: "A <b> & &amp; *title*".to_string() },
     ]
 }
@@ -98,10 +98,10 @@ fn hand_written_marks_are_kept_when_another_line_changes() {
     // `>` without a space, a blank line of the quote written `> `, a marker in lower case.
     let old = ">[!note]\n>one\n> \n>   two";
     let c = read_container(old).unwrap();
-    assert_eq!(c.wrap, Wrap::Callout { kind: CalloutKind::Note, icon: None });
+    assert_eq!(c.wrap, Wrap::Callout { kind: CalloutKind::Note });
     let new = write_container(&c.wrap, &c.inner.replace("one", "1"), Some(old)).unwrap();
     assert_eq!(new, ">[!note]\n>1\n> \n>   two");
-    let warned = write_container(&Wrap::Callout { kind: CalloutKind::Warning, icon: None }, &c.inner, Some(old)).unwrap();
+    let warned = write_container(&Wrap::Callout { kind: CalloutKind::Warning }, &c.inner, Some(old)).unwrap();
     assert_eq!(warned, "> [!WARNING]\n>one\n> \n>   two");
     // A toggle whose title is unchanged keeps its spelling.
     let toggle = "<details>\n<summary>a > b & c</summary>\n\nx\n\n</details>";
@@ -275,12 +275,17 @@ fn a_tab_after_the_space_of_a_quote_mark_is_content() {
 }
 
 #[test]
-fn a_word_is_not_an_emoji() {
-    for source in ["> [!WARNING] Внимание\n> x", "> [!NOTE] 注意\n> x", "> [!NOTE] «»\n> x"] {
-        assert_eq!(read_container(source).unwrap().wrap, Wrap::Quote, "{source:?}");
+fn only_an_emoji_on_the_mark_line_makes_a_callout_and_it_opens_the_first_paragraph() {
+    for source in ["> [!WARNING] Внимание\n> x", "> [!NOTE] 注意\n> x", "> [!NOTE] «»\n> x", "> [!NOTE] ©\n> x", "> [!NOTE] 🎬 x\n> y"]
+    {
+        let c = read_container(source).unwrap();
+        assert_eq!((c.wrap, c.inner.lines().count()), (Wrap::Quote, 2), "{source:?}");
     }
-    for icon in ["💡", "⚠️", "1️⃣", "🏴\u{E0067}\u{E007F}", "👩‍🚀", "©"] {
-        let c = read_container(&format!("> [!NOTE] {icon}\n> x")).unwrap();
-        assert_eq!(c.wrap, Wrap::Callout { kind: CalloutKind::Note, icon: Some(icon.to_string()) }, "{icon:?}");
+    for icon in ["💡", "⚠️", "1️⃣", "👩‍🚀"] {
+        for (rest, inner) in [("\n> x", format!("{icon} x")), ("", format!("{icon} ")), ("\n> - a", format!("{icon} \n\n- a"))] {
+            let c = read_container(&format!("> [!NOTE] {icon}{rest}")).unwrap();
+            assert_eq!(c.wrap, Wrap::Callout { kind: CalloutKind::Note }, "{icon:?}");
+            assert_eq!(c.inner.trim_end_matches('\n'), inner, "{icon:?} {rest:?}");
+        }
     }
 }
