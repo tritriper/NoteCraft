@@ -144,7 +144,7 @@ fn unescape_hash(text: String) -> String {
     }
 }
 
-fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
+pub(crate) fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
     match kind {
         BlockKind::Paragraph => {
             // The first line's indentation is in the block's source, not in its text.
@@ -275,7 +275,7 @@ fn escape_line(line: &str) -> Option<String> {
 }
 
 /// The inverse of `escape_line` for one line: only an escape that was needed is removed.
-fn unescape_line(line: &str, i: usize) -> String {
+pub(crate) fn unescape_line(line: &str, i: usize) -> String {
     let lead = unref_lead(line);
     if lead != line {
         return lead;
@@ -310,7 +310,7 @@ fn escape_lines(text: &str) -> Option<String> {
     Some(out.join("\n"))
 }
 
-fn has_blank_line(text: &str) -> bool {
+pub(crate) fn has_blank_line(text: &str) -> bool {
     text.contains('\n') && text.split('\n').any(|l| l.trim().is_empty())
 }
 

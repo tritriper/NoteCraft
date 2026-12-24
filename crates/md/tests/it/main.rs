@@ -4,6 +4,7 @@
 
 mod headings;
 mod links;
+mod lists;
 mod reader;
 mod roundtrip;
 mod text;

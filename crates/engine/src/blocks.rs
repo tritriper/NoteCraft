@@ -6,6 +6,8 @@ use notecraft_model::Id;
 
 /// The most page versions whose block ids are remembered.
 const TABLE_MAX: usize = 512;
+/// The most block ids remembered in all (16 bytes each), so large pages keep fewer versions.
+const TABLE_IDS_MAX: usize = 1 << 20;
 
 /// Block ids by page version. A page version is a file path and the digest of its bytes, so the
 /// ids come back when undo gives a version back, and are new when the bytes are new (a change made
@@ -25,8 +27,10 @@ impl BlockTable {
             self.entries.remove(at);
         }
         self.entries.push((path.to_string(), digest.to_string(), ids));
-        if self.entries.len() > TABLE_MAX {
-            self.entries.remove(0);
+        // The newest version is always kept.
+        let mut total: usize = self.entries.iter().map(|e| e.2.len()).sum();
+        while self.entries.len() > 1 && (self.entries.len() > TABLE_MAX || total > TABLE_IDS_MAX) {
+            total -= self.entries.remove(0).2.len();
         }
     }
 }
@@ -187,5 +191,19 @@ mod tests {
         }
         assert!(t.get("p", "0").is_none());
         assert!(t.get("p", &(TABLE_MAX + 4).to_string()).is_some());
+    }
+
+    #[test]
+    fn table_is_bounded_by_the_ids_it_holds_and_keeps_the_newest_version() {
+        let mut t = BlockTable::default();
+        let id = Id::from_bytes([1; 16]);
+        for i in 0..20 {
+            t.put("p", &i.to_string(), vec![id; TABLE_IDS_MAX / 4]);
+        }
+        assert!(t.get("p", "0").is_none());
+        assert!(t.get("p", "19").is_some() && t.get("p", "18").is_some());
+        // One page larger than the cap is still remembered: its blocks must keep their ids.
+        t.put("p", "huge", vec![id; TABLE_IDS_MAX + 1]);
+        assert!(t.get("p", "huge").is_some() && t.get("p", "19").is_none());
     }
 }

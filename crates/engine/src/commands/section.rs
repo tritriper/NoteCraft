@@ -10,7 +10,7 @@ use std::ops::Range;
 use notecraft_md::{Heading, headings, marks};
 use serde_json::{Map, Value, json};
 
-use super::block::{Open, final_text, open_param};
+use super::block::{final_text, open_param};
 use super::page::{invalid, rev_of};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -248,13 +248,8 @@ fn keeps(new: &[Heading], old: &[Heading], own: usize, replaced: Option<usize>, 
     own_ok && head_ok && rest_ok
 }
 
-/// How many blocks of the page as read start inside `range` of the file text.
-fn blocks_in(open: &Open, range: &Range<usize>) -> usize {
-    open.doc.blocks().iter().filter(|b| range.contains(&b.span.start)).count()
-}
-
 fn replace(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let mut open = open_param(ctx, p, true)?;
+    let open = open_param(ctx, p, true)?;
     let list = sections(&open.text);
     let create = p.get("createIfMissing").and_then(Value::as_bool) == Some(true);
     let i = find(&list, p, "heading").map_err(|e| {
@@ -269,12 +264,11 @@ fn replace(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     })?;
     let markdown = p.get("markdown").and_then(Value::as_str).unwrap_or("");
     let (new, range) = splice(&open.text, &list, i, markdown)?;
-    let replaced = blocks_in(&open, &range);
+    let replaced = open.count_in(&range);
     let rev = if new == open.text {
         rev_of(new.as_bytes())
     } else {
-        open.text_after = Some(new);
-        let new = final_text(ctx, &open)?;
+        let new = final_text(ctx, &open, new)?;
         ctx.write(&open.page.path, new.as_bytes());
         rev_of(new.as_bytes())
     };

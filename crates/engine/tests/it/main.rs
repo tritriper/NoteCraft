@@ -10,6 +10,7 @@ mod failures;
 mod gate_2_1;
 mod gate_2_3;
 mod hostile;
+mod lists;
 mod lock;
 mod merge3;
 mod order_keys;
