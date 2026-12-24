@@ -21,6 +21,7 @@ use std::sync::Arc;
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
 use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
+use crate::slash::Slash;
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
 /// What a block of the open page is.
@@ -62,7 +63,7 @@ pub(crate) struct Block {
 }
 
 impl Block {
-    fn is_item(&self) -> bool {
+    pub(crate) fn is_item(&self) -> bool {
         matches!(self.kind, BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_))
     }
 
@@ -162,6 +163,8 @@ pub(crate) struct EditorState {
     pub(crate) hidden: Vec<bool>,
     /// The menu of a callout or code block.
     pub(crate) block_menu: Option<BlockMenu>,
+    /// The slash insertion menu.
+    pub(crate) slash: Option<Slash>,
 }
 
 impl EditorState {
@@ -173,7 +176,7 @@ impl EditorState {
     /// Closes what is open under a block.
     pub(crate) fn close_panels(&mut self) {
         (self.link, self.menu, self.picker, self.ask) = (None, None, None, None);
-        self.block_menu = None;
+        (self.block_menu, self.slash) = (None, None);
     }
 }
 
@@ -627,7 +630,7 @@ impl NotecraftApp {
     }
 
     /// Whether an empty line follows the last block, to start a paragraph on.
-    fn new_line(&self) -> bool {
+    pub(crate) fn new_line(&self) -> bool {
         let ends = |l: &Block| matches!(l.kind, BlockType::Raw | BlockType::Divider | BlockType::Code);
         self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(ends))
     }
@@ -717,7 +720,7 @@ impl NotecraftApp {
     }
 
     /// Appends an empty paragraph (the empty line becomes a block) and puts the caret in it.
-    fn start_paragraph(&mut self) -> bool {
+    pub(crate) fn start_paragraph(&mut self) -> bool {
         let Some((page, _)) = self.blocks() else { return false };
         let params = json!({ "page": page, "type": "paragraph" });
         let Ok(made) = self.run_command("block.insert", &params) else { return false };
@@ -782,6 +785,13 @@ impl NotecraftApp {
         // must not also indent.
         let tab = known.is_some() && self.tab_stays(n);
         for input in take_input(ui, tab) {
+            if let Input::Key(key, mods) = input
+                && self.slash_key(key, mods)
+            {
+                moved = true;
+                continue;
+            }
+            let backspace = matches!(input, Input::Key(Key::Backspace, _));
             if !self.edit_key(ui, input) {
                 ui.memory_mut(|m| m.request_focus(page_region));
                 self.editor.focused = None;
@@ -789,6 +799,7 @@ impl NotecraftApp {
                 ui.ctx().request_repaint();
                 return None;
             }
+            self.slash_settle(backspace);
             moved = true;
         }
         if moved {
@@ -829,6 +840,7 @@ impl NotecraftApp {
             Input::Text(text) => {
                 if !text.is_empty() && self.type_in(virtual_line, &text) && self.caret().and_then(|c| self.kind_at(c.0)) != Some(BlockType::Code) {
                     self.picker_trigger(&text);
+                    self.slash_typed(&text);
                 }
             }
             Input::Key(Key::Escape, _) => return false,
@@ -1200,7 +1212,7 @@ impl NotecraftApp {
     }
 
     /// The nearest editable block before (`forward` false) or after `n`.
-    fn neighbour(&self, n: usize, forward: bool) -> Option<usize> {
+    pub(crate) fn neighbour(&self, n: usize, forward: bool) -> Option<usize> {
         let count = self.blocks().map_or(0, |(_, b)| b.len());
         if forward { (n + 1..=count).find(|i| self.editable_at(*i)) } else { (0..n).rev().find(|i| self.editable_at(*i)) }
     }
@@ -1404,6 +1416,7 @@ impl NotecraftApp {
             let moved = caret != self.editor.seen;
             let text = block.filter(|_| !raw && !code && !divider);
             let drawn = text.map(|_| galley.clone());
+            let caret_galley = galley.clone();
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
             if let Some(bold) = bold {
                 ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
@@ -1427,6 +1440,7 @@ impl NotecraftApp {
             self.ask_ui(ui, n);
             self.picker_ui(ui, n);
             self.block_menu(ui, n);
+            self.slash_ui(ui, n, &caret_galley, origin);
         }
         self.editor.seen = caret;
         for act in acts {
