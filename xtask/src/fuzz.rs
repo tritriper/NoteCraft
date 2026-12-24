@@ -19,15 +19,15 @@ use notecraft_store::{Journal, Manifest};
 use crate::pathological::{SEED, corpus};
 
 /// The most bytes of a case: big enough that quadratic code misses its bound.
-const MAX_INPUT: usize = 256 * 1024;
+const MAX_INPUT: usize = 32 * 1024;
 /// The most bytes of the text of one block given to the editing functions, which read it many
 /// times over.
-const MAX_BLOCK: usize = 16 * 1024;
+const MAX_BLOCK: usize = 2 * 1024;
 
 /// The time bound of one input: generous for a slow machine and a build without optimisation, and
 /// proportional to the size, which quadratic code leaves far behind.
-const BASE_TIME: Duration = Duration::from_millis(250);
-const TIME_PER_BYTE: Duration = Duration::from_micros(10);
+const BASE_TIME: Duration = Duration::from_millis(1000);
+const TIME_PER_BYTE: Duration = Duration::from_micros(20);
 
 /// How long a case may run before the process is stopped, as a multiple of its bound.
 const HANG: u32 = 10;

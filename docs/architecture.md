@@ -124,4 +124,6 @@ notice). Exit 1: stderr is one error object. Exit 2: readable usage text.
 ## Testing and gates
 
 `cargo xtask ci` runs `fmt`, `clippy -D warnings`, `test`, `assets`, `layers`, `lints` and `wasm`;
+`cargo xtask fuzz [--seconds N] [--seed S]` mutates a corpus of hostile pages and the test sources against
+every reader of files (a short pass of it is one of the tests, bounded by time);
 CI runs it on Linux, macOS and Windows ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml)).
