@@ -90,11 +90,36 @@ pub(super) struct Node {
     pub at: Option<At>,
     /// Its own source as read (not for list items): what it is written over.
     pub old: Option<String>,
+    /// The block as it was read, to tell whether anything in it changed.
+    read: Option<Box<Read>>,
+}
+
+/// A block as it was read.
+#[derive(Debug, Clone)]
+struct Read {
+    /// Its place among the blocks of the page.
+    seq: usize,
+    depth: u8,
+    content: Content,
+    /// How many blocks it was, those under it included.
+    size: usize,
+}
+
+/// Whether `node` and the blocks under it are just as they were read: its source then stays.
+fn unchanged(node: &Node, under: &[Node]) -> bool {
+    let Some(read) = &node.read else { return false };
+    read.size == under.len() + 1
+        && node.content == read.content
+        && under.iter().enumerate().all(|(i, n)| {
+            n.read.as_ref().is_some_and(|r| {
+                r.seq == read.seq + 1 + i && n.content == r.content && n.depth.checked_sub(node.depth) == r.depth.checked_sub(read.depth)
+            })
+        })
 }
 
 impl Node {
     pub(super) fn new(id: Id, depth: u8, content: Content) -> Node {
-        Node { id, key: usize::MAX, depth, content, at: None, old: None }
+        Node { id, key: usize::MAX, depth, content, at: None, old: None, read: None }
     }
 
     pub(super) fn text(&self) -> Option<&str> {
@@ -150,10 +175,11 @@ fn read_blocks(doc: &Document, from: usize, scope: Option<usize>, depth: u8, key
                     read_blocks(&inner, 0, None, under, keys, out);
                     if let Some(node) = out.get_mut(start) {
                         node.at = at;
+                        node.old = Some(item.text);
                     }
                 } else {
                     let content = Content::Item { kind: item.kind, text: item.text };
-                    out.push(Node { id: Id::from_bytes([0; 16]), key: usize::MAX, depth: under, content, at, old: None });
+                    out.push(Node { at, ..Node::new(Id::from_bytes([0; 16]), under, content) });
                 }
             }
             continue;
@@ -168,7 +194,8 @@ fn read_block(doc: &Document, pos: usize, scope: Option<usize>, depth: u8, keys:
     let at = Some(At { scope, pos, item: None });
     let key = *keys;
     *keys += 1;
-    let mut node = Node { id: Id::from_bytes([0; 16]), key, depth, content: Content::Divider, at, old: Some(source.to_string()) };
+    let blank = Node::new(Id::from_bytes([0; 16]), depth, Content::Divider);
+    let mut node = Node { key, at, old: Some(source.to_string()), ..blank };
     let raw = || Content::Raw(source.trim_end_matches(['\r', '\n']).to_string());
     if let Some(text) = doc.text_block(pos) {
         node.content = Content::Text(text);
@@ -204,6 +231,17 @@ pub(super) fn contents(doc: &Document) -> Vec<Node> {
     let off = usize::from(doc.kind(0) == Some(BlockKind::FrontMatter));
     let mut out = Vec::new();
     read_blocks(doc, off, None, 0, &mut 0, &mut out);
+    // From the last block to the first, so that the size of what is under each is known.
+    let mut open: Vec<(u8, usize)> = Vec::new();
+    for (seq, node) in out.iter_mut().enumerate().rev() {
+        let mut size = 1;
+        while let Some(&(_, under)) = open.last().filter(|o| o.0 > node.depth) {
+            size += under;
+            open.pop();
+        }
+        open.push((node.depth, size));
+        node.read = Some(Box::new(Read { seq, depth: node.depth, content: node.content.clone(), size }));
+    }
     out
 }
 
@@ -227,6 +265,21 @@ pub(super) fn subtree_end(nodes: &[Node], i: usize) -> usize {
     i + 1 + nodes.iter().skip(i + 1).take_while(|n| n.depth > depth).count()
 }
 
+/// The kind of document block `content` is written as.
+fn block_kind(content: &Content) -> BlockKind {
+    match content {
+        Content::Text(TextBlock { kind: TextKind::Paragraph, .. }) => BlockKind::Paragraph,
+        Content::Text(_) => BlockKind::Heading,
+        Content::Item { .. } => BlockKind::List,
+        Content::Box { wrap: Wrap::Quote, .. } => BlockKind::Quote,
+        Content::Box { wrap: Wrap::Callout { .. }, .. } => BlockKind::Callout,
+        Content::Box { wrap: Wrap::Toggle { .. }, .. } => BlockKind::Toggle,
+        Content::Code(_) => BlockKind::Code,
+        Content::Divider => BlockKind::Divider,
+        Content::Raw(text) => Document::parse_fragment(text).kind(0).unwrap_or(BlockKind::Other),
+    }
+}
+
 /// How blocks are written.
 struct Writing<'a> {
     /// A blank line around every changed block.
@@ -241,6 +294,10 @@ fn block_source(node: &Node, under: &[Node], how: &Writing) -> Result<(BlockKind
     let field = how.field;
     let old = node.old.as_deref().map(|o| o.trim_end_matches(['\r', '\n']));
     let fail = |e| text_error(e, field);
+    // What did not change is not written again.
+    if let Some(o) = old.filter(|_| !node.content.is_item() && unchanged(node, under)) {
+        return Ok((block_kind(&node.content), o.to_string()));
+    }
     Ok(match &node.content {
         Content::Text(block) => {
             let kind = match block.kind {
@@ -271,11 +328,7 @@ fn block_source(node: &Node, under: &[Node], how: &Writing) -> Result<(BlockKind
             (BlockKind::Code, source)
         }
         Content::Box { wrap, text } => {
-            let kind = match wrap {
-                Wrap::Quote => BlockKind::Quote,
-                Wrap::Callout { .. } => BlockKind::Callout,
-                Wrap::Toggle { .. } => BlockKind::Toggle,
-            };
+            let kind = block_kind(&node.content);
             let was = old.and_then(read_container);
             let inner_doc = Document::parse_fragment(was.as_ref().map_or("", |c| c.inner.as_str()));
             let mut blocks: Vec<Node> = Vec::with_capacity(under.len() + 1);
@@ -615,16 +668,25 @@ impl Open {
         }
     }
 
-    /// Whether block `i`, as it was read, starts inside `range` of the file; a block under another
-    /// (or in a list) counts with the top block it stands in.
-    pub fn starts_in(&self, i: usize, range: &Range<usize>) -> bool {
-        let top = self.nodes.iter().take(i + 1).rev().filter_map(|n| n.at).find(|a| a.scope.is_none());
-        self.node(i).is_some_and(|n| n.at.is_some()) && top.and_then(|a| self.doc.blocks().get(a.pos)).is_some_and(|b| range.contains(&b.span.start))
+    /// For each block, whether it starts inside `range` of the file as it was read; a block under
+    /// another (or in a list) counts with the top block it stands in.
+    pub fn inside(&self, range: &Range<usize>) -> Vec<bool> {
+        // One pass: the top block of a block is the last one seen.
+        let mut top = false;
+        self.nodes
+            .iter()
+            .map(|n| {
+                if let Some(a) = n.at.filter(|a| a.scope.is_none()) {
+                    top = self.doc.blocks().get(a.pos).is_some_and(|b| range.contains(&b.span.start));
+                }
+                n.at.is_some() && top
+            })
+            .collect()
     }
 
     /// How many blocks of the page as read start inside `range` of the file.
     pub fn count_in(&self, range: &Range<usize>) -> usize {
-        (0..self.nodes.len()).filter(|i| self.starts_in(*i, range)).count()
+        self.inside(range).into_iter().filter(|i| *i).count()
     }
 
     pub(super) fn subtree_end(&self, i: usize) -> usize {
@@ -712,6 +774,7 @@ impl Open {
         let text = doc.block_text(p).unwrap_or("").to_string();
         for node in self.nodes.iter_mut().filter(|n| top(n) == Some(p) && !n.content.is_item()) {
             node.old = Some(text.clone());
+            node.read = None;
             match &mut node.content {
                 Content::Raw(raw) => *raw = text.trim_end_matches(['\r', '\n']).to_string(),
                 Content::Text(block) => {

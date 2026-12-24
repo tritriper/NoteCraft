@@ -376,7 +376,8 @@ fn write_toggle(title: &str, inner: &str, old: Option<&str>) -> String {
             if new.last().is_some_and(|t| !t.trim().is_empty()) && tail.len() < 2 {
                 out.push((String::new(), eol));
             }
-            let skip = usize::from(new.is_empty() && tail.len() > 1);
+            // Content that was taken away takes its blank line with it.
+            let skip = usize::from(new.is_empty() && !body.is_empty() && tail.len() > 1);
             out.extend(tail.iter().skip(skip).map(kept));
         }
         None => {

@@ -413,7 +413,8 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             o.insert("headings".to_string(), Value::Array(list));
         }
         Some("blocks") => {
-            let inside = |i: usize| part.as_ref().is_none_or(|r| open.starts_in(i, r));
+            let within = part.as_ref().map(|r| open.inside(r));
+            let inside = |i: usize| within.as_ref().is_none_or(|w| w.get(i) == Some(&true));
             let list: Vec<Value> = blocks_json(&open).into_iter().enumerate().filter(|(i, _)| inside(*i)).map(|(_, b)| b).collect();
             o.insert("blocks".to_string(), Value::Array(list));
         }
@@ -978,9 +979,9 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }))
 }
 
-fn unchanged(ctx: &mut Ctx<'_>, c: &mut Caret) -> CmdResult {
-    let rev = stage(ctx, &mut c.open, "text")?;
-    Ok(json!({ "rev": rev, "changed": false }))
+/// Nothing to change: nothing is written.
+fn unchanged(c: &Caret) -> CmdResult {
+    Ok(json!({ "rev": rev_of(c.open.text.as_bytes()), "changed": false }))
 }
 
 /// `text` as it joins a block: a heading and a toggle title are one line.
@@ -1027,13 +1028,13 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             set_selection(ctx, page, c.block, 0, 0);
             return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
         }
-        let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(ctx, &mut c) };
-        let Some(prev) = c.open.node(prev_i) else { return unchanged(ctx, &mut c) };
+        let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(&c) };
+        let Some(prev) = c.open.node(prev_i) else { return unchanged(&c) };
         if prev.content == Content::Divider {
             set_selection(ctx, page, c.block, 0, 0);
             return drop_block(ctx, &mut c, prev_i);
         }
-        let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(ctx, &mut c) };
+        let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(&c) };
         let childless = c.open.subtree_end(prev_i) == c.i;
         if prev_text.is_empty() && childless {
             return drop_block(ctx, &mut c, prev_i);
@@ -1047,7 +1048,7 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
                 let i = c.i;
                 return drop_block(ctx, &mut c, i);
             }
-            return unchanged(ctx, &mut c);
+            return unchanged(&c);
         }
         let merged = format!("{prev_text}{}", join_text(&prev.content, &own));
         let prev_block = prev.id;
@@ -1060,14 +1061,14 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
     // At the end of the block: the next text joins this one.
     let next_i = c.i + 1;
-    let Some(next) = c.open.node(next_i) else { return unchanged(ctx, &mut c) };
+    let Some(next) = c.open.node(next_i) else { return unchanged(&c) };
     if next.content == Content::Divider {
         set_selection(ctx, page, c.block, len, len);
         return drop_block(ctx, &mut c, next_i);
     }
     let joins = matches!(next.content, Content::Text(_) | Content::Item { .. });
     let Some(next) = next.text().filter(|t| joins && (t.is_empty() || !matches!(c.content, Content::Code(_)))) else {
-        return unchanged(ctx, &mut c);
+        return unchanged(&c);
     };
     let merged = format!("{own}{}", join_text(&c.content, next));
     c.node()?.set_text(merged);
@@ -1110,6 +1111,13 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
         return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
     }
     let id = ctx.new_id()?;
+    // Before the text of a quote, callout or toggle: an empty paragraph goes before it, so that the
+    // text does not move past what the block holds.
+    if matches!(c.content, Content::Box { .. }) && c.from == 0 && c.to == 0 && !c.chars.is_empty() {
+        c.open.nodes.insert(c.i, Node::new(id, depth, Content::paragraph(String::new())));
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": id.to_string(), "rev": rev }));
+    }
     if c.content.is_paragraph()
         && c.from == c.chars.len()
         && let Some((content, name)) = enter_shortcut(&left)
@@ -1169,10 +1177,10 @@ fn not_held() -> CmdError {
 
 /// Writes an inline change of the caret's block; `None`: there was nothing to change.
 fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Changed>) -> CmdResult {
-    let Some(change) = change else { return unchanged(ctx, &mut c) };
+    let Some(change) = change else { return unchanged(&c) };
     let page = c.open.page.id;
     if change.text == collect(&c.chars) {
-        return unchanged(ctx, &mut c);
+        return unchanged(&c);
     }
     // The block writer must not turn a link or an image of the text into literal text.
     let kind = match &c.content {

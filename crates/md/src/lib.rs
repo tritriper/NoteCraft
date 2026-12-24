@@ -93,6 +93,8 @@ pub struct Document {
     items: Vec<Item>,
     dirty: bool,
     apart: bool,
+    /// The inside of a container: the blank lines at its end stay whatever block ends it.
+    fragment: bool,
 }
 
 fn options() -> Options {
@@ -355,7 +357,9 @@ impl Document {
     /// As [`Document::parse`], for the Markdown inside a container: it has no front matter and no
     /// byte order mark, so a `---` there is a divider or a heading mark.
     pub fn parse_fragment(source: &str) -> Self {
-        Self::read(source, 0, None)
+        let mut doc = Self::read(source, 0, None);
+        doc.fragment = true;
+        doc
     }
 
     fn read(source: &str, bom: usize, front: Option<usize>) -> Self {
@@ -395,7 +399,7 @@ impl Document {
         let parsed = with_toggles(source, parsed);
         let blocks = with_raw_gaps(source, bom, parsed);
         let items = blocks.iter().enumerate().map(|(i, b)| Item { orig: Some(i), kind: b.kind, edit: None }).collect();
-        Self { source: source.to_owned(), blocks, items, dirty: false, apart: false }
+        Self { source: source.to_owned(), blocks, items, dirty: false, apart: false, fragment: false }
     }
 
     /// The top-level blocks as parsed, in source order.
@@ -605,10 +609,15 @@ impl Document {
             after_list = self.rewritten_list(item);
             after_edit = item.edit.is_some();
         }
-        if let (Some(p), Some(last)) = (prev, self.blocks.last())
-            && p + 1 == self.blocks.len()
+        if let Some(last) = self.blocks.last()
+            && (prev.is_some_and(|p| p + 1 == self.blocks.len()) || (self.fragment && !self.items.is_empty()))
         {
-            out.push_str(self.source.get(last.span.end..).unwrap_or(""));
+            let tail = self.source.get(last.span.end..).unwrap_or("");
+            // The last block may have gone elsewhere, with its line ending.
+            if prev.is_none_or(|p| p + 1 != self.blocks.len()) && !out.ends_with(['\n', '\r']) {
+                out.push_str(eol);
+            }
+            out.push_str(tail);
         }
         if !out.is_empty() && !out.ends_with('\n') && !out.ends_with('\r') {
             out.push_str(eol);

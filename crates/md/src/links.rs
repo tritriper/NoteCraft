@@ -133,6 +133,10 @@ impl Summaries {
             Event::Start(Tag::HtmlBlock) => (self.toggle, self.first) = (false, true),
             Event::Html(line) => {
                 let line = line.trim_end();
+                // A CRLF ending can come as an event of its own.
+                if line.is_empty() {
+                    return None;
+                }
                 if std::mem::take(&mut self.first) {
                     self.toggle = line == "<details>";
                 } else if std::mem::take(&mut self.toggle) {
