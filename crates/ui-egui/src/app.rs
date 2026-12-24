@@ -14,9 +14,10 @@ use serde_json::{Value, json};
 use crate::b64;
 use crate::capture;
 use crate::commands::{
-    UI_BLOCK_MENU, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE, UI_PALETTE,
-    UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE,
+    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
+use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
 use crate::links::LinkView;
 use crate::metrics::Metrics;
@@ -62,6 +63,7 @@ pub enum Focus {
 pub(crate) enum View {
     Page,
     Trash,
+    Conflicts,
 }
 
 /// What the window knows of the open workspace.
@@ -81,6 +83,8 @@ pub(crate) enum Body {
     Blocks(Vec<Block>),
     /// Why the text is not shown (rule 15).
     Missing(String),
+    /// A conflicted page: read-only, with a notice (US-L1-13).
+    Conflicted(Conflicted),
 }
 
 /// A destructive action waiting for its second click.
@@ -123,6 +127,15 @@ pub struct NotecraftApp {
     /// How many texts source mode has taken from disk; each one starts its own undo history.
     pub(crate) source_loads: u64,
     pub(crate) editor: EditorState,
+    pub(crate) conflicts: Vec<Conflict>,
+    /// The conflicts panel was just shown: its heading takes focus.
+    pub(crate) focus_conflicts: bool,
+    /// Where focus was before the conflicts panel.
+    pub(crate) conflicts_return: Option<Focus>,
+    /// Whether the window had focus at the last frame: getting it back reads the files again.
+    window_focused: bool,
+    /// The session's count of changes made outside, as of what the window shows.
+    seen_outside: u64,
     pub(crate) links: LinkView,
 }
 
@@ -160,6 +173,11 @@ impl NotecraftApp {
             source: None,
             source_loads: 0,
             editor: EditorState::default(),
+            conflicts: Vec::new(),
+            focus_conflicts: false,
+            conflicts_return: None,
+            window_focused: true,
+            seen_outside: 0,
             links: LinkView::default(),
         };
         app.resolve_theme();
@@ -241,8 +259,8 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_FOCUS_NEXT
-                | UI_FOCUS_PREVIOUS => true,
+                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS
+                | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -304,6 +322,16 @@ impl NotecraftApp {
         if self.session.index_status() == IndexStatus::Building {
             ui.ctx().request_repaint_after(INDEX_POLL);
         }
+        let focused = ui.input(|i| i.focused);
+        // A capture draws on a context of its own, which says nothing about the window.
+        if !self.preview {
+            let regained = focused && !self.window_focused;
+            self.window_focused = focused;
+            if regained && self.workspace.is_some() {
+                // What it found, or why it failed, is in the status line.
+                let _ = self.run_command(RESCAN, &json!({}));
+            }
+        }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
             self.empty_state(ui);
@@ -347,9 +375,32 @@ impl NotecraftApp {
     /// [`run_command`](Self::run_command) for `actor`. After a command that may have changed the
     /// workspace the window reloads what it shows; an error is said in the status line.
     pub fn run_as(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
-        if id.split_once('.').is_some_and(|(area, _)| area == "ui") {
-            return self.run_ui(id, params);
+        let kept = self.kept_caret();
+        let shown = self.page.as_ref().map(|p| p.id.clone());
+        let selected = self.session.selection();
+        let result =
+            if id.split_once('.').is_some_and(|(area, _)| area == "ui") { self.run_ui(id, params) } else { self.run_session(id, params, actor) };
+        // Whoever ran the command, what it found changed outside is shown: the window does not
+        // depend on being the one that rescans.
+        let outside = self.session.external_changes();
+        if std::mem::replace(&mut self.seen_outside, outside) != outside && id != RESCAN {
+            self.refresh();
+            // A command that placed the caret, or that opened another page, has the last word on it.
+            if self.session.selection() == selected
+                && self.page.as_ref().map(|p| &p.id) == shown.as_ref()
+                && let Some(kept) = kept
+            {
+                self.restore_caret(&kept);
+            }
+            if let Ok(value) = &result {
+                self.say_cleared(value);
+            }
         }
+        result
+    }
+
+    /// [`run_as`](Self::run_as) for a command of the session.
+    fn run_session(&mut self, id: &str, params: &Value, actor: &Actor) -> CmdResult {
         let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
         let label = self.registry.get(id).map_or("", |s| s.label);
         // Another workspace would take the page, and with it a text that is not saved.
@@ -361,21 +412,26 @@ impl NotecraftApp {
         // Typing and block edits change the open page only; nothing else needs reloading.
         let text_edit = id.split_once('.').is_some_and(|(area, _)| area == "text");
         let block_edit = text_edit || id.split_once('.').is_some_and(|(area, _)| area == "block");
+        if id == RESCAN {
+            return self.rescanned(params, actor);
+        }
         let result = self.session.run(id, params, actor);
         match &result {
             Ok(value) => {
                 // Nothing read of one workspace's links is kept for another.
-                if id.starts_with("workspace.") && mutates {
+                if matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
                     self.links = LinkView::default();
                     self.editor.close_panels();
                 }
-                if let Some(n) = value.get("notices").and_then(Value::as_array) {
-                    self.notices += n.len();
-                }
+                let notices = value.get("notices").and_then(Value::as_array);
+                self.notices += notices.map_or(0, Vec::len);
                 if mutates {
                     if block_edit {
                         self.reload_page();
                         self.refresh_source();
+                        // An edit of another page can add a link to this one.
+                        let open = self.page.as_ref().map(|p| p.id.as_str());
+                        self.links.stale |= params.get("page").and_then(Value::as_str).is_some_and(|p| Some(p) != open);
                     } else {
                         self.refresh();
                     }
@@ -384,12 +440,34 @@ impl NotecraftApp {
                         self.status.clear();
                     } else if !id.starts_with("workspace.") {
                         self.status = format!("{}: {}", tr(label), tr("done"));
+                        // Said of a text saved with its markers still in it.
+                        if value.get("conflicted") == Some(&json!(true)) {
+                            self.status = tr("Saved, but the page still holds a conflict").to_owned();
+                        }
+                    } else if !self.conflicts.is_empty() {
+                        self.status = self.conflict_count();
                     }
+                    self.say_cleared(value);
                 }
             }
             Err(e) => self.status = say(e),
         }
         result
+    }
+
+    /// Says in the status line the undo history that a result reports as cleared.
+    pub(crate) fn say_cleared(&mut self, result: &Value) {
+        let cleared: Vec<&str> = result
+            .get("notices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|n| n.get("code") == Some(&json!("undo_history_cleared")))
+            .filter_map(|n| n.get("message").and_then(Value::as_str))
+            .collect();
+        if !cleared.is_empty() {
+            self.status = cleared.join(". ");
+        }
     }
 
     /// Reloads the workspace's name, the page tree, the open page and the trash.
@@ -401,6 +479,7 @@ impl NotecraftApp {
             self.page = None;
             self.source = None;
             self.trash.clear();
+            self.conflicts.clear();
             self.view = View::Page;
             self.palette = None;
             return;
@@ -422,6 +501,7 @@ impl NotecraftApp {
                 None => self.page = None,
             }
         }
+        self.reload_conflicts();
         self.links.stale = true;
         self.reload_page();
         self.refresh_source();
@@ -510,6 +590,10 @@ impl NotecraftApp {
                 self.need_workspace(id)?;
                 self.source_mode(params)
             }
+            UI_CONFLICTS => {
+                self.need_workspace(id)?;
+                self.show_conflicts(params)
+            }
             UI_LINK_MENU => {
                 self.need_workspace(id)?;
                 if !self.page_in_sight() {
@@ -575,7 +659,7 @@ impl NotecraftApp {
         if self.sidebar_visible() {
             ring.push(Focus::Tree);
         }
-        if (self.page.is_some() || self.source.is_some()) && self.view == View::Page {
+        if self.view == View::Conflicts || (self.page.is_some() || self.source.is_some()) && self.view == View::Page {
             ring.push(Focus::Page);
         }
         ring.push(Focus::Status);
@@ -608,7 +692,7 @@ impl NotecraftApp {
         }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);
-        let read_only = matches!(body, Body::Missing(_)) || !self.can_edit();
+        let read_only = !matches!(body, Body::Blocks(_)) || !self.can_edit();
         self.page = Some(OpenPage { id: id.clone(), title: title.clone(), body });
         self.links.text_changed = true;
         self.tree.cursor = Some(id.clone());

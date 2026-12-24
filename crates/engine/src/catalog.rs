@@ -323,9 +323,10 @@ pub const ROWS: &[Row] = &[
 /// says: they never count as covered, and the generated checklist prints the reason.
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-DB-03", "rows are L2"),
-    ("F-GT-03", "watcher, rescan on focus and open-page reload are US-L1-13"),
+    ("F-GT-03", "rescan on focus and reload work; the desktop file watcher is not done (it needs a new dependency)"),
     ("F-GT-06", "the rebuildable cache is US-L2-14"),
     ("F-BL-07", "a code block takes a language, but it is shown as plain text: there is no highlighter yet"),
+    ("F-GT-07", "conflicted rows, schemas and views arrive with databases (L2); only pages are detected"),
 ];
 
 /// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.

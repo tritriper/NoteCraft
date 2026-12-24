@@ -28,6 +28,8 @@ pub const UI_TOGGLE_BLOCK: &str = "ui.toggleBlock";
 pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
+/// Shows the conflicted files.
+pub const UI_CONFLICTS: &str = "ui.conflicts";
 /// Moves focus to the next region (tree, page, status line).
 pub const UI_FOCUS_NEXT: &str = "ui.focusNext";
 /// Moves focus to the previous region.
@@ -58,6 +60,9 @@ static TOGGLE_FIELDS: [Field; 2] = [
 static TRASH_FIELDS: [Field; 1] =
     [Field { name: "show", kind: Kind::Bool, required: false, description: "false closes the trash view; default true" }];
 
+static CONFLICTS_FIELDS: [Field; 1] =
+    [Field { name: "show", kind: Kind::Bool, required: false, description: "false closes the conflicts panel; default true" }];
+
 static SCREENSHOT_FIELDS: [Field; 4] = [
     Field {
         name: "path",
@@ -86,7 +91,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 14] {
+fn specs() -> [CommandSpec; 15] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -110,6 +115,7 @@ fn specs() -> [CommandSpec; 14] {
         spec(UI_TOGGLE_BLOCK, "Open or close a toggle", ParamsSchema(&TOGGLE_FIELDS)),
         CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
+        spec(UI_CONFLICTS, "Show conflicts", ParamsSchema(&CONFLICTS_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
         CommandSpec { shortcut: Some("Shift+F6"), ..spec(UI_FOCUS_PREVIOUS, "Focus previous region", ParamsSchema::NONE) },
     ]

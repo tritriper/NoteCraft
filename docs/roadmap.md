@@ -43,27 +43,27 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 
 | US | Title | Status |
 |---|---|---|
-| US-L1-01 | Create, rename and trash a page | planned |
-| US-L1-02 | Nested page tree | planned |
-| US-L1-03 | Text blocks: paragraphs and headings | planned |
-| US-L1-04 | Lists and to-dos | planned |
+| US-L1-01 | Create, rename and trash a page | done |
+| US-L1-02 | Nested page tree | done |
+| US-L1-03 | Text blocks: paragraphs and headings | done |
+| US-L1-04 | Lists and to-dos | done |
 | US-L1-05 | Quote, callout, code, divider and toggle blocks | planned |
 | US-L1-06 | Images and attachments | planned |
 | US-L1-07 | Slash insertion menu | planned |
 | US-L1-08 | Reorder blocks | planned |
-| US-L1-09 | Page links and backlinks | planned |
-| US-L1-10 | Full-text search and quick palette | planned |
-| US-L1-11 | Lossless Markdown round trip | planned |
-| US-L1-12 | Pages through MCP | planned |
-| US-L1-14 | Inline formatting | planned |
+| US-L1-09 | Page links and backlinks | done |
+| US-L1-10 | Full-text search and quick palette | done |
+| US-L1-11 | Lossless Markdown round trip | done |
+| US-L1-12 | Pages through MCP | done |
+| US-L1-14 | Inline formatting | done |
 | US-L1-15 | Simple tables | planned |
-| US-L1-16 | Page icon and duplicate (P3) | planned |
-| US-L1-20 | Accent- and case-insensitive search | planned |
-| US-L1-22 | Source mode for a page | planned |
+| US-L1-16 | Page icon and duplicate (P3) | done |
+| US-L1-20 | Accent- and case-insensitive search | done |
+| US-L1-22 | Source mode for a page | done |
 | US-L1-23 | Copy and paste Markdown and HTML | planned |
-| US-L1-24 | Application shell | planned |
+| US-L1-24 | Application shell | done |
 | US-L1-25 | Keymap as data and shortcut help | planned |
-| US-L1-30 | Rename a page's file to match its title | planned |
+| US-L1-30 | Rename a page's file to match its title | done |
 
 ## M1.5 — L1b: Pages, robustness and finish
 
@@ -71,10 +71,10 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 
 | US | Title | Status |
 |---|---|---|
-| US-L1-13 | External changes and conflicted files (safe mode) | planned |
-| US-L1-17 | Adopt foreign Markdown files | planned |
+| US-L1-13 | External changes and conflicted files (safe mode) | done, folder watcher to come |
+| US-L1-17 | Adopt foreign Markdown files | done |
 | US-L1-18 | Lazy block ids | planned |
-| US-L1-19 | Order keys after merges | planned |
+| US-L1-19 | Order keys after merges | done |
 | US-L1-21 | Limits, pathological corpus and reader fuzzing | planned |
 | US-L1-26 | Editor accessibility | planned |
 | US-L1-27 | Light, dark and high-contrast themes | planned |

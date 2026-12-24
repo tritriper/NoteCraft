@@ -63,8 +63,8 @@ Covered: 36 of 143.
 - [x] F-SR-01 — Full-text search with ranking and highlights (all)
 - [x] F-SR-02 — Quick-open palette by title (all)
 - [ ] F-GT-02 — Lossless Markdown round trip; hand edits read back (P)
-- [ ] F-GT-03 — External changes detected and reloaded (all) — not yet: watcher, rescan on focus and open-page reload are US-L1-13
-- [ ] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
+- [ ] F-GT-03 — External changes detected and reloaded (all) — not yet: rescan on focus and reload work; the desktop file watcher is not done (it needs a new dependency)
+- [x] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
 - [x] F-AG-04 — Pages through MCP: read, write, replace a section (P)
 - [x] F-UI-02 — Sidebar page tree and page editor (P, UI)
 - [x] F-GT-10 — Adopt foreign Markdown files (P)
@@ -111,7 +111,7 @@ Covered: 36 of 143.
 - [ ] F-VW-06 — Columns: visibility, order, width (D)
 - [ ] F-GT-05 — One file per row; merge-friendly schema and views (D)
 - [ ] F-GT-06 — Rebuildable cache; 100,000-row performance (D) — not yet: the rebuildable cache is US-L2-14
-- [ ] F-GT-07 — Conflicts on rows, schemas and views detected, shown read-only (resolution: V2) (D)
+- [ ] F-GT-07 — Conflicts on rows, schemas and views detected, shown read-only (resolution: V2) (D) — not yet: conflicted rows, schemas and views arrive with databases (L2); only pages are detected
 - [ ] F-AG-05 — Databases through MCP (D)
 - [ ] F-DB-20 — Performance spike: 100,000 rows (D)
 - [ ] F-PR-20 — Rekey a property (D)

@@ -589,6 +589,7 @@ fn page_markdown_may_be_10_mib_and_every_other_string_stays_at_1_mib() {
     assert!(w.read(&path10).len() > 10 << 20);
     w.ok("page.trash", json!({ "page": id10 }));
     w.ok("page.restore", json!({ "page": id10 }));
+    w.ok("page.trash", json!({ "page": id10 }));
     w.ok("page.delete", json!({ "page": id10, "path": path10 }));
     assert!(!w.exists(&path10));
 

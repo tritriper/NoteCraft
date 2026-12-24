@@ -327,3 +327,33 @@ fn an_error_for_a_short_page_id_names_the_page_in_its_wrapper() {
     assert_eq!(r["isError"], json!(true), "{r}");
     assert!(text(&r).contains(&format!("<<<notecraft:content id={full}>>>")), "{r}");
 }
+
+// US-L1-13: the two sides of a conflict reach an agent from where they differ, and a cut is said.
+#[test]
+fn a_long_side_of_a_conflict_starts_at_the_conflict_and_says_it_was_cut() {
+    let mut w = W::new("Notes", BODY);
+    let long = "before the conflict\n\n".repeat(200);
+    let tail = "after it\n\n".repeat(200);
+    let text = format!("{}{long}<<<<<<< HEAD\nmy line\n=======\ntheir line\n>>>>>>> br\n{tail}", w.disk());
+    std::fs::write(&w.file, text).unwrap();
+    let r = w.err("read_page", json!({}));
+    let d = &r["details"];
+    for (side, line) in [("ours", "my line"), ("theirs", "their line")] {
+        assert!(d[side].as_str().unwrap().starts_with(line), "{side}: {d}");
+        assert!(d["lengths"][side].as_u64().unwrap() > d[side].as_str().unwrap().chars().count() as u64, "{d}");
+    }
+    assert_eq!(d["truncated"], json!(true), "{d}");
+}
+
+#[test]
+fn a_side_over_a_mebibyte_still_reaches_an_agent_from_its_conflict() {
+    let mut w = W::new("Notes", BODY);
+    let long = "before the conflict\n".repeat(80_000);
+    let text = format!("{}{long}<<<<<<< HEAD\nmy line\n=======\ntheir line\n>>>>>>> br\n", w.disk());
+    std::fs::write(&w.file, text).unwrap();
+    let d = w.err("read_page", json!({}))["details"].clone();
+    for (side, line) in [("ours", "my line"), ("theirs", "their line")] {
+        assert!(d[side].as_str().unwrap().starts_with(line), "{side}: {}", d[side]);
+        assert_eq!(d["conflictAt"][side], json!(0), "{side}");
+    }
+}

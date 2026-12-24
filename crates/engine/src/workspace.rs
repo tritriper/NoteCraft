@@ -14,7 +14,6 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::DiskFiles;
 use crate::journal::recover;
 use crate::lock::me;
-use crate::pages::{Tree, scan_source};
 use crate::registry::Lifecycle;
 use crate::roots::{Roots, confine};
 use crate::session::Session;
@@ -170,7 +169,6 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
         "readOnly": reason.is_some(),
         "notice": notice,
         "format": manifest.format,
-        "conflicts": [],
         "staleLock": stale_lock,
     });
     if let Some(map) = result.as_object_mut() {
@@ -180,39 +178,34 @@ fn open(session: &mut Session, params: &Map<String, Value>) -> CmdResult {
         if let Some(recovery) = recovery {
             map.insert("recovery".to_string(), recovery);
         }
-        let notices = notices(&workspace);
+    }
+    session.install(Some(Opened { workspace, writable }));
+    let (conflicts, notices) = session.found_at_open();
+    if let Some(map) = result.as_object_mut() {
+        map.insert("conflicts".to_string(), json!(conflicts));
         if !notices.is_empty() {
             map.insert("notices".to_string(), Value::Array(notices));
         }
     }
-    session.install(Some(Opened { workspace, writable }));
     Ok(result)
 }
 
 /// The most notices one open reports.
 const NOTICES_MAX: usize = 200;
 
-/// What the user should know about pages (G2-55): a page whose front matter cannot be read. The
-/// scan only reads and runs once. A tree too large to scan gives a `scan_incomplete` notice, and
-/// notices over the cap end with a `notices_truncated` notice that counts the dropped ones.
-fn notices(workspace: &Workspace) -> Vec<Value> {
-    let files = DiskFiles(workspace.clone());
-    notices_of(scan_source(&files, Some(&workspace.manifest().id_text)))
-}
-
-pub(crate) fn notices_of(scan: Result<Tree, CmdError>) -> Vec<Value> {
-    let Ok(tree) = scan else {
+/// What the user should know about pages (G2-55): a page whose front matter cannot be read. A
+/// tree too large to scan gives a `scan_incomplete` notice, and notices over the cap end with a
+/// `notices_truncated` notice that counts the dropped ones.
+pub(crate) fn notices_of<'a>(unreadable: Result<impl Iterator<Item = (&'a str, &'static str)>, CmdError>) -> Vec<Value> {
+    let Ok(unreadable) = unreadable else {
         return vec![
             json!({ "code": "scan_incomplete", "message": "The page tree is too large to scan, so pages with unreadable metadata may not be listed" }),
         ];
     };
-    let mut all: Vec<Value> = tree
-        .pages
-        .iter()
-        .filter_map(|p| {
-            let reason = p.unreadable()?;
-            let message = format!("The metadata of this page could not be read ({reason}): {}", p.path);
-            Some(json!({ "code": "front_matter_unreadable", "message": message, "path": p.path }))
+    let mut all: Vec<Value> = unreadable
+        .map(|(path, reason)| {
+            let message = format!("The metadata of this page could not be read ({reason}): {path}");
+            json!({ "code": "front_matter_unreadable", "message": message, "path": path })
         })
         .collect();
     if all.len() > NOTICES_MAX {
@@ -311,7 +304,7 @@ mod tests {
     #[test]
     fn a_scan_that_fails_is_reported_not_silent() {
         let limit = CmdError::new(ErrorCode::Io, "too large").with_detail("reason", "scan_limit");
-        let notices = notices_of(Err(limit));
+        let notices = notices_of(Err::<std::iter::Empty<_>, _>(limit));
         assert_eq!(notices.len(), 1);
         assert_eq!(notices[0]["code"], json!("scan_incomplete"));
         assert!(notices[0]["message"].is_string());
