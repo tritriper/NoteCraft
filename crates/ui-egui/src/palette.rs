@@ -10,7 +10,8 @@ use crate::app::{Focus, tr};
 use crate::commands::{UI_INSPECT, UI_SCREENSHOT};
 
 /// Commands the palette will not run, with the reason it shows.
-const REFUSED: [(&str, &str); 4] = [
+const REFUSED: [(&str, &str); 5] = [
+    ("page.setMarkdown", "needs the whole text of the page: use Source mode"),
     ("search.query", "use Mod+P"),
     ("page.move", "needs a page picker for the destination"),
     ("page.delete", "needs the trash view: use Open trash"),
@@ -117,11 +118,16 @@ pub fn invocation(spec: &CommandSpec, session: &Session, page: Option<&str>, win
                 }
                 None => return Invocation::Disabled(tr("needs a selected page").to_owned()),
             },
-            Kind::String { .. } | Kind::Text { .. } => fields.push(f.name),
+            Kind::String { .. } | Kind::StringOrNull { .. } | Kind::Text { .. } => fields.push(f.name),
             _ => return Invocation::Disabled(format!("{} {}", tr("needs a value for"), f.name)),
         }
     }
     if fields.is_empty() { Invocation::Ready(Value::Object(fixed)) } else { Invocation::Ask { fixed, fields } }
+}
+
+/// Whether the field takes `null`, which an empty answer at the prompt means.
+pub fn nullable(registry: &Registry, command: &str, field: &str) -> bool {
+    registry.get(command).is_some_and(|s| s.params.0.iter().any(|f| f.name == field && matches!(f.kind, Kind::StringOrNull { .. })))
 }
 
 /// The entries matching `query`, in registry order.

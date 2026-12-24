@@ -8,13 +8,14 @@ use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::schema::ParamsSchema;
 use crate::session::Session;
 
-/// How a command runs. `Undo`, `Redo` and `Lifecycle` are implemented by the session itself.
+/// How a command runs. `Undo`, `Redo`, `Rescan` and `Lifecycle` are implemented by the session itself.
 #[derive(Clone, Copy)]
 pub enum Handler {
     /// Reads and stages through the `Ctx`; the session commits.
     Apply(fn(&mut Ctx<'_>, &Map<String, Value>) -> CmdResult),
     Undo,
     Redo,
+    Rescan,
     /// Opens, creates or closes the session's workspace (ADR 0005 #3).
     Lifecycle(Lifecycle),
 }
@@ -91,9 +92,11 @@ impl Registry {
         for spec in commands::edit::specs()
             .into_iter()
             .chain(commands::block::specs())
+            .chain(commands::section::specs())
             .chain(commands::workspace::specs())
             .chain(commands::page::specs())
             .chain(commands::tree::specs())
+            .chain(commands::duplicate::specs())
             .chain(commands::search::specs())
         {
             // Built-in ids are valid and distinct (a unit test checks it).
@@ -165,9 +168,11 @@ mod tests {
         let r = Registry::builtin();
         let expected = commands::edit::specs().len()
             + commands::block::specs().len()
+            + commands::section::specs().len()
             + commands::workspace::specs().len()
             + commands::page::specs().len()
             + commands::tree::specs().len()
+            + commands::duplicate::specs().len()
             + commands::search::specs().len();
         assert_eq!(r.list().len(), expected);
     }

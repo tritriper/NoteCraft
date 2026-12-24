@@ -155,6 +155,39 @@ fn tail_is_beyond(text: &str, at: usize, bom: usize) -> bool {
     at - bom > MAX_BYTES && text.get(at..).is_some_and(|t| !t.is_empty())
 }
 
+/// The line of `text` (1-based) to point at when its front matter cannot be used: the first line
+/// between the fences that is neither a key, a continuation, a comment nor blank; else line 1
+/// (no front matter, no closing line, or over the limits).
+pub fn error_line(text: &str) -> usize {
+    let mut lines = text.strip_prefix('\u{FEFF}').unwrap_or(text).split_inclusive('\n').map(|l| split_line(l).0);
+    if lines.next().map(str::trim_end) != Some("---") {
+        return 1;
+    }
+    let (mut keys, mut stray) = (false, None);
+    for (n, t) in lines.enumerate() {
+        if t.trim_end() == "---" || t.trim_end() == "..." {
+            return stray.unwrap_or(1);
+        }
+        let body = t.trim();
+        if body.is_empty() || body.starts_with('#') {
+            continue;
+        }
+        if key_of(t).is_some() {
+            keys = true;
+        } else if stray.is_none() && (!keys || !continues(t)) {
+            // The first line of the file is the fence: these start at line 2.
+            stray = Some(n + 2);
+        }
+    }
+    1
+}
+
+/// The line (1-based) on which the front matter sets `key`, if it does.
+pub fn key_line(text: &str, key: &str) -> Option<usize> {
+    let p = parse(text).ok()?;
+    entry(&p, key).map(|r| r.start + 2)
+}
+
 /// The key of a top-level `key: value` line (plain or quoted key), if it is one.
 fn key_of(line: &str) -> Option<&str> {
     let first = line.chars().next()?;

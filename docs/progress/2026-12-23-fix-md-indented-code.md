@@ -1,0 +1,1 @@
+- 2026-12-23, fix(md): a block next to a change keeps its leading spaces, so indented code is no longer turned into a paragraph.

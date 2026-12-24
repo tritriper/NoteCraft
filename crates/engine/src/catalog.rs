@@ -133,7 +133,7 @@ pub const ROWS: &[Row] = &[
         mode: "P",
         lot: "L1",
         summary: "Pages through MCP: read, write, replace a section",
-        commands: &["page.get", "page.create", "section.replace"],
+        commands: &["page.get", "page.create", "page.setMarkdown", "section.replace"],
     },
     Row { feature: "F-UI-02", mode: "P", lot: "L1", summary: "Sidebar page tree and page editor", commands: &["ui.openPage", "ui.sidebar"] },
     Row { feature: "F-GT-10", mode: "P", lot: "L1", summary: "Adopt foreign Markdown files", commands: &["workspace.rescan"] },
@@ -320,17 +320,15 @@ pub const ROWS: &[Row] = &[
 ];
 
 /// Rows whose commands exist but whose story has not landed: they never count as covered, and the
-/// generated checklist prints the reason. F-PG-10 (order keys after merges) names `page.move`,
-/// which US-L1-02 registered; the merge behaviour is US-L1-19. F-BL-05/08/09 name `block.insert`,
-/// which US-L1-03 registered for paragraphs and headings only.
+/// generated checklist prints the reason. F-BL-05/08/09 name `block.insert`, which makes paragraphs,
+/// headings (US-L1-03), lists and to-dos (US-L1-04) only.
 pub const NOT_YET: &[(&str, &str)] = &[
-    ("F-PG-10", "merge behaviour is US-L1-19"),
-    ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
     ("F-DB-03", "rows are L2"),
-    ("F-GT-10", "US-L1-17"),
-    ("F-BL-05", "block.insert makes paragraphs and headings only; quote is a later story"),
-    ("F-BL-08", "block.insert makes paragraphs and headings only; divider is a later story"),
-    ("F-BL-09", "block.insert makes paragraphs and headings only; toggle is a later story"),
+    ("F-GT-03", "watcher, rescan on focus and open-page reload are US-L1-13"),
+    ("F-GT-06", "the rebuildable cache is US-L2-14"),
+    ("F-BL-05", "block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story"),
+    ("F-BL-08", "block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story"),
+    ("F-BL-09", "block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story"),
 ];
 
 /// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.
@@ -398,8 +396,9 @@ mod tests {
         let registry = Registry::builtin();
         assert!(registry.get("page.move").is_some());
         assert!(covered(&registry).contains(&("F-PG-04", true)));
-        assert!(covered(&registry).contains(&("F-PG-10", false)), "order keys after merges is US-L1-19");
-        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-PG-10" && !c.covered));
+        assert!(registry.get("block.insert").is_some());
+        assert!(covered(&registry).contains(&("F-BL-05", false)), "block.insert does not make quotes yet");
+        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-BL-05" && !c.covered));
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! `page.create`, `page.rename`, `page.trash`, `page.restore`, `page.delete` and
-//! `page.emptyTrash` (commands.md §3, ADR 0014). Each reads the page tree, stages file changes
+//! `page.create`, `page.rename`, `page.setMarkdown`, `page.trash`, `page.restore`, `page.delete`
+//! and `page.emptyTrash` (commands.md §3, ADR 0014). Each reads the page tree, stages file changes
 //! and returns; the session commits them as one transaction and one undo step.
 
 use std::collections::HashSet;
@@ -10,9 +10,10 @@ use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
 use crate::ctx::Ctx;
+use crate::emoji;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::files::EntryKind;
-use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, scan};
+use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, case_folded, scan};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -21,8 +22,10 @@ use crate::session::Session;
 const TITLE_MAX: usize = 1_000;
 /// Whole-page Markdown, in bytes (commands.md §1.0: the page file limit, file-format §10).
 const MARKDOWN_MAX: usize = 10 << 20;
-/// An icon: one emoji, with room for joiners and modifiers.
-const ICON_MAX: usize = 32;
+/// The longest icon parameter, in characters (one emoji sequence).
+const ICON_MAX: usize = emoji::MAX_CHARS;
+/// What a refused icon is told.
+const NOT_AN_EMOJI: &str = "an icon is one emoji";
 /// The most folders a file may sit in below `pages/` (file-format §10).
 pub(super) const FOLDER_DEPTH_MAX: usize = 32;
 /// The most files one delete stages.
@@ -45,7 +48,27 @@ static RENAME_FIELDS: [Field; 3] = [
         description: "refuse when the page changed since this revision",
     },
 ];
+static SET_MARKDOWN_FIELDS: [Field; 3] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field {
+        name: "text",
+        kind: Kind::Text { max_bytes: MARKDOWN_MAX },
+        required: true,
+        description: "the whole file, front matter and body (at most 10 MiB)",
+    },
+    Field { name: "expectedRev", kind: Kind::String { max_len: 64 }, required: true, description: "the revision of the file the text was made from" },
+];
 static PAGE_FIELD: [Field; 1] = [Field { name: "page", kind: Kind::Id, required: true, description: "the page" }];
+static SET_ICON_FIELDS: [Field; 3] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "icon", kind: Kind::StringOrNull { max_len: ICON_MAX }, required: true, description: "one emoji; null removes the icon" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
 static DELETE_FIELDS: [Field; 2] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page; it must be in the trash" },
     Field {
@@ -104,10 +127,6 @@ fn title_param(p: &Map<String, Value>) -> Result<String, CmdError> {
     Ok(title.to_string())
 }
 
-fn usable_icon(i: &str) -> bool {
-    !(i.is_empty() || i.chars().count() > ICON_MAX || i.chars().any(|c| c.is_control() || c.is_whitespace()))
-}
-
 fn usable_title(t: &str) -> bool {
     t.chars().count() <= TITLE_MAX && !t.chars().any(char::is_control)
 }
@@ -116,7 +135,7 @@ pub(super) fn rev_of(bytes: &[u8]) -> String {
     digest(bytes).chars().take(10).collect()
 }
 
-fn timestamp(ms: u64) -> Result<String, CmdError> {
+pub(super) fn timestamp(ms: u64) -> Result<String, CmdError> {
     format_created(ms).ok_or_else(|| CmdError::new(ErrorCode::Io, "the clock is outside the years 0 to 9999").with_detail("reason", "clock"))
 }
 
@@ -125,20 +144,60 @@ pub(super) fn unsupported_order() -> CmdError {
         .with_detail("reason", "order_keys_unusable")
 }
 
+/// The bytes of a page's file. A folder without its page has no file, so it reads as empty
+/// without its path being opened: on a case-insensitive file system that path can name another
+/// file.
+pub(super) fn file_bytes(ctx: &Ctx<'_>, page: &Page) -> Result<Option<Vec<u8>>, CmdError> {
+    if page.adopted == Some(Adopted::Folder) {
+        return Ok(Some(Vec::new()));
+    }
+    ctx.read(&page.path)
+}
+
+/// The names in `folder`, case folded.
+pub(super) fn folded_names(ctx: &Ctx<'_>, folder: &str) -> Result<HashSet<String>, CmdError> {
+    Ok(ctx.list(folder)?.iter().map(|e| case_folded(&e.name)).collect())
+}
+
+/// Why the file of a folder without its page can never be written; `None` for every other page.
+/// `names` are the [`folded_names`] of the page's folder.
+pub(super) fn barred(page: &Page, names: &HashSet<String>) -> Option<CmdError> {
+    if page.adopted != Some(Adopted::Folder) {
+        return None;
+    }
+    let name = case_folded(page.path.rsplit('/').next().unwrap_or_default());
+    let error = if name == DB_FILE {
+        CmdError::new(ErrorCode::Unsupported, "a folder named `database` cannot become a page: its file would mark a database")
+            .with_detail("reason", "reserved_name")
+    } else if names.contains(&name) {
+        CmdError::new(ErrorCode::Io, format!("{}: a file with that name exists, in another case; nothing was written", page.path))
+            .with_detail("reason", "exists")
+    } else {
+        return None;
+    };
+    Some(error.with_detail("path", page.path.as_str()))
+}
+
 /// A page's file as text, checked: readable, UTF-8, no conflict markers (file-format §11), a
 /// front matter that is not oversized.
 pub(super) fn read_text(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
-    let bytes = ctx.read(&page.path)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
-    let text = String::from_utf8(bytes.clone()).map_err(|_| {
-        CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
-            .with_detail("path", page.path.as_str())
-            .with_detail("reason", "utf8")
-    })?;
+    let (text, bytes) = read_source(ctx, page)?;
     if frontmatter::has_conflict_markers(&text) {
         return Err(CmdError::new(ErrorCode::Conflict, format!("{} has conflict markers; an ordinary command never changes it", page.path))
             .with_detail("reason", "conflicted")
             .with_detail("path", page.path.as_str()));
     }
+    Ok((text, bytes))
+}
+
+/// The whole file of a page, conflict markers included.
+pub(super) fn read_source(ctx: &Ctx<'_>, page: &Page) -> Result<(String, Vec<u8>), CmdError> {
+    let bytes = file_bytes(ctx, page)?.ok_or_else(|| CmdError::new(ErrorCode::NotFound, format!("no page {}", page.id)))?;
+    let text = String::from_utf8(bytes.clone()).map_err(|_| {
+        CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
+            .with_detail("path", page.path.as_str())
+            .with_detail("reason", "utf8")
+    })?;
     Ok((text, bytes))
 }
 
@@ -166,12 +225,28 @@ pub(super) fn unreadable(page: &Page) -> CmdError {
         .with_detail("path", page.path.as_str())
 }
 
+/// The workspace's creation time when it is a `YYYY-MM-DDThh:mm:ssZ` timestamp. The manifest is a
+/// file anyone can edit, so nothing else is copied from it.
+fn workspace_created(ctx: &Ctx<'_>) -> Option<String> {
+    const SHAPE: &[u8] = b"0000-00-00T00:00:00Z";
+    let created = ctx.session().workspace()?.manifest().workspace.created.as_deref()?;
+    let fits = created.len() == SHAPE.len() && created.bytes().zip(SHAPE).all(|(c, s)| if *s == b'0' { c.is_ascii_digit() } else { c == *s });
+    fits.then(|| created.to_string())
+}
+
 /// The text of an adopted file after its first write: a front matter with the derived `id`, the
-/// `title` (the file stem unless the file has one) and `created` (now), then `key`, on top of the
-/// body bytes, which stay as they are (file-format §4.1, ADR 0015).
+/// `title` (the file stem unless the file has one) and `created`, then `key`, on top of the body
+/// bytes, which stay as they are (file-format §4.1, ADR 0015). Everything but `key` is the same
+/// on every clone, so that Git can merge two first writes: `created` is the workspace's, never the
+/// time of the write (ADR 0015, amendment US-L1-17).
 fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str, value: Option<&str>) -> Result<String, CmdError> {
     let fail = |e| front_matter_error(page, e);
-    let mut out = if kind == Adopted::NoFrontMatter {
+    if kind == Adopted::Folder
+        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+    {
+        return Err(error);
+    }
+    let mut out = if matches!(kind, Adopted::NoFrontMatter | Adopted::Folder) {
         let (bom, rest) = if text.starts_with('\u{FEFF}') { ("\u{FEFF}", text.get('\u{FEFF}'.len_utf8()..).unwrap_or("")) } else { ("", text) };
         let crlf = rest.contains("\r\n") && !rest.replace("\r\n", "").contains('\n');
         let eol = if crlf { "\r\n" } else { "\n" };
@@ -184,7 +259,13 @@ fn first_write(ctx: &Ctx<'_>, page: &Page, text: &str, kind: Adopted, key: &str,
         if name == key || frontmatter::read_entries(&out).map_err(fail)?.iter().any(|e| e.key == name) {
             continue;
         }
-        let v = if name == "title" { frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")) } else { timestamp(ctx.now_ms()?)? };
+        let v = match name {
+            "title" => frontmatter::scalar(page.meta.title.as_deref().unwrap_or("")),
+            _ => match workspace_created(ctx) {
+                Some(created) => created,
+                None => continue,
+            },
+        };
         out = frontmatter::set_key(&out, name, Some(&v)).map_err(fail)?;
     }
     frontmatter::set_key(&out, key, value).map_err(fail)
@@ -213,9 +294,9 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let title = title_param(p)?;
     let icon = p.get("icon").and_then(Value::as_str);
     if let Some(i) = icon
-        && !usable_icon(i)
+        && !emoji::is_single_emoji(i)
     {
-        return Err(invalid("icon", "an icon is one emoji, without spaces or control characters"));
+        return Err(invalid("icon", NOT_AN_EMOJI));
     }
     let (parent_ref, after_ref) = (id_param(p, "parent")?, id_param(p, "after")?);
     let (given, body) = frontmatter::split_front_matter(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
@@ -224,7 +305,8 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // parameters win. A value that would not be valid as a parameter is ignored.
     let given = given.unwrap_or_default();
     let title = if p.contains_key("title") { title } else { given.title.filter(|t| usable_title(t)).unwrap_or(title) };
-    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| usable_icon(i)) };
+    let icon_dropped = icon.is_none() && given.icon.as_deref().is_some_and(|i| !emoji::is_single_emoji(i));
+    let icon = if icon.is_some() { icon.map(str::to_string) } else { given.icon.filter(|i| emoji::is_single_emoji(i)) };
     let tree = scan(ctx)?;
     let (parent_id, after_id) = (resolved(&tree, parent_ref.as_ref(), "parent")?, resolved(&tree, after_ref.as_ref(), "after")?);
     let parent = parent_id.map(|id| tree.live(id, Some("parent"))).transpose()?;
@@ -258,21 +340,19 @@ fn create(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     ctx.write(&path, text.as_bytes());
     let mut result = json!({ "page": id.to_string(), "rev": rev_of(text.as_bytes()), "path": path });
     if dropped && let Some(o) = result.as_object_mut() {
-        let notice = json!({
-            "code": "front_matter_ignored",
-            "message": "The front matter in the Markdown was not kept, except its title and icon, and the parameters you gave win",
-        });
+        let message = if icon_dropped {
+            "The front matter in the Markdown was not kept, except its title; its icon is not one emoji and was not kept, and the parameters you gave win"
+        } else {
+            "The front matter in the Markdown was not kept, except its title and icon, and the parameters you gave win"
+        };
+        let notice = json!({ "code": "front_matter_ignored", "message": message });
         o.insert("notices".to_string(), json!([notice]));
     }
     Ok(result)
 }
 
-fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
-    let title = title_param(p)?;
-    let given = required_id(p, "page")?;
-    let tree = scan(ctx)?;
-    let id = tree.resolve(&given, "page")?;
-    let page = tree.live(id, Some("page"))?;
+/// The page's text and revision; `conflict` when `expectedRev` names another revision.
+fn read_expected(ctx: &Ctx<'_>, page: &Page, p: &Map<String, Value>) -> Result<(String, String), CmdError> {
     let (text, bytes) = read_text(ctx, page)?;
     let current = rev_of(&bytes);
     if let Some(want) = p.get("expectedRev").and_then(Value::as_str)
@@ -282,10 +362,124 @@ fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .with_detail("currentRev", current)
             .with_detail("path", page.path.as_str()));
     }
+    Ok((text, current))
+}
+
+fn set_icon(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let icon = p.get("icon").and_then(Value::as_str);
+    if icon.is_some_and(|i| !emoji::is_single_emoji(i)) {
+        return Err(invalid("icon", NOT_AN_EMOJI));
+    }
+    let given = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (text, current) = read_expected(ctx, page, p)?;
+    // Nothing to write when the page already has that icon, or has no `icon` line to remove.
+    let has = frontmatter::read_entries(&text).is_ok_and(|e| e.iter().any(|e| e.key == "icon"));
+    let same = match icon {
+        Some(i) => frontmatter::read_meta(&text).ok().and_then(|m| m.icon).is_some_and(|have| have == i),
+        None => !has && page.unreadable().is_none(),
+    };
+    let rev = if same { current } else { stage_key(ctx, page, &text, "icon", icon.map(frontmatter::scalar).as_deref())? };
+    Ok(json!({ "page": id.to_string(), "rev": rev }))
+}
+
+fn rename(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let title = title_param(p)?;
+    let given = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (text, current) = read_expected(ctx, page, p)?;
     let same = frontmatter::read_meta(&text).ok().and_then(|m| m.title).is_some_and(|t| t == title);
     let rev = if same { current } else { stage_key(ctx, page, &text, "title", Some(&frontmatter::scalar(&title)))? };
     // No page mentions another until the link index exists (US-L1-09).
     Ok(json!({ "page": id.to_string(), "rev": rev, "updatedMentions": [] }))
+}
+
+fn invalid_text(line: usize, what: &str) -> CmdError {
+    CmdError::invalid(Some("text"), format!("text, line {line}: {what}; nothing was written")).with_detail("line", line as u64)
+}
+
+/// The line of the first conflict marker.
+fn marker_line(text: &str) -> usize {
+    text.lines().position(|l| l.starts_with("<<<<<<<")).map_or(1, |i| i + 1)
+}
+
+/// Checks the front matter of `text`, a new content of `page`, and returns how the page stands
+/// with it: `None` when the text carries its id, else what the first write has to add
+/// (file-format §4.1). A page that has an id of its own keeps it.
+fn check_front_matter(tree: &Tree, page: &Page, text: &str) -> Result<(Id, Option<Adopted>), CmdError> {
+    let own = page.adopted.is_none();
+    let id_missing = || invalid_text(1, "the front matter must keep the id of this page");
+    match frontmatter::fence_state(text) {
+        frontmatter::FenceState::Absent if own => return Err(id_missing()),
+        frontmatter::FenceState::Absent => return Ok((page.id, Some(Adopted::NoFrontMatter))),
+        frontmatter::FenceState::TooLarge => return Err(invalid_text(1, "the front matter is over 64 KiB or 1,000 keys")),
+        frontmatter::FenceState::Unreadable => return Err(invalid_text(frontmatter::error_line(text), "the front matter cannot be read")),
+        frontmatter::FenceState::Closed => {}
+    }
+    let Some(line) = frontmatter::key_line(text, "id") else {
+        return if own { Err(id_missing()) } else { Ok((page.id, Some(Adopted::NoId))) };
+    };
+    // The whole entry, read as the scan reads it: more than a scalar there is no id.
+    let entries = frontmatter::read_entries(text).ok().unwrap_or_default();
+    let given = entries.iter().find(|e| e.key == "id").and_then(|e| match &e.value {
+        frontmatter::Value::Scalar(s) => Id::parse(s).ok(),
+        _ => None,
+    });
+    let Some(given) = given else { return Err(invalid_text(line, "the id is not an id")) };
+    if given == page.id {
+        return Ok((given, None));
+    }
+    // While a front matter cannot be read the page goes by an id derived from its path, so the
+    // id the repaired file holds is its own, unless another page has it.
+    if page.unreadable().is_some() && tree.find(given).is_empty() {
+        return Ok((given, None));
+    }
+    Err(invalid_text(line, "the id is not the id of this page"))
+}
+
+/// `page.setMarkdown`: the whole file is replaced (commands.md §3). Writing a file that holds
+/// conflict markers arrives with US-L1-13.
+fn set_markdown(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let given = required_id(p, "page")?;
+    let tree = scan(ctx)?;
+    let id = tree.resolve(&given, "page")?;
+    let page = tree.live(id, Some("page"))?;
+    let (old, bytes) = read_text(ctx, page)?;
+    let current = rev_of(&bytes);
+    let want = p.get("expectedRev").and_then(Value::as_str).unwrap_or("");
+    if want != current {
+        return Err(CmdError::new(ErrorCode::Conflict, format!("{} changed since revision {want}; nothing was written", page.path))
+            .with_detail("currentRev", current)
+            .with_detail("path", page.path.as_str()));
+    }
+    let new = p.get("text").and_then(Value::as_str).unwrap_or("");
+    if new == old {
+        return Ok(json!({ "page": id.to_string(), "rev": current, "conflicted": false }));
+    }
+    if frontmatter::has_conflict_markers(new) {
+        return Err(CmdError::new(ErrorCode::Unsupported, "a text with conflict markers cannot be saved yet; nothing was written")
+            .with_detail("reason", "conflicted")
+            .with_detail("line", marker_line(new) as u64));
+    }
+    if page.adopted == Some(Adopted::Folder)
+        && let Some(error) = barred(page, &folded_names(ctx, page.folder())?)
+    {
+        return Err(error);
+    }
+    let (new_id, adopted) = check_front_matter(&tree, page, new)?;
+    let text = match adopted {
+        None => new.to_string(),
+        Some(kind) => {
+            let target = Page { adopted: Some(kind), ..page.clone() };
+            keyed_text(ctx, &target, new, "id", Some(&new_id.to_string()))?
+        }
+    };
+    ctx.write(&page.path, text.as_bytes());
+    Ok(json!({ "page": new_id.to_string(), "rev": rev_of(text.as_bytes()), "conflicted": false }))
 }
 
 fn trash(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -396,7 +590,8 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             if found.is_empty() {
                 return Err(CmdError::new(ErrorCode::NotFound, format!("no page {id}")).with_detail("field", "page"));
             }
-            *found.iter().find(|c| c.path == path).ok_or_else(|| invalid("path", "not a copy of page"))?
+            // A folder without its page has no file: there is no copy to name.
+            *found.iter().find(|c| c.path == path && c.adopted != Some(Adopted::Folder)).ok_or_else(|| invalid("path", "not a copy of page"))?
         }
         None => {
             let page = tree.one(id, Some("page"))?;
@@ -419,7 +614,7 @@ fn empty_trash(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "deleted": deleted }))
 }
 
-pub(crate) fn specs() -> [CommandSpec; 6] {
+pub(crate) fn specs() -> [CommandSpec; 8] {
     let spec = |id, label, location, params, run| CommandSpec { id, label, location, shortcut: None, params, mutates: true, enabled, run };
     [
         CommandSpec {
@@ -427,6 +622,8 @@ pub(crate) fn specs() -> [CommandSpec; 6] {
             ..spec("page.create", "New page", "Page › New page", ParamsSchema(&CREATE_FIELDS), Handler::Apply(create))
         },
         spec("page.rename", "Rename page", "Page › Rename", ParamsSchema(&RENAME_FIELDS), Handler::Apply(rename)),
+        spec("page.setIcon", "Set page icon", "Page › Icon", ParamsSchema(&SET_ICON_FIELDS), Handler::Apply(set_icon)),
+        spec("page.setMarkdown", "Set page Markdown", "Page › Source", ParamsSchema(&SET_MARKDOWN_FIELDS), Handler::Apply(set_markdown)),
         spec("page.trash", "Move page to trash", "Page › Move to trash", ParamsSchema(&PAGE_FIELD), Handler::Apply(trash)),
         spec("page.restore", "Restore page", "Trash › Restore", ParamsSchema(&PAGE_FIELD), Handler::Apply(restore)),
         spec("page.delete", "Delete page permanently", "Trash › Delete permanently", ParamsSchema(&DELETE_FIELDS), Handler::Apply(delete)),

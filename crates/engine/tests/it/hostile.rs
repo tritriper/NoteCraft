@@ -182,11 +182,25 @@ fn base_params(schema: &Value, path_base: &str) -> Value {
     Value::Object(o)
 }
 
+/// Strings that look like emoji: whole, broken, and endless.
+fn emoji_shaped() -> Vec<String> {
+    let mut v: Vec<String> = ["🎬", "🎬🎭", "🎬\u{200D}", "\u{200D}🎬", "\u{1F3FD}", "\u{1F1EB}", "\u{1F3F4}\u{E007F}", "#\u{20E3}", "\u{FE0F}"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    v.push("🎬\u{200D}".repeat(10_000));
+    v.push(format!("\u{1F3F4}{}", "\u{E0067}".repeat(10_000)));
+    v
+}
+
 /// Values chosen for one declared field.
 fn field_values(schema: &Value) -> Vec<Value> {
     let mut out = generic_values();
-    match schema["type"].as_str() {
+    // A nullable string (`["string","null"]`) is swept as a string too.
+    let nullable = schema["type"].as_array().is_some_and(|t| t.iter().any(|t| t == "string"));
+    match schema["type"].as_str().or(nullable.then_some("string")) {
         Some("string") => {
+            out.extend(emoji_shaped().into_iter().map(Value::String));
             let max = schema["maxLength"].as_u64().unwrap_or(1 << 20).min(1 << 20) as usize;
             out.push(json!("a".repeat(max + 1)));
             out.push(json!("é".repeat(max + 1)));
@@ -312,6 +326,11 @@ fn sample() -> Sample {
             ("pages/a.md", "---\ntitle: A\n---\nhello\n"),
             ("pages/b.md", "---\ntrashed: true\n---\n"),
             ("pages/db/rows/r.md", "row\n"),
+            // Foreign files (US-L1-17): a BOM, CRLF, nothing, a lone divider.
+            ("pages/bom.md", "\u{feff}text\n"),
+            ("pages/crlf.md", "one\r\ntwo\r\n"),
+            ("pages/empty.md", ""),
+            ("pages/dashes.md", "---"),
             ("pages/live-xxxxxxx1.md", &live),
             ("pages/gone-xxxxxxx2.md", &trashed),
         ],

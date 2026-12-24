@@ -42,6 +42,10 @@ pub enum Kind {
     Id,
     /// An item id or `null` (`null` means something, like the root: absent is a different thing).
     IdOrNull,
+    /// A string of at most `max_len` characters, or `null` (`null` means something, like "remove").
+    StringOrNull {
+        max_len: usize,
+    },
     Enum(&'static [&'static str]),
     Array {
         items: &'static Kind,
@@ -174,6 +178,11 @@ fn validate_value(kind: &Kind, v: &Value, path: &str) -> Result<(), CmdError> {
                 validate_value(&Kind::Id, v, path)?;
             }
         }
+        Kind::StringOrNull { max_len } => {
+            if !v.is_null() {
+                validate_value(&Kind::String { max_len: *max_len }, v, path)?;
+            }
+        }
         Kind::Enum(options) => {
             let s = v.as_str().ok_or_else(|| wrong(path, "a string", v))?;
             if !options.contains(&s) {
@@ -223,6 +232,7 @@ fn kind_schema(kind: &Kind) -> Value {
         Kind::Bool => json!({ "type": "boolean" }),
         Kind::Id => json!({ "type": "string", "minLength": SHORT_MIN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
         Kind::IdOrNull => json!({ "type": ["string", "null"], "minLength": SHORT_MIN, "maxLength": Id::LEN, "pattern": ID_PATTERN }),
+        Kind::StringOrNull { max_len } => json!({ "type": ["string", "null"], "maxLength": (*max_len).min(MAX_STRING_BYTES) }),
         Kind::Enum(options) => json!({ "type": "string", "enum": options }),
         Kind::Array { items, max_items } => {
             json!({ "type": "array", "items": kind_schema(items), "maxItems": (*max_items).min(MAX_ARRAY_ITEMS) })

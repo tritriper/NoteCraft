@@ -7,6 +7,7 @@ mod gate_2_3;
 mod hostile;
 mod lock;
 mod mcp;
+mod mcp_pages;
 mod notices;
 mod pages;
 mod support;

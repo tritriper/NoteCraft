@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 19 of 143.
+Covered: 28 of 143.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,24 +31,24 @@ Covered: 19 of 143.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (13 of 48 covered)
+## L1 — Pages (22 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
 - [x] F-PG-03 — Trash, restore, permanently delete, empty trash (P)
 - [x] F-PG-04 — Page tree: nest, move, reorder; cycles refused (P)
 - [x] F-PG-05 — Read a page with its revision (P)
-- [ ] F-PG-06 — Page icon (emoji) (P)
-- [ ] F-PG-07 — Duplicate a page (P)
+- [x] F-PG-06 — Page icon (emoji) (P)
+- [x] F-PG-07 — Duplicate a page (P)
 - [x] F-BL-01 — Paragraphs and headings 1–3 (P)
 - [ ] F-BL-02 — Inline marks: bold, italic, strikethrough, code, links (P)
-- [ ] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
-- [ ] F-BL-04 — To-dos (P)
-- [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs and headings only; quote is a later story
+- [x] F-BL-03 — Bulleted and numbered lists, indent and outdent (P)
+- [x] F-BL-04 — To-dos (P)
+- [ ] F-BL-05 — Quote (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story
 - [ ] F-BL-06 — Callout (kind and optional emoji) (P)
 - [ ] F-BL-07 — Code block with language and highlighting (P)
-- [ ] F-BL-08 — Divider (P) — not yet: block.insert makes paragraphs and headings only; divider is a later story
-- [ ] F-BL-09 — Toggle (collapsible block with children) (P) — not yet: block.insert makes paragraphs and headings only; toggle is a later story
+- [ ] F-BL-08 — Divider (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story
+- [ ] F-BL-09 — Toggle (collapsible block with children) (P) — not yet: block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story
 - [ ] F-BL-10 — Image (copied into the workspace) (P)
 - [ ] F-BL-11 — File attachment (P)
 - [ ] F-BL-12 — Simple table (P)
@@ -63,16 +63,16 @@ Covered: 19 of 143.
 - [x] F-SR-01 — Full-text search with ranking and highlights (all)
 - [x] F-SR-02 — Quick-open palette by title (all)
 - [ ] F-GT-02 — Lossless Markdown round trip; hand edits read back (P)
-- [ ] F-GT-03 — External changes detected and reloaded (all)
+- [ ] F-GT-03 — External changes detected and reloaded (all) — not yet: watcher, rescan on focus and open-page reload are US-L1-13
 - [ ] F-GT-04 — Git conflicts on pages detected, shown read-only, never overwritten (in-app resolution: V2, US-L5-25) (P)
-- [ ] F-AG-04 — Pages through MCP: read, write, replace a section (P)
-- [ ] F-UI-02 — Sidebar page tree and page editor (P, UI) — not yet: editor is read-only until US-L1-03 phase B
-- [ ] F-GT-10 — Adopt foreign Markdown files (P) — not yet: US-L1-17
+- [x] F-AG-04 — Pages through MCP: read, write, replace a section (P)
+- [x] F-UI-02 — Sidebar page tree and page editor (P, UI)
+- [x] F-GT-10 — Adopt foreign Markdown files (P)
 - [ ] F-BL-20 — Lazy block ids (P)
-- [ ] F-PG-10 — Order keys after merges (P) — not yet: merge behaviour is US-L1-19
+- [x] F-PG-10 — Order keys after merges (P)
 - [x] F-SR-05 — Accent- and case-insensitive search (all)
 - [ ] F-GT-11 — Reader limits, pathological corpus, fuzzing (all)
-- [ ] F-BL-21 — Source mode for a page (P)
+- [x] F-BL-21 — Source mode for a page (P)
 - [ ] F-BL-22 — Copy and paste Markdown and HTML (P)
 - [ ] F-UI-10 — Application shell (all)
 - [ ] F-UI-11 — Keymap as data and shortcut help (all, UI)
@@ -110,7 +110,7 @@ Covered: 19 of 143.
 - [ ] F-VW-05 — Several saved views per database (D)
 - [ ] F-VW-06 — Columns: visibility, order, width (D)
 - [ ] F-GT-05 — One file per row; merge-friendly schema and views (D)
-- [ ] F-GT-06 — Rebuildable cache; 100,000-row performance (D)
+- [ ] F-GT-06 — Rebuildable cache; 100,000-row performance (D) — not yet: the rebuildable cache is US-L2-14
 - [ ] F-GT-07 — Conflicts on rows, schemas and views detected, shown read-only (resolution: V2) (D)
 - [ ] F-AG-05 — Databases through MCP (D)
 - [ ] F-DB-20 — Performance spike: 100,000 rows (D)

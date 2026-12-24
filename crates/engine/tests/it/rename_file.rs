@@ -193,6 +193,29 @@ fn an_adopted_file_gains_its_short_id_and_keeps_its_identity() {
 }
 
 #[test]
+fn a_folder_without_a_page_gets_a_page_that_keeps_its_id_and_children() {
+    let w = &mut W::new();
+    w.put("pages/Loose/idea.md", "idea\n");
+    w.ok("workspace.rescan", json!({}));
+    let before = w.tree();
+    let items = w.ok("page.list", json!({}))["items"].clone();
+    let node = items[0]["id"].clone();
+    let r = w.ok("page.renameFile", json!({ "page": node }));
+    let path = r["path"].as_str().unwrap().to_string();
+    assert!(path.starts_with("pages/loose-"), "{path}");
+    let text = w.read(&path);
+    assert!(text.contains(&format!("id: {}\n", node.as_str().unwrap())) && text.contains("title: Loose\n"), "{text}");
+    let after = w.tree();
+    let kept = format!("{}/idea.md", path.strip_suffix(".md").unwrap());
+    assert!(after[&kept].as_ref().unwrap().ends_with(b"idea\n"));
+    assert_eq!(after.len(), 3, "the page, its folder and the file in it: {:?}", after.keys());
+    let items = w.ok("page.list", json!({ "depth": 2 }))["items"].clone();
+    assert_eq!((&items[0]["id"], items[0]["children"].as_array().unwrap().len()), (&node, 1));
+    w.ok("edit.undo", json!({}));
+    assert_eq!(w.tree(), before);
+}
+
+#[test]
 fn a_name_that_already_matches_writes_nothing_and_keeps_the_rev() {
     let w = &mut W::new();
     let made = w.ok("page.create", json!({ "title": "Same" }));
