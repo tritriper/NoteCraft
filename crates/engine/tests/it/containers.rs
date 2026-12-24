@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::support::*;
 
-struct W {
+pub(crate) struct W {
     _dir: TempDir,
     ws: PathBuf,
     s: Session,
@@ -20,7 +20,7 @@ struct W {
 
 impl W {
     /// A workspace with one page whose body is exactly `body`.
-    fn new(body: &str) -> W {
+    pub(crate) fn new(body: &str) -> W {
         let dir = TempDir::new();
         let project = dir.path().join("proj");
         std::fs::create_dir_all(&project).unwrap();
@@ -39,39 +39,39 @@ impl W {
         W { _dir: dir, ws, s, page, path, head }
     }
 
-    fn run(&mut self, id: &str, mut params: Value) -> Result<Value, CmdError> {
+    pub(crate) fn run(&mut self, id: &str, mut params: Value) -> Result<Value, CmdError> {
         if id.starts_with("block.") || id == "select.set" || id == "page.get" {
             params["page"] = json!(self.page);
         }
         self.s.run(id, &params, &Actor::app())
     }
 
-    fn ok(&mut self, id: &str, params: Value) -> Value {
+    pub(crate) fn ok(&mut self, id: &str, params: Value) -> Value {
         self.run(id, params.clone()).unwrap_or_else(|e| panic!("{id} {params} failed: {e} on {:?}", self.body()))
     }
 
-    fn err(&mut self, id: &str, params: Value) -> CmdError {
+    pub(crate) fn err(&mut self, id: &str, params: Value) -> CmdError {
         let before = self.body();
         let e = self.run(id, params).expect_err("the command should fail");
         assert_eq!(self.body(), before, "a refused command writes nothing");
         e
     }
 
-    fn body(&self) -> String {
+    pub(crate) fn body(&self) -> String {
         let text = std::fs::read_to_string(self.ws.join(&self.path)).unwrap();
         text.strip_prefix(&self.head).unwrap_or_else(|| panic!("front matter changed: {text:?}")).to_string()
     }
 
-    fn blocks(&mut self) -> Vec<Value> {
+    pub(crate) fn blocks(&mut self) -> Vec<Value> {
         self.ok("page.get", json!({ "format": "blocks" }))["blocks"].as_array().unwrap().clone()
     }
 
-    fn id(&mut self, n: usize) -> String {
+    pub(crate) fn id(&mut self, n: usize) -> String {
         self.blocks()[n]["block"].as_str().unwrap().to_string()
     }
 
     /// The blocks as `type:depth:text`, the depth read from the `parent` links.
-    fn shape(&mut self) -> Vec<String> {
+    pub(crate) fn shape(&mut self) -> Vec<String> {
         let blocks = self.blocks();
         let mut depth: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         blocks

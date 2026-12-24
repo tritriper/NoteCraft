@@ -197,6 +197,7 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
     match command {
         "block.delete" => vec![block(1, json!({}))],
         "block.indent" => vec![block(3, json!({}))],
+        "block.move" => vec![block(1, json!({ "delta": -1 })), block(1, json!({ "after": null }))],
         "block.outdent" => vec![block(4, json!({}))],
         "block.insert" => vec![json!({ "page": C, "type": "paragraph", "markdown": "x" })],
         "block.setChecked" => vec![block(2, json!({ "checked": true }))],

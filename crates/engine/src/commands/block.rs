@@ -1,5 +1,5 @@
 //! `page.get`, `block.insert`, `block.setText`, `block.turnInto`, `block.delete`, `block.indent`,
-//! `block.outdent`, `block.setChecked`, `select.set` and `text.insert`, `text.delete`,
+//! `block.outdent`, `block.move`, `block.setChecked`, `select.set` and `text.insert`, `text.delete`,
 //! `text.splitBlock` (commands.md §3 and §4, US-L1-03 and US-L1-04, ADR 0018 and 0019).
 //!
 //! A page is read as the file says it (ADR 0011); a command changes the blocks it names and the
@@ -125,6 +125,29 @@ static TURN_FIELDS: [Field; 5] = [
 static BLOCK_FIELDS: [Field; 3] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
+static MOVE_FIELDS: [Field; 6] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "block", kind: Kind::Id, required: true, description: "the block to move, with what is under it" },
+    Field {
+        name: "after",
+        kind: Kind::IdOrNull,
+        required: false,
+        description: "the block it follows, at that block's level; null: first on the page, or first under parent",
+    },
+    Field {
+        name: "parent",
+        kind: Kind::Id,
+        required: false,
+        description: "the list item, quote, callout or toggle to put it under (last, unless after says where)",
+    },
+    Field { name: "delta", kind: Kind::Integer { min: -1, max: 1 }, required: false, description: "one place up (-1) or down (1)" },
     Field {
         name: "expectedRev",
         kind: Kind::String { max_len: 64 },
@@ -891,6 +914,96 @@ fn outdent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
+/// Where `block.move` puts a block.
+enum Place {
+    Delta(bool),
+    /// `after`: none for first; `parent`: what it goes under.
+    Named { after: bool, first: bool },
+}
+
+fn move_place(p: &Map<String, Value>) -> Result<Place, CmdError> {
+    let delta = p.get("delta").and_then(Value::as_i64);
+    let named = p.contains_key("after") || p.contains_key("parent");
+    match delta {
+        Some(_) if named => Err(invalid("delta", "give delta, or after and parent, not both")),
+        Some(0) => Err(invalid("delta", "delta is -1 (up) or 1 (down)")),
+        Some(d) => Ok(Place::Delta(d > 0)),
+        None if named => Ok(Place::Named { after: p.get("after").is_some_and(|v| !v.is_null()), first: p.get("after").is_some_and(Value::is_null) }),
+        None => Err(invalid("after", "say where the block goes: after, parent or delta")),
+    }
+}
+
+fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let place = move_place(p)?;
+    let mut open = open_param(ctx, p, true)?;
+    let i = open.find(p, "block")?;
+    let end = open.subtree_end(i).min(open.nodes.len());
+    let (depth, content) = open.node(i).map(|n| (n.depth, n.content.clone())).ok_or_else(CmdError::internal)?;
+    let at_depth = |open: &Open, at: usize| open.node(at).map_or(0, |n| n.depth);
+    // The position, among the blocks as they are, it goes before, and its new depth.
+    let (at, new_depth) = match place {
+        Place::Delta(down) => {
+            let edge = |which: &str| invalid("delta", &format!("this block is already the {which} at its level")).with_detail("reason", "at_edge");
+            let at = if down {
+                Some(end).filter(|e| *e < open.nodes.len() && at_depth(&open, *e) == depth).map(|e| open.subtree_end(e))
+            } else {
+                open.previous_sibling(i)
+            };
+            (at.ok_or_else(|| edge(if down { "last" } else { "first" }))?, depth)
+        }
+        Place::Named { after, first } => {
+            let parent = p.get("parent").map(|_| open.find(p, "parent")).transpose()?;
+            let after = if after { Some(open.find(p, "after")?) } else { None };
+            for (field, target) in [("parent", parent), ("after", after)] {
+                if target.is_some_and(|t| (i..end).contains(&t)) {
+                    let message = "a block cannot be moved into itself or into what it holds";
+                    return Err(invalid(field, message).with_detail("reason", "into_itself"));
+                }
+            }
+            let (at, new_depth) = match (after, parent) {
+                (Some(after), Some(parent)) if open.parent(after) != Some(parent) => {
+                    return Err(invalid("after", "this block is not a child of the parent given"));
+                }
+                (Some(after), _) => (open.subtree_end(after), at_depth(&open, after)),
+                (None, Some(parent)) => {
+                    let at = if first { parent + 1 } else { open.subtree_end(parent) };
+                    (at, at_depth(&open, parent).saturating_add(1))
+                }
+                (None, None) => (0, 0),
+            };
+            let holder = parent.or_else(|| after.and_then(|a| open.parent(a)));
+            if holder.and_then(|h| open.node(h)).is_some_and(|h| !h.content.holds(&content)) {
+                let field = if parent.is_some() { "parent" } else { "after" };
+                return Err(invalid(field, "a block there cannot be of this type").with_detail("reason", "not_held"));
+            }
+            (at, new_depth)
+        }
+    };
+    // Where it already is: nothing to write, and no step to undo.
+    if new_depth == depth && (at == i || at == end) {
+        return Ok(json!({ "rev": rev_of(open.text.as_bytes()) }));
+    }
+    let too_low =
+        open.nodes.iter().take(end).skip(i).any(|n| n.depth.saturating_sub(depth).saturating_add(new_depth) > depth_limit(&n.content));
+    if too_low {
+        return Err(too_deep("parent"));
+    }
+    let moved: Vec<Node> = open
+        .nodes
+        .drain(i..end)
+        .map(|mut n| {
+            n.depth = n.depth.saturating_sub(depth).saturating_add(new_depth);
+            n
+        })
+        .collect();
+    let len = moved.len();
+    let at = if at >= end { at - len } else { at };
+    // The first block after the place it left: the one that may have to change its form.
+    open.removed_at = Some(if at <= i { i + len } else { i });
+    open.nodes.splice(at.min(open.nodes.len())..at.min(open.nodes.len()), moved);
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+}
+
 fn set_checked(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let checked = p.get("checked").and_then(Value::as_bool).ok_or_else(|| invalid("checked", "required"))?;
     let mut open = open_param(ctx, p, true)?;
@@ -1455,7 +1568,7 @@ fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     apply_inline(ctx, c, &defs, change)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 17] {
+pub(crate) fn specs() -> [CommandSpec; 18] {
     let spec = |id, label, location, shortcut, params, mutates, enabled, run| CommandSpec {
         id,
         label,
@@ -1473,6 +1586,7 @@ pub(crate) fn specs() -> [CommandSpec; 17] {
         spec("block.setProps", "Set block properties", "Block › Properties", None, &SET_PROPS_FIELDS, true, enabled, set_props),
         spec("block.turnInto", "Turn block into", "Block › Turn into", Some("Mod+/"), &TURN_FIELDS, true, enabled, turn_into),
         spec("block.delete", "Delete block", "Block › Delete", None, &BLOCK_FIELDS, true, enabled, delete),
+        spec("block.move", "Move block", "Block › Move", Some("Mod+Shift+Up"), &MOVE_FIELDS, true, enabled, move_block),
         spec("block.indent", "Indent block", "Block › Indent", Some("Tab"), &BLOCK_FIELDS, true, enabled, indent),
         spec("block.outdent", "Outdent block", "Block › Outdent", Some("Shift+Tab"), &BLOCK_FIELDS, true, enabled, outdent),
         spec("block.setChecked", "Tick to-do", "Block › Tick to-do", Some("Mod+Enter"), &CHECK_FIELDS, true, enabled, set_checked),
