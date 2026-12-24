@@ -11,7 +11,7 @@ use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
-use crate::commands::{UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
+use crate::commands::{UI_BLOCK_MENU, UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::shortcut;
 use crate::source;
@@ -63,11 +63,11 @@ fn titled(icon: Option<&str>, title: &str) -> String {
 }
 
 /// Said of an icon that is not drawn (US-L1-16): the fonts have no glyph for it.
-pub(crate) const NO_EMOJI_FONT: &str = "the app's font does not have this emoji";
+const NO_EMOJI_FONT: &str = "the app's font does not have this emoji";
 
 /// Whether the icon can be drawn without a replacement box. On the web the browser draws what the
 /// installed fonts lack, and egui's check does not count it.
-pub(crate) fn drawable(ctx: &egui::Context, icon: &str) -> bool {
+fn drawable(ctx: &egui::Context, icon: &str) -> bool {
     // A variation selector has no glyph of its own in a font: the shaper takes it with its base.
     let font = egui::FontId::proportional(1.0);
     cfg!(target_arch = "wasm32") || ctx.fonts_mut(|f| icon.chars().all(|c| c == '\u{FE0F}' || f.has_glyph(&font, c)))
@@ -133,6 +133,11 @@ impl NotecraftApp {
             .collect();
         if self.command_enabled(UI_PALETTE) {
             bound.push((UI_PALETTE, Modifiers::COMMAND, Key::P, json!({ "mode": "pages" })));
+        }
+        // The other keys of the block menu (SPEC §5.1.4).
+        if self.command_enabled(UI_BLOCK_MENU) {
+            bound.push((UI_BLOCK_MENU, Modifiers::SHIFT, Key::F10, json!({})));
+            bound.push((UI_BLOCK_MENU, Modifiers::NONE, Key::Menu, json!({})));
         }
         // The more specific shortcut first: `Shift+F6` before `F6`.
         bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));

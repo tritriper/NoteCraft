@@ -61,10 +61,8 @@ pub(crate) fn language_name(language: &str) -> String {
 /// The text of the button over a callout or a code block; none for other blocks.
 pub(crate) fn header(block: &Block) -> Option<String> {
     match block.kind {
-        BlockType::Callout => {
-            let icon = block.icon.as_deref().map(|i| format!("{i} ")).unwrap_or_default();
-            Some(format!("{icon}{}", kind_name(&block.info)))
-        }
+        // Its emoji is in its text.
+        BlockType::Callout => Some(kind_name(&block.info).to_owned()),
         BlockType::Code => Some(format!("{}: {}", tr("Language"), language_name(&block.info))),
         _ => None,
     }

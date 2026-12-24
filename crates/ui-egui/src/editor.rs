@@ -21,7 +21,6 @@ use std::sync::Arc;
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
 use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
-use crate::shell::{NO_EMOJI_FONT, drawable};
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 
 /// What a block of the open page is.
@@ -837,11 +836,7 @@ impl NotecraftApp {
                     let _ = self.run_command("text.delete", &json!({ "direction": direction, "unit": unit }));
                 }
             }
-            Input::Key(Key::Tab, mods) => {
-                if !self.tab_key(n, mods.shift) {
-                    return false;
-                }
-            }
+            Input::Key(Key::Tab, mods) => self.tab_key(n, mods.shift),
             Input::Heading(level) => self.turn_into_heading(n, level),
             Input::Mark(mark) => {
                 if virtual_line || self.caret().is_none_or(|c| c.1 == c.2) {
@@ -942,13 +937,12 @@ impl NotecraftApp {
         }
     }
 
-    /// Tab or Shift+Tab in block `n`; `false` leaves the text.
-    fn tab_key(&mut self, n: usize, shift: bool) -> bool {
+    /// Tab or Shift+Tab in block `n`.
+    fn tab_key(&mut self, n: usize, shift: bool) {
         match self.kind_at(n) {
-            // In code Tab is a character; Shift+Tab leaves the text, as Escape does.
-            Some(BlockType::Code) if shift => return false,
+            // In code Tab and Shift+Tab indent the lines; Escape and F6 leave the text.
             Some(BlockType::Code) => {
-                let _ = self.run_command("text.insert", &json!({ "text": "\t" }));
+                let _ = self.run_command(if shift { "text.outdentLines" } else { "text.indentLines" }, &json!({}));
             }
             kind => {
                 // A list item keeps what the command said.
@@ -958,7 +952,6 @@ impl NotecraftApp {
                 }
             }
         }
-        true
     }
 
     /// Runs a formatting command; when it found nothing to change the status line says so.
@@ -1335,7 +1328,7 @@ impl NotecraftApp {
                 used = Some((n, if b.kind == BlockType::Toggle { Control::Switch } else { Control::Tick }));
             }
             if let Some(title) = title
-                && self.header_button(ui, id, rect, (&title, block.and_then(|b| b.icon.as_deref())), editable)
+                && self.header_button(ui, id, rect, &title, editable)
             {
                 used = Some((n, Control::Menu));
             }
@@ -1472,10 +1465,10 @@ impl NotecraftApp {
                         (false, false) => tr("Editable text. Toggle, closed. Control+Enter opens."),
                     },
                     Some(BlockType::Code) if mac => {
-                        tr("Editable code. Tab types a tab; Command+Enter leaves the block; Command+Shift+Enter picks the language; Escape leaves the text.")
+                        tr("Editable code. Tab and Shift+Tab indent; Command+Enter leaves the block; Command+Shift+Enter picks the language; Escape leaves the text.")
                     }
                     Some(BlockType::Code) => {
-                        tr("Editable code. Tab types a tab; Control+Enter leaves the block; Control+Shift+Enter picks the language; Escape leaves the text.")
+                        tr("Editable code. Tab and Shift+Tab indent; Control+Enter leaves the block; Control+Shift+Enter picks the language; Escape leaves the text.")
                     }
                     Some(BlockType::Callout) if mac => tr("Editable text. Command+Shift+Enter changes the kind and emoji."),
                     Some(BlockType::Callout) => tr("Editable text. Control+Shift+Enter changes the kind and emoji."),
@@ -1569,14 +1562,11 @@ impl NotecraftApp {
 
     /// The button over a callout (its kind) or a code block (its language), which opens its menu.
     /// `true`: clicked.
-    fn header_button(&self, ui: &mut Ui, id: Id, rect: Rect, (title, icon): (&str, Option<&str>), editable: bool) -> bool {
+    fn header_button(&self, ui: &mut Ui, id: Id, rect: Rect, title: &str, editable: bool) -> bool {
         use craft_theme::ColorToken as C;
         let m = self.metrics;
         let colour = self.colour(C::TextNormal, ui.visuals().text_color());
-        // An emoji the fonts cannot draw is left out of the picture, not of the name.
-        let lost = icon.filter(|i| !drawable(ui.ctx(), i));
-        let shown = lost.map_or(title, |i| title.strip_prefix(i).map_or(title, str::trim_start));
-        let galley = ui.painter().layout_no_wrap(shown.to_owned(), FontId::proportional(m.caption_size), colour);
+        let galley = ui.painter().layout_no_wrap(title.to_owned(), FontId::proportional(m.caption_size), colour);
         let at = rect.min + vec2(m.gap, m.gap / 2.0);
         let size = vec2(galley.size().x + 2.0 * m.gap, m.control_height - m.gap / 2.0);
         let area = Rect::from_min_size(at, size);
@@ -1586,11 +1576,7 @@ impl NotecraftApp {
         let line = if resp.has_focus() || resp.hovered() { C::LineFocus } else { C::LineBorder };
         ui.painter().rect_stroke(area, m.radius, Stroke::new(m.stroke_thin, self.colour(line, colour)), StrokeKind::Inside);
         ui.painter().galley(pos2(at.x + m.gap, area.center().y - galley.size().y / 2.0), galley, colour);
-        let clicked = resp.clicked();
-        if lost.is_some() {
-            resp.on_hover_text(tr(NO_EMOJI_FONT));
-        }
-        clicked
+        resp.clicked()
     }
 
     /// Draws a list item's bullet, number or checkbox, or a toggle's triangle. `true`: the checkbox

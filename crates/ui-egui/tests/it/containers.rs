@@ -69,7 +69,7 @@ fn typed(p: &mut Page, text: &str) {
 
 #[test]
 fn at_l1_05_a_every_block_is_drawn_with_its_role_name_and_children() {
-    let body = "> q\n>\n> in quote\n\n> [!WARNING] 🔥\n> careful\n\n```rust\nfn a() {}\n```\n\n---\n\n<details>\n<summary>more</summary>\n\nhidden\n\n</details>\n";
+    let body = "> q\n>\n> in quote\n\n> [!WARNING]\n> 🔥 careful\n\n```rust\nfn a() {}\n```\n\n---\n\n<details>\n<summary>more</summary>\n\nhidden\n\n</details>\n";
     let mut p = Page::new("all", body);
     let b = seen(&p);
     let roles: Vec<Role> = b.iter().map(|b| b.role).collect();
@@ -116,8 +116,6 @@ fn an_unknown_language_is_kept_and_its_code_shown_as_plain_text() {
 #[test]
 fn at_l1_05_c_the_callout_kind_and_emoji_are_changed_by_keyboard() {
     let mut p = Page::new("callout", "intro\n\n> [!NOTE]\n> a\n");
-    // The fonts have no emoji: it is drawn as a box, as the app does.
-    p.h.ctx.set_missing_glyph_policy(egui::epaint::text::MissingGlyphPolicy::Tofu);
     walk(&mut p, 1);
     press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
     p.key(Key::Tab);
@@ -130,8 +128,8 @@ fn at_l1_05_c_the_callout_kind_and_emoji_are_changed_by_keyboard() {
     }
     p.type_text("🎬");
     p.key(Key::Enter);
-    assert_eq!(p.body(), "intro\n\n> [!TIP] 🎬\n> a\n");
-    assert_eq!(focused(&p), "a");
+    assert_eq!(p.body(), "intro\n\n> [!TIP]\n> 🎬 a\n");
+    assert_eq!(focused(&p), "🎬 a");
 }
 
 #[test]
@@ -206,21 +204,47 @@ fn marks_typed_at_the_start_make_blocks() {
 }
 
 #[test]
-fn tab_types_in_code_and_there_is_always_a_way_out() {
+fn tab_indents_code_shift_tab_takes_a_level_away_and_there_is_always_a_way_out() {
     let mut p = Page::new("code", "```\nx\n```\n");
     walk(&mut p, 0);
     p.key(Key::Tab);
-    assert_eq!(p.body(), "```\n\tx\n```\n");
-    assert!(!focused(&p).is_empty(), "Tab stays in the code");
+    assert_eq!(p.body(), "```\n    x\n```\n");
+    assert_eq!(focused(&p), "    x", "Tab stays in the code");
     press(&mut p.h, Modifiers::SHIFT, Key::Tab);
-    assert!(seen(&p).iter().all(|b| !b.focused), "Shift+Tab leaves");
-    walk(&mut p, 0);
-    p.key(Key::Escape);
-    p.key(Key::Tab);
-    assert!(seen(&p).iter().all(|b| !b.focused), "Escape then Tab leaves");
+    assert_eq!(p.body(), "```\nx\n```\n");
+    assert_eq!(focused(&p), "x", "and so does Shift+Tab");
+    for leave in [Modifiers::NONE, Modifiers::SHIFT] {
+        walk(&mut p, 0);
+        p.key(Key::Escape);
+        press(&mut p.h, leave, Key::Tab);
+        assert!(seen(&p).iter().all(|b| !b.focused), "Escape then {leave:?}+Tab leaves");
+    }
     walk(&mut p, 0);
     p.key(Key::F6);
     assert!(seen(&p).iter().all(|b| !b.focused), "F6 leaves");
+}
+
+#[test]
+fn the_block_menu_opens_with_each_of_its_keys() {
+    let mut p = Page::new("menukeys", "```\nx\n```\n");
+    for (mods, key) in [(MOD | Modifiers::SHIFT, Key::Enter), (Modifiers::SHIFT, Key::F10), (Modifiers::NONE, Key::Menu)] {
+        walk(&mut p, 0);
+        press(&mut p.h, mods, key);
+        assert!(p.h.query_by_label("Plain text").is_some(), "{mods:?} {key:?}");
+        p.key(Key::Escape);
+        assert!(p.h.query_by_label("Plain text").is_none(), "{mods:?} {key:?}");
+    }
+}
+
+#[test]
+fn at_l1_05_f_enter_in_an_empty_last_line_leaves_a_quote() {
+    let mut p = Page::new("leave", "> q\n>\n> a\n");
+    walk(&mut p, 1);
+    p.key(Key::End);
+    p.key(Key::Enter);
+    p.key(Key::Enter);
+    typed(&mut p, "out");
+    assert_eq!(p.body(), "> q\n>\n> a\n\nout\n");
 }
 
 #[test]
