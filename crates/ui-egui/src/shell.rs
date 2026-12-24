@@ -63,7 +63,7 @@ fn titled(icon: Option<&str>, title: &str) -> String {
 }
 
 /// Said of an icon that is not drawn (US-L1-16): the fonts have no glyph for it.
-const NO_EMOJI_FONT: &str = "emoji font not available yet";
+const NO_EMOJI_FONT: &str = "the app's font does not have this emoji";
 
 /// Whether the icon can be drawn without a replacement box. On the web the browser draws what the
 /// installed fonts lack, and egui's check does not count it.

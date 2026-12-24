@@ -5,8 +5,16 @@ Licensed under the MIT License or the Apache License, Version 2.0, at your optio
 
 Third-party material
 
-NoteCraft bundles no third-party assets yet. When it does, each one is listed here with its
+This repository holds no third-party asset files. When it does, each one is listed here with its
 license, and the per-file list (author, source, license) is in ATTRIBUTION.md.
+
+The program embeds the fonts of the `epaint_default_fonts` crate of
+https://github.com/storytold/egui, whose `fonts` folder holds their license texts:
+- Ubuntu Light, Ubuntu Font License 1.0;
+- Hack Regular, MIT License (Source Foundry Authors) and Bitstream Vera License;
+- Noto Emoji Regular, SIL Open Font License 1.1;
+- emoji-icon-font and egui-icons, a subset of it, MIT License (John Slegers).
+
 Rust crate dependencies keep their own licenses; their notices ship with their sources.
 
 The desktop window watches folders with these crates, used unmodified:
