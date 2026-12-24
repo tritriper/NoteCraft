@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::shell::{CMD_SHIFT, Scratch, item, open, press, registry, titles, workspace};
 
-const NO_FONT: &str = "emoji font not available yet";
+const NO_FONT: &str = "the app's font does not have this emoji";
 
 fn app_with(s: &Scratch) -> (NotecraftApp, Vec<String>) {
     let (project, ids) = workspace(s, &["Alpha", "Beta"]);
@@ -19,7 +19,7 @@ fn app_with(s: &Scratch) -> (NotecraftApp, Vec<String>) {
 }
 
 /// A harness that draws a missing glyph as a box, as the app does (egui_kittest panics on one by
-/// default, and the installed fonts have no emoji).
+/// default).
 fn harness_sized(app: NotecraftApp, size: egui::Vec2) -> Harness<'static, NotecraftApp> {
     let mut h = Harness::builder().with_size(size).build_ui_state(
         |ui, app: &mut NotecraftApp| {
@@ -75,13 +75,13 @@ fn painted(h: &Harness<'static, NotecraftApp>) -> Vec<String> {
 fn an_icon_the_fonts_cannot_draw_is_no_box_and_the_window_says_so() {
     let s = Scratch::new("icon-nofont");
     let (mut app, ids) = app_with(&s);
-    app.run_command("page.setIcon", &json!({ "page": ids[0], "icon": "🎬" })).unwrap();
+    app.run_command("page.setIcon", &json!({ "page": ids[0], "icon": "🥑" })).unwrap();
     app.run_command(UI_OPEN_PAGE, &json!({ "page": ids[0] })).unwrap();
     let mut h = crate::shell::harness_sized(app, vec2(1000.0, 640.0));
     assert!(painted(&h).iter().any(|t| t == "Alpha"), "{:?}", painted(&h));
-    assert!(!painted(&h).iter().any(|t| t.contains('🎬')), "{:?}", painted(&h));
+    assert!(!painted(&h).iter().any(|t| t.contains('🥑')), "{:?}", painted(&h));
     for role in [Role::TreeItem, Role::Document] {
-        let node = h.get_by_role_and_label(role, "🎬 Alpha");
+        let node = h.get_by_role_and_label(role, "🥑 Alpha");
         assert_eq!(node.accesskit_node().description().as_deref(), Some(NO_FONT), "{role:?}");
     }
     assert!(item(&h, Role::TreeItem, "Beta").accesskit_node().description().is_none());
@@ -95,12 +95,15 @@ fn an_icon_the_fonts_cannot_draw_is_no_box_and_the_window_says_so() {
 #[test]
 fn an_icon_the_fonts_can_draw_is_painted_before_the_title() {
     let s = Scratch::new("icon-drawn");
-    let (mut app, ids) = app_with(&s);
-    // A sign the text font has, in its emoji form.
-    app.run_command("page.setIcon", &json!({ "page": ids[0], "icon": "©\u{FE0F}" })).unwrap();
-    let h = crate::shell::harness_sized(app, vec2(1000.0, 640.0));
-    assert!(painted(&h).iter().any(|t| t == "©\u{FE0F} Alpha"), "{:?}", painted(&h));
-    assert!(item(&h, Role::TreeItem, "Alpha").accesskit_node().description().is_none());
+    let (app, ids) = app_with(&s);
+    let mut h = crate::shell::harness_sized(app, vec2(1000.0, 640.0));
+    // A picture, a symbol with the emoji selector, and a sign the text font has.
+    for icon in ["🎬", "❤\u{FE0F}", "©\u{FE0F}"] {
+        h.state_mut().run_command("page.setIcon", &json!({ "page": ids[0], "icon": icon })).unwrap();
+        h.run();
+        assert!(painted(&h).iter().any(|t| *t == format!("{icon} Alpha")), "{icon}: {:?}", painted(&h));
+        assert!(item(&h, Role::TreeItem, "Alpha").accesskit_node().description().is_none(), "{icon}");
+    }
 }
 
 #[test]
