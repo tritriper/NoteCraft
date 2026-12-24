@@ -607,10 +607,9 @@ impl NotecraftApp {
         }
         match input {
             Input::Text(text) => {
-                if !text.is_empty() && (!virtual_line || self.start_paragraph()) {
-                    if self.run_command("text.insert", &json!({ "text": text })).is_ok() {
-                        self.picker_trigger(&text);
-                    }
+                if !text.is_empty() && (!virtual_line || self.start_paragraph()) && self.run_command("text.insert", &json!({ "text": text })).is_ok()
+                {
+                    self.picker_trigger(&text);
                 }
             }
             Input::Key(Key::Escape, _) => return false,

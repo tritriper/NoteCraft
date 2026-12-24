@@ -329,8 +329,6 @@ pub const NOT_YET: &[(&str, &str)] = &[
     ("F-BL-05", "block.insert makes paragraphs, headings, lists and to-dos only; quote is a later story"),
     ("F-BL-08", "block.insert makes paragraphs, headings, lists and to-dos only; divider is a later story"),
     ("F-BL-09", "block.insert makes paragraphs, headings, lists and to-dos only; toggle is a later story"),
-    ("F-LK-01", "text.setLink links to a page; mentions and the page picker are US-L1-09"),
-    ("F-LK-03", "broken links are not shown yet (US-L1-09)"),
 ];
 
 /// Why a row is not covered although its commands exist, when it is listed in `NOT_YET`.

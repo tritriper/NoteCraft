@@ -388,7 +388,7 @@ impl NotecraftApp {
         let before: Vec<char> = text.chars().take(from).collect();
         let mut back = before.iter().rev();
         let len = match (typed.chars().last(), back.next(), back.next()) {
-            (Some('@'), Some('@'), b) if b.is_none_or(|c| !c.is_alphanumeric()) => 1,
+            (Some('@'), Some('@'), b) if b.is_none_or(|c| c.is_whitespace() || *c == '(') => 1,
             (Some('['), Some('['), Some('[')) => 2,
             _ => return,
         };
