@@ -21,6 +21,8 @@ pub(crate) const ROOT: &str = "pages";
 const MAX_DEPTH: usize = 64;
 /// The scan stops after this many entries.
 const MAX_ENTRIES: usize = 1_000_000;
+/// The reason of a page whose front matter cannot be used because it is conflicted.
+pub(crate) const CONFLICTED: &str = "conflicted";
 /// The file that makes a folder a database (L2): its folder is not scanned as pages.
 const DATABASE_FILE: &str = "database.md";
 
@@ -158,7 +160,22 @@ impl Source for DiskFiles {
 /// that has no workspace id.
 pub(crate) fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
     let bytes = src.head(path, MAX_BYTES + 8).ok()??;
-    let text = String::from_utf8_lossy(&bytes);
+    identify(&bytes, path, workspace_id)
+}
+
+/// The ids the two sides of a conflicted file give it, without repeats (file-format §11).
+pub(crate) fn conflict_ids(text: &str) -> Vec<Id> {
+    let (ours, theirs) = frontmatter::conflict_sides(text);
+    let id = |side: &str| frontmatter::read_meta(side).ok()?.id.and_then(|s| Id::parse(&s).ok());
+    let mut ids: Vec<Id> = [id(&ours), id(&theirs)].into_iter().flatten().collect();
+    ids.dedup();
+    ids
+}
+
+/// [`read_page`] of bytes already read. A conflicted file keeps its id when both sides give the
+/// same one; when they do not, it goes by the derived id until it is resolved.
+pub(crate) fn identify(bytes: &[u8], path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
+    let text = String::from_utf8_lossy(bytes);
     let stem = path.rsplit('/').next().and_then(strip_md).unwrap_or_default();
     let derived = || {
         let rel = path.strip_prefix(ROOT).and_then(|r| r.strip_prefix('/')).unwrap_or(path);
@@ -170,6 +187,20 @@ pub(crate) fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>
         }
         meta
     };
+    if frontmatter::has_conflict_markers(&text) {
+        let (ours, theirs) = frontmatter::conflict_sides(&text);
+        let read = |side: &str| frontmatter::read_meta(side).ok();
+        let (a, b) = (read(&ours), read(&theirs));
+        let id = |m: &Option<Meta>| m.as_ref().and_then(|m| m.id.as_deref()).and_then(|s| Id::parse(s).ok());
+        let (ia, ib) = (id(&a), id(&b));
+        if ia.is_some() || ib.is_some() {
+            let meta = by_stem(a.or(b).unwrap_or_default());
+            return match ia {
+                Some(one) if ia == ib => Some((one, meta, None)),
+                _ => Some((derived()?, meta, Some(Adopted::Unreadable(CONFLICTED)))),
+            };
+        }
+    }
     match frontmatter::fence_state(&text) {
         FenceState::Absent => Some((derived()?, by_stem(Meta::default()), Some(Adopted::NoFrontMatter))),
         _ if let Some(why) = front_matter_problem(&text) => Some((derived()?, by_stem(Meta::default()), Some(Adopted::Unreadable(why)))),
@@ -210,7 +241,9 @@ pub fn front_matter_problem(text: &str) -> Option<&'static str> {
 /// a `database.md` is left alone (databases are L2).
 pub(crate) fn scan(ctx: &Ctx<'_>) -> Result<Tree, CmdError> {
     let workspace_id = ctx.session().workspace().map(|w| w.manifest().id_text.clone());
-    scan_source(ctx, workspace_id.as_deref())
+    let tree = scan_source(ctx, workspace_id.as_deref())?;
+    ctx.note_scanned(&tree);
+    Ok(tree)
 }
 
 pub(crate) fn scan_source(src: &dyn Source, workspace_id: Option<&str>) -> Result<Tree, CmdError> {

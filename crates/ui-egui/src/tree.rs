@@ -2,7 +2,7 @@
 //! and the keyboard rules over those rows (AT-L1-02-d). Nothing here changes a page: a rule only
 //! says which command to run (rule 14).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -68,6 +68,8 @@ pub struct Tree {
     pub roots: Vec<Node>,
     pub expanded: HashSet<String>,
     pub cursor: Option<String>,
+    /// The pages shown with a conflict badge.
+    pub conflicted: HashSet<String>,
 }
 
 fn nodes(items: &Value, depth: usize) -> Vec<Node> {
@@ -92,6 +94,43 @@ fn nodes(items: &Value, depth: usize) -> Vec<Node> {
         .unwrap_or_default()
 }
 
+/// One row per id: files that carry the same id are one page of the tree (the page view names
+/// them all), and what lies below any of them is below that row.
+fn single(mut list: Vec<Node>) -> Vec<Node> {
+    /// The children of the repeated rows, by the id they go under.
+    type Extra = HashMap<String, Vec<Node>>;
+    fn prune(list: &mut Vec<Node>, seen: &mut HashSet<String>, extra: &mut Extra) {
+        list.retain_mut(|n| {
+            let first = seen.insert(n.id.clone());
+            if first {
+                prune(&mut n.children, seen, extra);
+            } else if !n.children.is_empty() {
+                extra.entry(n.id.clone()).or_default().append(&mut n.children);
+            }
+            first
+        });
+    }
+    /// Whether it attached anything.
+    fn attach(list: &mut [Node], seen: &mut HashSet<String>, extra: &mut Extra) -> bool {
+        let mut any = false;
+        for n in list {
+            if let Some(mut children) = extra.remove(&n.id) {
+                any = true;
+                prune(&mut children, seen, extra);
+                n.children.append(&mut children);
+            }
+            any |= attach(&mut n.children, seen, extra);
+        }
+        any
+    }
+    let (mut seen, mut extra) = (HashSet::new(), Extra::new());
+    prune(&mut list, &mut seen, &mut extra);
+    // A repeated row can lie below one that the walk has passed already: walk again for those,
+    // while a walk still attaches one.
+    while !extra.is_empty() && attach(&mut list, &mut seen, &mut extra) {}
+    list
+}
+
 fn count(list: &[Node]) -> usize {
     list.iter().map(|n| 1 + count(&n.children)).sum()
 }
@@ -111,7 +150,7 @@ fn collect_trashed(list: &[Node], out: &mut Vec<(String, String)>) {
 
 impl Tree {
     pub fn set(&mut self, items: &Value) {
-        self.roots = nodes(items, 0);
+        self.roots = single(nodes(items, 0));
         let live = |id: &String| find(&self.roots, id).is_some();
         let keep: HashSet<String> = self.expanded.iter().filter(|i| live(i)).cloned().collect();
         self.expanded = keep;
@@ -214,5 +253,28 @@ impl Tree {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, title: &str, children: Vec<Value>) -> Value {
+        json!({ "id": id, "title": title, "children": children })
+    }
+
+    // A repeated row found while attaching can belong under a row the walk has passed.
+    #[test]
+    fn no_row_is_lost_below_repeated_ids() {
+        let mut tree = Tree::default();
+        tree.set(&json!([
+            node("x", "X", vec![node("o", "Own", vec![])]),
+            node("a", "A", vec![]),
+            node("a", "B", vec![node("x", "X again", vec![node("k", "K", vec![])])]),
+        ]));
+        tree.expanded = ["x", "a"].map(String::from).into();
+        assert_eq!(tree.rows().iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["x", "o", "k", "a"]);
     }
 }

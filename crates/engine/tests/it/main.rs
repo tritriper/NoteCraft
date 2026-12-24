@@ -5,6 +5,7 @@ mod adopt;
 mod batch;
 mod batch_lock;
 mod catalog;
+mod conflicts;
 mod crash;
 mod failures;
 mod gate_2_1;

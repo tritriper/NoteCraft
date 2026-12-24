@@ -17,10 +17,11 @@ use super::page::{
     unsupported_order,
 };
 use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, files_below, resolver, rewritable, rewrite_copy};
+use crate::conflicts;
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
-use crate::pages::{Page, Tree, scan, strip_md};
+use crate::pages::{Page, Tree, duplicate as duplicate_id, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
 use crate::schema::{Field, Kind, ParamsSchema};
 use crate::session::Session;
@@ -188,6 +189,11 @@ fn duplicate(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         if let Some(slot) = paths.get_mut(i) {
             *slot = path;
         }
+    }
+
+    let doubled = conflicts::duplicated(&tree);
+    if let Some((q, _, _)) = planned.iter().find(|(q, _, _)| doubled.contains(&q.path)) {
+        return Err(duplicate_id(q.id, &tree.find(q.id)));
     }
 
     let resolver = resolver(&tree);

@@ -337,6 +337,17 @@ impl NotecraftApp {
         }
     }
 
+    /// The width kept free at the end of a block's rows for [`gone_mark`](Self::gone_mark).
+    pub(crate) fn gone_width(&self, text: &str) -> f32 {
+        let m = self.metrics;
+        let mark = |span: &Span| match self.links.target(&span.dest) {
+            Some(LinkTarget::Page { trashed: true, .. }) => m.body_size * 1.6 + tr("In trash").chars().count() as f32 * m.caption_size * 0.6 + m.gap,
+            Some(LinkTarget::Broken) => m.body_size * 1.6 + m.gap,
+            _ => 0.0,
+        };
+        self.spans_of(text).iter().map(mark).fold(0.0, f32::max)
+    }
+
     /// The mark at the end of the row of a link that leads nowhere or into the trash, so that colour
     /// and line are not all that says it: a warning sign, or the words "In trash".
     fn gone_mark(&self, ui: &mut Ui, id: Id, end: Pos2, state: Gone) {

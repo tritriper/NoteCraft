@@ -19,6 +19,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
+use crate::conflicts::Conflicted;
 use crate::links::{LinkAct, Menu, PageList, Picker, Span, spans};
 
 /// What a block of the open page is.
@@ -397,6 +398,12 @@ fn lead(app: &NotecraftApp, block: Option<&Block>) -> f32 {
     indent(app, block) + mark_width(app, block)
 }
 
+/// The width a block's text wraps at: what its mark and the mark of a link that leads nowhere leave.
+fn text_width(app: &NotecraftApp, block: Option<&Block>, wrap: f32) -> f32 {
+    let gone = block.filter(|b| b.kind != BlockType::Raw).map_or(0.0, |b| app.gone_width(&b.text));
+    (wrap - lead(app, block) - gone).max(1.0)
+}
+
 /// The font of a block's text.
 fn font_of(app: &NotecraftApp, block: Option<&Block>) -> FontId {
     let m = app.metrics;
@@ -518,7 +525,7 @@ fn styled(app: &NotecraftApp, block: &Block, wrap: f32, bold_only: bool) -> Layo
 
 /// How a block is drawn: its font, and the text laid out at a width.
 fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
-    let width = (wrap - lead(app, block)).max(1.0);
+    let width = text_width(app, block, wrap);
     match block {
         Some(b) if b.kind != BlockType::Raw && !b.text.is_empty() => ui.painter().layout_job(styled(app, b, width, false)),
         _ => {
@@ -539,7 +546,7 @@ impl NotecraftApp {
         let page = self.page.as_ref()?;
         match &page.body {
             Body::Blocks(b) => Some((page.id.as_str(), b.as_slice())),
-            Body::Missing(_) => None,
+            Body::Missing(_) | Body::Conflicted(_) => None,
         }
     }
 
@@ -586,6 +593,24 @@ impl NotecraftApp {
         let n = blocks.iter().position(|b| b.id == block)?;
         let len = blocks.get(n)?.text.chars().count();
         Some((n, sel.from.min(len), sel.to.min(len)))
+    }
+
+    /// The caret as (block position, from, to, block text), to find it again once the file has
+    /// been read anew.
+    pub(crate) fn kept_caret(&self) -> Option<(usize, usize, usize, String)> {
+        let (n, from, to) = self.caret()?;
+        Some((n, from, to, self.blocks()?.1.get(n)?.text.clone()))
+    }
+
+    /// Puts the caret back: in the nearest block with the same text, else at the same position.
+    pub(crate) fn restore_caret(&mut self, (n, from, to, text): &(usize, usize, usize, String)) {
+        let Some((_, blocks)) = self.blocks() else { return };
+        let same = blocks.iter().enumerate().filter(|(_, b)| b.text == *text).min_by_key(|(i, _)| i.abs_diff(*n)).map(|(i, _)| i);
+        let Some(at) = same.or_else(|| blocks.len().checked_sub(1).map(|last| last.min(*n))) else { return };
+        let len = blocks.get(at).map_or(0, |b| b.text.chars().count());
+        if self.editable_at(at) {
+            self.select(at, (*from).min(len), (*to).min(len));
+        }
     }
 
     /// The block to give focus when the editor is entered: the caret's, else the first editable.
@@ -1172,7 +1197,7 @@ impl NotecraftApp {
             }
             let bold = block
                 .filter(|b| !raw && b.text.contains(['*', '_']))
-                .map(|b| ui.painter().layout_job(styled(self, b, (wrap - lead(self, block)).max(1.0), true)));
+                .map(|b| ui.painter().layout_job(styled(self, b, text_width(self, block, wrap), true)));
             let moved = caret != self.editor.seen;
             let text = block.filter(|_| !raw);
             let drawn = text.map(|_| galley.clone());
@@ -1371,6 +1396,8 @@ impl NotecraftApp {
         }
         match self.session.run("page.get", &json!({ "page": id, "format": "blocks" }), &Actor::app()) {
             Ok(v) => {
+                // Read again after a change outside: what that cost is said.
+                self.say_cleared(&v);
                 let blocks = Block::list(&v);
                 // The definitions stand in blocks kept as written.
                 let raw: Vec<&str> =
@@ -1382,7 +1409,16 @@ impl NotecraftApp {
                 }
                 Body::Blocks(blocks)
             }
-            Err(e) => Body::Missing(e.message),
+            Err(e) => match e.details.get("reason").and_then(Value::as_str) {
+                Some("duplicate_id") => Body::Conflicted(Conflicted::duplicate(&e.details)),
+                Some("conflicted") => {
+                    let source = self.session.run("page.get", &json!({ "page": id, "format": "source" }), &Actor::app());
+                    let Ok(found) = source else { return Body::Missing(e.message) };
+                    let field = |key: &str| found.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+                    Body::Conflicted(Conflicted::Markers { path: field("path"), text: field("markdown") })
+                }
+                _ => Body::Missing(e.message),
+            },
         }
     }
 }

@@ -416,3 +416,40 @@ fn the_link_field_closes_with_its_page_and_an_address_stays_an_address() {
     key(&mut h, Key::Enter);
     assert!(a.body().contains(&format!("[Harbour org]({})", b.dest)), "{}", a.body());
 }
+
+/// The words at the end of the row stand beside the text, not on it.
+#[test]
+fn the_mark_of_a_trashed_link_leaves_room_for_the_text() {
+    let mut ws = Ws::new("room");
+    let b = ws.page("Harbour", "about\n");
+    let a = ws.page("Script", &format!("[Harbour]({}) {}\n", b.dest, "words that go on ".repeat(20)));
+    ws.run("page.trash", json!({ "page": b.id }));
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    let mark = h.get_by_label("In trash").rect();
+    let runs: Vec<_> = h.get_all_by_role(Role::TextRun).map(|n| n.rect()).collect();
+    assert!(runs.len() > 1, "the text wraps");
+    assert!(runs.iter().all(|r| r.max.x <= mark.min.x), "{mark:?} {runs:?}");
+}
+
+/// What another client reads or writes elsewhere leaves an open field alone and is seen here.
+#[test]
+fn commands_of_another_client_keep_the_link_field_and_refresh_linked_from() {
+    let mut ws = Ws::new("client");
+    let b = ws.page("Other", "nothing yet\n");
+    let a = ws.page("Script", "go there\n");
+    let mut h = ws.window(&a);
+    settle(&mut h);
+    at_end(&mut h, 0);
+    press(&mut h, Modifiers::COMMAND, Key::K);
+    h.state_mut().run_as("workspace.info", &json!({}), &Actor::cli(None)).unwrap();
+    h.run();
+    assert!(h.query_by_role(Role::TextInput).is_some(), "the field is still open");
+    key(&mut h, Key::Escape);
+
+    let blocks = h.state_mut().run_as("page.get", &json!({ "page": b.id, "format": "blocks" }), &Actor::cli(None)).unwrap();
+    let edit = json!({ "page": b.id, "block": blocks["blocks"][0]["block"], "markdown": format!("see [Script]({})", a.dest) });
+    h.state_mut().run_as("block.setText", &edit, &Actor::cli(None)).unwrap();
+    settle(&mut h);
+    assert!(h.query_by_role_and_label(Role::Button, "Other").is_some(), "Linked from lists the page just edited");
+}

@@ -120,6 +120,7 @@ fn at_l1_11_b_open_and_close_leave_every_file_outside_cache_and_local_unchanged(
     w.ok("workspace.info", json!({}));
     // Commands that scan the tree without changing the files these pages are.
     let created = w.ok("page.create", json!({ "title": "Fresh" }));
+    w.ok("page.trash", json!({ "page": created["page"] }));
     w.ok("page.delete", json!({ "page": created["page"], "path": created["path"] }));
     w.ok("workspace.close", json!({}));
 
