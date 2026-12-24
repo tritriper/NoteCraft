@@ -3,14 +3,16 @@
 //! supply: the selected page for a `page` id, a typed value for a string. Any other command is
 //! listed disabled with the reason (rule 15), never run half-filled.
 
-use notecraft_engine::{CommandSpec, Kind, Registry, Session};
+use notecraft_engine::{CommandSpec, Kind, Registry, Session, fold};
 use serde_json::{Map, Value};
 
 use crate::app::{Focus, tr};
 use crate::commands::{UI_INSPECT, UI_SCREENSHOT};
 
 /// Commands the palette will not run, with the reason it shows.
-const REFUSED: [(&str, &str); 3] = [
+const REFUSED: [(&str, &str); 5] = [
+    ("page.setMarkdown", "needs the whole text of the page: use Source mode"),
+    ("search.query", "use Mod+P"),
     ("page.move", "needs a page picker for the destination"),
     ("page.delete", "needs the trash view: use Open trash"),
     ("page.restore", "needs the trash view: use Open trash"),
@@ -80,11 +82,13 @@ pub struct Palette {
     pub selected: usize,
     pub prompt: Option<Prompt>,
     pub return_focus: Option<Focus>,
+    /// The pages listed for a query (id and title), so a frame without typing searches nothing.
+    pub found: Option<(String, Vec<(String, String)>)>,
 }
 
 impl Palette {
     pub fn new(return_focus: Option<Focus>, mode: Mode) -> Palette {
-        Palette { mode, query: String::new(), selected: 0, prompt: None, return_focus }
+        Palette { mode, query: String::new(), selected: 0, prompt: None, return_focus, found: None }
     }
 }
 
@@ -141,10 +145,11 @@ pub fn entries(registry: &Registry, session: &Session, page: Option<&str>, windo
         .collect()
 }
 
-/// Whether the letters of `query` appear in `title` in order, ignoring case.
+/// Whether the letters of `query` appear in `title` in order, ignoring case and accents.
 pub fn subsequence(query: &str, title: &str) -> bool {
-    let mut hay = title.chars().flat_map(char::to_lowercase);
-    query.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).all(|q| hay.any(|h| h == q))
+    let hay = fold(title);
+    let mut hay = hay.chars();
+    fold(query).chars().filter(|c| !c.is_whitespace()).all(|q| hay.any(|h| h == q))
 }
 
 #[cfg(test)]

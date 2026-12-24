@@ -17,6 +17,8 @@ mod pages_review;
 mod params;
 mod registry;
 mod roundtrip;
+mod search;
+mod source_mode;
 mod support;
 mod text_blocks;
 mod transactions;

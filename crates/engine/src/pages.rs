@@ -149,7 +149,7 @@ impl Source for DiskFiles {
 /// The page a file is: its own id when it has one, else the id derived from the workspace and
 /// the path (file-format §2.1). `None` when the file cannot be read, or is adopted in a session
 /// that has no workspace id.
-fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
+pub(crate) fn read_page(src: &dyn Source, path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
     let bytes = src.head(path, MAX_BYTES + 8).ok()??;
     let text = String::from_utf8_lossy(&bytes);
     let stem = path.rsplit('/').next().and_then(strip_md).unwrap_or_default();

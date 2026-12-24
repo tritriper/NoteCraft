@@ -55,6 +55,10 @@ pub trait Files {
     fn list(&self, _folder: &str) -> Result<Vec<DirEntry>, FileError> {
         Ok(Vec::new())
     }
+    /// When a file was last modified, in milliseconds since the Unix epoch, when the port knows.
+    fn modified(&self, _path: &str) -> Option<u64> {
+        None
+    }
     /// Creates or replaces a file.
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError>;
     /// Removes a file; removing an absent file is not an error.
@@ -150,6 +154,12 @@ impl Files for DiskFiles {
                 },
             })
             .collect())
+    }
+
+    fn modified(&self, path: &str) -> Option<u64> {
+        let target = rel(path).ok()?;
+        let at = std::fs::symlink_metadata(self.0.dir().join(target.as_str())).ok()?.modified().ok()?;
+        u64::try_from(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis()).ok()
     }
 
     fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {

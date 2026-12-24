@@ -205,12 +205,14 @@ fn a_folder_node_never_writes_over_a_file_whose_name_differs_only_in_case() {
     let node = w.id_of("Notes.md");
     assert_eq!(w.tree()["Notes"].0, node);
     assert_eq!(w.ok("page.get", json!({ "page": node }))["markdown"], json!(""));
+    let rev = w.ok("page.get", json!({ "page": node, "format": "source" }))["rev"].clone();
     let before = w.files();
     for (id, params) in [
         ("page.rename", json!({ "page": node, "title": "Other" })),
         ("page.trash", json!({ "page": node })),
         ("block.insert", json!({ "page": node, "type": "paragraph", "markdown": "more" })),
         ("page.move", json!({ "page": node, "parent": parent["page"] })),
+        ("page.setMarkdown", json!({ "page": node, "text": format!("---\nid: {node}\n---\nmore\n"), "expectedRev": rev })),
     ] {
         let e = w.err(id, params);
         assert_eq!((e.code.as_str(), e.details.get("reason").and_then(Value::as_str)), ("io", Some("exists")), "{id}: {e}");

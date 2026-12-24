@@ -325,7 +325,6 @@ pub const ROWS: &[Row] = &[
 /// which US-L1-03 registered for paragraphs and headings only.
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-PG-10", "merge behaviour is US-L1-19"),
-    ("F-UI-02", "editor is read-only until US-L1-03 phase B"),
     ("F-DB-03", "rows are L2"),
     ("F-GT-03", "watcher, rescan on focus and open-page reload are US-L1-13"),
     ("F-GT-06", "the rebuildable cache is US-L2-14"),

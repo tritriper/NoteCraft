@@ -3,5 +3,6 @@
 pub(crate) mod block;
 pub(crate) mod edit;
 pub(crate) mod page;
+pub(crate) mod search;
 pub(crate) mod tree;
 pub(crate) mod workspace;
