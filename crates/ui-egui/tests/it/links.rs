@@ -279,3 +279,140 @@ fn hostile_links_on_a_page_are_drawn_and_followed_without_failing() {
     key(&mut h, Key::Escape);
     assert_eq!(title(&h), "Script");
 }
+
+#[test]
+fn no_picker_opens_inside_a_link_or_inline_code_and_the_link_stays() {
+    for (body, rights) in [("[meet here](https://example.org)\n", 6), ("`a b` end\n", 3)] {
+        for trigger in ["@", "[["] {
+            let mut ws = Ws::new(&format!("inside-{rights}-{}", trigger.len()));
+            ws.page("Harbour", "about\n");
+            let a = ws.page("Script", body);
+            let mut h = ws.window(&a);
+            at_end(&mut h, 0);
+            press(&mut h, Modifiers::COMMAND, Key::Home);
+            for _ in 0..rights {
+                key(&mut h, Key::ArrowRight);
+            }
+            for c in trigger.chars() {
+                type_text(&mut h, &c.to_string());
+            }
+            assert!(h.query_by_role(Role::TextInput).is_none(), "{body} {trigger}");
+            let mut want = body.to_owned();
+            want.insert_str(rights, trigger);
+            assert_eq!(a.body(), want, "nothing but the typed characters changed");
+        }
+    }
+}
+
+#[test]
+fn a_page_taken_after_the_text_changed_changes_nothing_and_says_so() {
+    let mut ws = Ws::new("moved");
+    ws.page("Harbour", "about\n");
+    let a = ws.page("Script", "see\n");
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    type_text(&mut h, " ");
+    type_text(&mut h, "@");
+    let block = h.state_mut().run_command("page.get", &json!({ "page": a.id, "format": "blocks" })).unwrap()["blocks"][0]["block"].clone();
+    h.state_mut().run_command("block.setText", &json!({ "page": a.id, "block": block, "markdown": "other words here" })).unwrap();
+    h.run();
+    key(&mut h, Key::Enter);
+    assert_eq!(a.body(), "other words here\n");
+    assert!(h.state().status().contains("changed"), "{}", h.state().status());
+    assert!(h.query_by_role(Role::TextInput).is_none(), "the picker closes");
+}
+
+#[test]
+fn while_another_workspace_is_indexed_nothing_of_the_last_one_is_shown() {
+    let mut first = Ws::new("first");
+    let b = first.page("Harbour", "about\n");
+    first.page("Script", &format!("[Harbour]({})\n", b.dest));
+    let mut second = Ws::new("second");
+    let c = second.page("Elsewhere", "x\n");
+    second.run("workspace.close", json!({}));
+    std::fs::write(second.project.join("notecraft/pages/big.md"), "slow words here\n\n".repeat(500_000)).unwrap();
+    let mut h = first.window(&b);
+    h.get_by_role_and_label(Role::Button, "Script");
+    h.state_mut().run_command("workspace.open", &json!({ "path": second.project.to_str().unwrap() })).unwrap();
+    h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": c.id })).unwrap();
+    h.step();
+    h.step();
+    assert_eq!(h.state().session().index_status(), IndexStatus::Building);
+    assert!(h.query_by_role_and_label(Role::Button, "Script").is_none());
+    assert!(h.query_by_label_contains("being indexed").is_some());
+}
+
+#[test]
+fn in_a_read_only_workspace_a_link_is_followed_by_keyboard() {
+    let mut ws = Ws::new("ro");
+    let b = ws.page("Harbour", "about\n");
+    let a = ws.page("Script", &format!("see [Harbour]({})\n", b.dest));
+    ws.run("workspace.close", json!({}));
+    let mut app = NotecraftApp::new(registry());
+    app.run_command("workspace.open", &json!({ "path": ws.project.to_str().unwrap(), "readOnly": true })).unwrap();
+    app.run_command(UI_OPEN_PAGE, &json!({ "page": a.id })).unwrap();
+    let mut h = harness_sized(app, vec2(1000.0, 640.0));
+    settle(&mut h);
+    for _ in 0..20 {
+        if h.get_by_role_and_label(Role::Link, "Harbour").is_focused() {
+            break;
+        }
+        key(&mut h, Key::Tab);
+    }
+    assert!(h.get_by_role_and_label(Role::Link, "Harbour").is_focused(), "Tab reaches the link");
+    key(&mut h, Key::Enter);
+    assert_eq!(title(&h), "Harbour");
+}
+
+#[test]
+fn a_trashed_link_says_so_in_words_and_the_link_menu_needs_the_page_in_sight() {
+    let mut ws = Ws::new("trashed");
+    let b = ws.page("Harbour", "about\n");
+    let a = ws.page("Script", &format!("[Harbour]({})\n", b.dest));
+    ws.run("page.trash", json!({ "page": b.id }));
+    let mut h = ws.window(&a);
+    h.get_by_label("In trash");
+    at_end(&mut h, 0);
+    press(&mut h, Modifiers::COMMAND, Key::Home);
+    key(&mut h, Key::ArrowRight);
+    for (id, on, off) in [("ui.trash", json!({}), json!({ "show": false })), ("ui.sourceMode", json!({ "on": true }), json!({ "on": false }))] {
+        h.state_mut().run_command(id, &on).unwrap();
+        h.run();
+        assert!(h.state_mut().run_command("ui.linkMenu", &json!({})).is_err(), "{id}: nothing can be shown");
+        h.state_mut().run_command(id, &off).unwrap();
+        h.run();
+        assert!(h.query_by_role_and_label(Role::Button, "Remove link").is_none(), "{id}");
+    }
+    assert!(h.state_mut().run_command("ui.linkMenu", &json!({})).is_ok());
+}
+
+#[test]
+fn the_link_field_closes_with_its_page_and_an_address_stays_an_address() {
+    let mut ws = Ws::new("field");
+    let b = ws.page("Harbour org", "about\n");
+    let a = ws.page("Script", "go there\n");
+    let mut h = ws.window(&a);
+    at_end(&mut h, 0);
+    press(&mut h, Modifiers::COMMAND, Key::K);
+    h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": b.id })).unwrap();
+    h.run();
+    assert!(h.query_by_role(Role::TextInput).is_none(), "the field is gone with its page");
+    h.state_mut().run_command(UI_OPEN_PAGE, &json!({ "page": a.id })).unwrap();
+    h.run();
+    at_end(&mut h, 0);
+    for _ in 0..5 {
+        press(&mut h, Modifiers::SHIFT, Key::ArrowLeft);
+    }
+    press(&mut h, Modifiers::COMMAND, Key::K);
+    type_text(&mut h, "harbour.org");
+    key(&mut h, Key::Enter);
+    assert_eq!(a.body(), "go [there](harbour.org)\n");
+    // The page is the explicit choice.
+    at_end(&mut h, 0);
+    type_text(&mut h, " ");
+    press(&mut h, Modifiers::COMMAND, Key::K);
+    type_text(&mut h, "harbour.org");
+    key(&mut h, Key::ArrowDown);
+    key(&mut h, Key::Enter);
+    assert!(a.body().contains(&format!("[Harbour org]({})", b.dest)), "{}", a.body());
+}

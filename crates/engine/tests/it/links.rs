@@ -270,3 +270,121 @@ fn hostile_links_are_counted_or_ignored_and_nothing_fails() {
     run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "]( [ )" }));
     run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "" }));
 }
+
+#[test]
+fn a_link_to_a_file_that_is_there_and_is_no_page_is_not_broken() {
+    let mut w = W::new();
+    let a = w.page("Script", "x\n");
+    std::fs::write(w.ws.join("README.md"), "read me\n").unwrap();
+    std::fs::create_dir_all(w.ws.join(".notes")).unwrap();
+    std::fs::write(w.ws.join(".notes/kept.md"), "kept\n").unwrap();
+    assert_eq!(w.target(&a, "../README.md"), LinkTarget::File);
+    assert_eq!(w.target(&a, "../.notes/kept.md"), LinkTarget::File);
+    assert_eq!(w.target(&a, "../readme.md"), LinkTarget::Broken, "exact names only");
+    assert_eq!(w.target(&a, "../gone.md"), LinkTarget::Broken);
+}
+
+fn notices(r: &Value) -> Vec<String> {
+    r["notices"].as_array().into_iter().flatten().map(|n| format!("{} {}", n["code"].as_str().unwrap(), n["path"].as_str().unwrap())).collect()
+}
+
+#[test]
+fn a_rename_says_which_linking_pages_it_could_not_update() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let pages: Vec<P> = ["Latin", "Huge", "Many"].iter().map(|t| w.page(t, "")).collect();
+    let link = format!("[Harbour]({})\n", to(&b));
+    let head = |p: &P| w.text(p).split_once("\n---\n").map(|(h, _)| format!("{h}\n---\n")).unwrap();
+    let latin = [head(&pages[0]).into_bytes(), link.clone().into_bytes(), vec![0xE9, b'\n']].concat();
+    let huge = format!("{}{link}{}", head(&pages[1]), "y\n".repeat(6 << 20));
+    let many = format!("{}{}\n", head(&pages[2]), "[Harbour](h.md) ".repeat(100_001));
+    std::fs::write(w.ws.join(&pages[0].path), &latin).unwrap();
+    std::fs::write(w.ws.join(&pages[1].path), &huge).unwrap();
+    std::fs::write(w.ws.join(&pages[2].path), &many).unwrap();
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let r = run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Port" }));
+    assert_eq!(r["updatedMentions"], json!([]));
+    let said = notices(&r);
+    for p in &pages {
+        assert!(said.contains(&format!("mentions_not_updated {}", p.path)), "{}: {said:?}", p.path);
+    }
+}
+
+#[test]
+fn an_emptied_title_keeps_its_mentions_for_the_next_rename() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let a = w.page("Script", "");
+    w.set_body(&a, &format!("see [Harbour]({})\n", to(&b)));
+    run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "" }));
+    assert_eq!(w.body(&a), format!("see [Untitled]({})\n", to(&b)));
+    run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Port" }));
+    assert_eq!(w.body(&a), format!("see [Port]({})\n", to(&b)));
+}
+
+#[test]
+fn a_trashed_linking_page_is_updated_and_an_unreadable_one_stops_the_rename() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let a = w.page("Script", "");
+    w.set_body(&a, &format!("[Harbour]({})\n", to(&b)));
+    run(&mut w.s, "page.trash", json!({ "page": a.id }));
+    let r = run(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Port" }));
+    assert_eq!(r["updatedMentions"], json!([a.id]));
+    assert!(w.body(&a).contains("[Port]("));
+    std::fs::write(w.ws.join("pages/bad.md"), format!("---\nid: nonsense\n---\n[Port]({})\n", to(&b))).unwrap();
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let before = snapshot(&w.dir);
+    let e = fail(&mut w.s, "page.rename", json!({ "page": b.id, "title": "Quay" }));
+    assert_eq!(e.details["path"], "pages/bad.md");
+    assert_eq!(snapshot(&w.dir), before);
+}
+
+#[test]
+fn a_snippet_never_shows_cut_markdown() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "x\n");
+    let a = w.page("Script", "");
+    let long = format!("[far](https://example.org/{})", "long/".repeat(60));
+    w.set_body(&a, &format!("{long} **then** [Harbour]({}) and {long} again\n", to(&b)));
+    let snippet = w.backlinks(&b)[0]["snippet"].as_str().unwrap().to_string();
+    assert!(snippet.contains("then Harbour and far"), "{snippet}");
+    assert!(!snippet.contains("](") && !snippet.contains("long/") && !snippet.contains("**"), "{snippet}");
+}
+
+#[test]
+fn many_broken_links_list_their_folder_once() {
+    let dir = TempDir::new();
+    let links: String = (0..200).map(|i| format!("[x](gone{i}.md) ")).collect();
+    dir.put("pages/a.md", &format!("---\nid: 01ARZ3NDEKTSV4RRFF00000001\ntitle: A\n---\n{links}\n"));
+    let lists = Arc::new(AtomicUsize::new(0));
+    let files = Listing(DirFiles(dir.path().to_path_buf()), lists.clone());
+    let s = Session::with_files(Registry::builtin(), Box::new(files));
+    let dests: Vec<String> = (0..200).map(|i| format!("gone{i}.md")).collect();
+    let asked: Vec<&str> = dests.iter().map(String::as_str).collect();
+    s.link_targets("01ARZ3NDEKTSV4RRFF00000001", &asked[..1]).unwrap();
+    let before = lists.load(Ordering::Relaxed);
+    let found = s.link_targets("01ARZ3NDEKTSV4RRFF00000001", &asked).unwrap();
+    assert!(found.iter().all(|t| *t == LinkTarget::Broken));
+    let count = lists.load(Ordering::Relaxed) - before;
+    assert!(count < 10, "one listing per folder, not {count}");
+}
+
+/// Counts the folder listings.
+struct Listing(DirFiles, Arc<AtomicUsize>);
+
+impl Files for Listing {
+    fn read(&self, path: &str) -> Result<Option<Vec<u8>>, FileError> {
+        self.0.read(path)
+    }
+    fn write(&mut self, path: &str, bytes: &[u8]) -> Result<(), FileError> {
+        self.0.write(path, bytes)
+    }
+    fn remove(&mut self, path: &str) -> Result<(), FileError> {
+        self.0.remove(path)
+    }
+    fn list(&self, folder: &str) -> Result<Vec<DirEntry>, FileError> {
+        self.1.fetch_add(1, Ordering::Relaxed);
+        self.0.list(folder)
+    }
+}

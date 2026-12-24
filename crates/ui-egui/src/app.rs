@@ -363,6 +363,11 @@ impl NotecraftApp {
         let result = self.session.run(id, params, actor);
         match &result {
             Ok(value) => {
+                // Nothing read of one workspace's links is kept for another.
+                if id.starts_with("workspace.") && mutates {
+                    self.links = LinkView::default();
+                    self.editor.close_panels();
+                }
                 if let Some(n) = value.get("notices").and_then(Value::as_array) {
                     self.notices += n.len();
                 }
@@ -506,7 +511,9 @@ impl NotecraftApp {
             }
             UI_LINK_MENU => {
                 self.need_workspace(id)?;
-                if self.link_menu_at_caret() {
+                if !self.page_in_sight() {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("The page is not on screen.")).with_detail("reason", "not_shown"))
+                } else if self.link_menu_at_caret() {
                     Ok(json!({ "open": true }))
                 } else {
                     Err(CmdError::new(ErrorCode::Disabled, tr("There is no link at the caret.")).with_detail("reason", "no_link"))
@@ -574,6 +581,10 @@ impl NotecraftApp {
         // Opening another page must not drop a text that is not saved.
         if self.source.is_some() && self.page.as_ref().is_none_or(|p| p.id != id) {
             self.leave_source()?;
+        }
+        // What is open under a block belongs to its page.
+        if self.page.as_ref().is_none_or(|p| p.id != id) {
+            self.editor.close_panels();
         }
         let title = self.tree.title_of(&id).unwrap_or("").to_owned();
         let body = self.load_body(&id);

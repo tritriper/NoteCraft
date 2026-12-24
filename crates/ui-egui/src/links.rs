@@ -14,7 +14,7 @@ use notecraft_engine::{Actor, IndexStatus, LinkTarget};
 use notecraft_md::{in_code, inline_links, runs_in};
 use serde_json::{Value, json};
 
-use crate::app::{Body, NotecraftApp, tr};
+use crate::app::{Body, NotecraftApp, View, tr};
 use crate::commands::{UI_OPEN_PAGE, UI_TRASH};
 use crate::editor::BlockType;
 
@@ -53,33 +53,44 @@ impl LinkView {
 pub(crate) struct Span {
     words: Range<usize>,
     /// The whole link, in characters.
-    whole: Range<usize>,
+    pub(crate) whole: Range<usize>,
+    /// The words as they are written.
+    said: String,
     pub(crate) dest: String,
 }
 
-fn chars_to(text: &str, byte: usize) -> usize {
-    text.get(..byte).map_or_else(|| text.chars().count(), |s| s.chars().count())
-}
-
-/// The links of a block's text.
+/// The links of a block's text, in order, read in one pass however many there are.
 pub(crate) fn spans(text: &str, defs: &str) -> Vec<Span> {
     if !text.contains(']') {
         return Vec::new();
     }
+    let mut links = inline_links(text, defs);
+    links.sort_by_key(|(whole, _)| whole.start);
     let runs = runs_in(text, defs);
-    inline_links(text, defs)
-        .into_iter()
-        .filter_map(|(whole, link)| {
-            let mut words = runs.iter().filter(|r| r.link && !r.markup && r.range.start >= whole.start && r.range.end <= whole.end);
-            let first = words.next()?.range.clone();
-            let end = words.next_back().map_or(first.end, |r| r.range.end);
-            Some(Span {
-                words: chars_to(text, first.start)..chars_to(text, end),
-                whole: chars_to(text, whole.start)..chars_to(text, whole.end),
-                dest: link.dest,
-            })
-        })
-        .collect()
+    let mut words = runs.iter().filter(|r| r.link && !r.markup).peekable();
+    // Byte positions are turned into character positions going forward only.
+    let (mut byte, mut chars) = (0, 0);
+    let mut chars_to = |to: usize| {
+        chars += text.get(byte..to).map_or(0, |s| s.chars().count());
+        byte = byte.max(to);
+        chars
+    };
+    let mut out = Vec::with_capacity(links.len());
+    for (whole, link) in links {
+        while words.next_if(|r| r.range.start < whole.start).is_some() {}
+        let mut found: Option<Range<usize>> = None;
+        while let Some(run) = words.next_if(|r| r.range.end <= whole.end) {
+            found = Some(found.map_or(run.range.clone(), |f| f.start..run.range.end));
+        }
+        let Some(found) = found else { continue };
+        let start = chars_to(whole.start);
+        let from = chars_to(found.start);
+        let to = chars_to(found.end);
+        let end = chars_to(whole.end);
+        let said = text.get(found).unwrap_or("").to_owned();
+        out.push(Span { words: from..to, whole: start..end, said, dest: link.dest });
+    }
+    out
 }
 
 impl Span {
@@ -87,23 +98,45 @@ impl Span {
     pub(crate) fn holds(&self, at: usize) -> bool {
         self.words.contains(&at)
     }
+
+    /// Where its words end.
+    pub(crate) fn words_end(&self) -> usize {
+        self.words.end
+    }
 }
 
-/// Where characters `range` of a laid-out text are drawn, one rectangle per row.
-fn rects(galley: &Galley, range: &Range<usize>) -> Vec<Rect> {
-    let mut out = Vec::new();
-    let mut at = 0;
+/// Where the words of each of `spans` are drawn, one rectangle per row, in one pass over the text.
+fn rects(galley: &Galley, spans: &[Span]) -> Vec<Vec<Rect>> {
+    let mut out: Vec<Vec<Rect>> = vec![Vec::new(); spans.len()];
+    let (mut at, mut next) = (0, 0);
     for row in &galley.rows {
-        let mut found: Option<Rect> = None;
+        let mut found: Option<(usize, Rect)> = None;
         for glyph in &row.glyphs {
-            if range.contains(&at) {
+            while spans.get(next).is_some_and(|s| s.words.end <= at) {
+                next += 1;
+            }
+            if spans.get(next).is_some_and(|s| s.words.contains(&at)) {
                 let rect = glyph.logical_rect().translate(row.pos.to_vec2());
-                found = Some(found.map_or(rect, |f| f.union(rect)));
+                found = match found {
+                    Some((k, r)) if k == next => Some((k, r.union(rect))),
+                    other => {
+                        if let Some((k, r)) = other
+                            && let Some(list) = out.get_mut(k)
+                        {
+                            list.push(r);
+                        }
+                        Some((next, rect))
+                    }
+                };
             }
             at += 1;
         }
         at += usize::from(row.ends_with_newline);
-        out.extend(found);
+        if let Some((k, r)) = found
+            && let Some(list) = out.get_mut(k)
+        {
+            list.push(r);
+        }
     }
     out
 }
@@ -118,6 +151,13 @@ pub(crate) enum LinkAct {
     OpenPage(String),
 }
 
+/// Why a link does not lead to a page to read.
+#[derive(Debug, Clone, Copy)]
+enum Gone {
+    Broken,
+    Trashed,
+}
+
 /// The menu of one link.
 #[derive(Debug)]
 pub(crate) struct Menu {
@@ -125,6 +165,8 @@ pub(crate) struct Menu {
     /// A character inside the link.
     at: usize,
     dest: String,
+    /// The block's text when the menu opened: the character means nothing in another.
+    text: String,
     new: bool,
 }
 
@@ -142,6 +184,8 @@ enum Purpose {
 pub(crate) struct Picker {
     block: String,
     purpose: Purpose,
+    /// The block's text when the picker opened: its offsets mean nothing in another.
+    text: String,
     list: PageList,
     new: bool,
 }
@@ -151,6 +195,9 @@ pub(crate) struct Picker {
 pub(crate) struct PageList {
     pub(crate) query: String,
     selected: usize,
+    /// Nothing is marked until the arrows choose: Enter means something else.
+    optional: bool,
+    chosen: bool,
     found: Option<(String, Vec<(String, String)>)>,
 }
 
@@ -160,8 +207,16 @@ impl PageList {
         PageList { query, ..PageList::default() }
     }
 
+    /// Whether a page is taken only once the arrows marked one.
+    pub(crate) fn set_optional(&mut self, optional: bool) {
+        self.optional = optional;
+    }
+
     /// The id of the page marked, when the text finds one.
     pub(crate) fn marked(&self) -> Option<String> {
+        if self.optional && !self.chosen {
+            return None;
+        }
         self.found.as_ref().and_then(|f| f.1.get(self.selected)).map(|f| f.0.clone())
     }
 }
@@ -173,12 +228,19 @@ pub(crate) fn picker_id() -> Id {
 impl NotecraftApp {
     /// Reads what the open page's links point at and who links to it, when either may differ.
     pub(crate) fn sync_links(&mut self) {
-        // Asking while the index is being built would hold the frame until it is.
-        if self.session.index_status() == IndexStatus::Building {
-            return;
-        }
         let Some(page) = self.page.as_ref() else { return };
         let turned = self.links.page != page.id;
+        let building = self.session.index_status() == IndexStatus::Building;
+        // Nothing read of another page, or before the files changed, is shown for this one.
+        if turned || (building && self.links.stale) {
+            self.links.targets.clear();
+            self.links.backlinks.clear();
+            self.links.failed = None;
+        }
+        // Asking while the index is being built would hold the frame until it is.
+        if building {
+            return;
+        }
         if !(turned || self.links.stale || self.links.text_changed) {
             return;
         }
@@ -193,13 +255,16 @@ impl NotecraftApp {
         dests.dedup();
         // Only a link to a Markdown file can name a page.
         dests.retain(|d| d.to_ascii_lowercase().contains(".md"));
-        let known = !turned && !self.links.stale && dests.iter().all(|d| self.links.targets.contains_key(d));
         self.links.text_changed = false;
-        if !known {
-            let asked: Vec<&str> = dests.iter().map(String::as_str).collect();
+        if turned || self.links.stale {
+            self.links.targets.clear();
+        }
+        let asked: Vec<&str> = dests.iter().map(String::as_str).filter(|d| !self.links.targets.contains_key(*d)).collect();
+        if !asked.is_empty() {
             // A failure leaves the links drawn as they are written: none is called broken.
-            let found = if asked.is_empty() { Vec::new() } else { self.session.link_targets(&id, &asked).unwrap_or_default() };
-            self.links.targets = dests.iter().cloned().zip(found).collect();
+            let found = self.session.link_targets(&id, &asked).unwrap_or_default();
+            let new: Vec<(String, LinkTarget)> = asked.iter().map(|d| (*d).to_owned()).zip(found).collect();
+            self.links.targets.extend(new);
         }
         // Typing in a page does not change who links to it.
         if turned || self.links.stale {
@@ -230,36 +295,33 @@ impl NotecraftApp {
 
     /// The widgets of the links of block `n`, over their words.
     pub(crate) fn link_widgets(&self, ui: &mut Ui, n: usize, block: Id, text: &str, place: (&Galley, Pos2, Rect), acts: &mut Vec<LinkAct>) {
-        use craft_theme::ColorToken as C;
         let (galley, origin, row) = place;
-        for (k, span) in self.spans_of(text).iter().enumerate() {
-            let (why, broken) = match self.links.target(&span.dest) {
-                Some(LinkTarget::Page { trashed: false, title, .. }) => (format!("{}: {title}", tr("Opens the page")), false),
-                Some(LinkTarget::Page { trashed: true, .. }) => (tr("In trash").to_owned(), false),
-                Some(LinkTarget::Broken) => (tr("Linked page not found").to_owned(), true),
+        let spans = self.spans_of(text);
+        // Without a caret (a read-only workspace) the links themselves take the keyboard's focus.
+        let sense = if self.can_edit() { Sense::CLICK } else { Sense::CLICK | Sense::FOCUSABLE };
+        for (k, (span, rects)) in spans.iter().zip(rects(galley, &spans)).enumerate() {
+            let (why, state) = match self.links.target(&span.dest) {
+                Some(LinkTarget::Page { trashed: false, title, .. }) => (format!("{}: {title}", tr("Opens the page")), None),
+                Some(LinkTarget::Page { trashed: true, .. }) => (tr("In trash").to_owned(), Some(Gone::Trashed)),
+                Some(LinkTarget::Broken) => (tr("Linked page not found").to_owned(), Some(Gone::Broken)),
                 _ => continue,
             };
-            let words: String = text.chars().skip(span.words.start).take(span.words.len()).collect();
-            for (i, rect) in rects(galley, &span.words).into_iter().enumerate() {
+            for (i, rect) in rects.into_iter().enumerate() {
                 let rect = rect.translate(origin.to_vec2());
-                let resp = ui.interact(rect, block.with(("link", k, i)), Sense::CLICK);
+                let resp = ui.interact(rect, block.with(("link", k, i)), if i == 0 { sense } else { Sense::CLICK });
                 if i == 0 {
-                    resp.widget_info(|| WidgetInfo::labeled(Role::Link, true, &words));
+                    resp.widget_info(|| WidgetInfo::labeled(Role::Link, true, &span.said));
                     ui.ctx().accesskit_node_builder(resp.id, |node| {
                         node.set_role(Role::Link);
                         node.set_description(why.clone());
                     });
-                    if broken {
-                        // A warning mark at the end of the row: colour and strike are not all.
-                        let side = self.metrics.body_size * 0.8;
-                        let c = pos2(row.max.x - side, rect.center().y);
-                        let colour = self.colour(C::TextNormal, ui.visuals().text_color());
-                        let points = vec![c + vec2(0.0, -side / 2.0), c + vec2(side / 2.0, side / 2.0), c + vec2(-side / 2.0, side / 2.0)];
-                        ui.painter().add(egui::Shape::closed_line(points, Stroke::new(self.metrics.stroke_thin, colour)));
-                        ui.painter()
-                            .line_segment([c + vec2(0.0, -side / 6.0), c + vec2(0.0, side / 5.0)], Stroke::new(self.metrics.stroke_thin, colour));
-                        ui.painter().circle_filled(c + vec2(0.0, side / 3.0), self.metrics.stroke_thin, colour);
+                    if let Some(state) = state {
+                        self.gone_mark(ui, block.with(("gone", k)), pos2(row.max.x, rect.center().y), state);
                     }
+                }
+                if resp.has_focus() {
+                    let line = self.colour(craft_theme::ColorToken::LineFocus, ui.visuals().selection.stroke.color);
+                    ui.painter().rect_stroke(rect, self.metrics.radius, Stroke::new(self.metrics.focus_width, line), egui::StrokeKind::Outside);
                 }
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(&why);
                 if resp.secondary_clicked() {
@@ -271,6 +333,31 @@ impl NotecraftApp {
                         None => acts.push(LinkAct::Follow(n, span.clone())),
                     }
                 }
+            }
+        }
+    }
+
+    /// The mark at the end of the row of a link that leads nowhere or into the trash, so that colour
+    /// and line are not all that says it: a warning sign, or the words "In trash".
+    fn gone_mark(&self, ui: &mut Ui, id: Id, end: Pos2, state: Gone) {
+        use craft_theme::ColorToken as C;
+        let m = self.metrics;
+        let colour = self.colour(C::TextNormal, ui.visuals().text_color());
+        let side = m.body_size * 0.8;
+        match state {
+            Gone::Broken => {
+                let c = end - vec2(side, 0.0);
+                let stroke = Stroke::new(m.stroke_thin, colour);
+                let points = vec![c + vec2(0.0, -side / 2.0), c + vec2(side / 2.0, side / 2.0), c + vec2(-side / 2.0, side / 2.0)];
+                ui.painter().add(egui::Shape::closed_line(points, stroke));
+                ui.painter().line_segment([c + vec2(0.0, -side / 6.0), c + vec2(0.0, side / 5.0)], stroke);
+                ui.painter().circle_filled(c + vec2(0.0, side / 3.0), m.stroke_thin, colour);
+            }
+            Gone::Trashed => {
+                let font = egui::FontId::proportional(m.caption_size);
+                let drawn = ui.painter().text(end - vec2(side * 2.0, 0.0), egui::Align2::RIGHT_CENTER, tr("In trash"), font, colour);
+                let resp = ui.interact(drawn, id, Sense::hover());
+                resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, tr("In trash")));
             }
         }
     }
@@ -289,9 +376,14 @@ impl NotecraftApp {
     }
 
     pub(crate) fn open_menu(&mut self, n: usize, span: &Span) {
-        let Some(block) = self.block_id(n) else { return };
+        let Some((block, text)) = self.block_id(n).zip(self.block_text(n)) else { return };
         self.editor.close_panels();
-        self.editor.menu = Some(Menu { block, at: span.words.start, dest: span.dest.clone(), new: true });
+        self.editor.menu = Some(Menu { block, at: span.words.start, dest: span.dest.clone(), text, new: true });
+    }
+
+    /// Whether the page's blocks are on screen: a menu under one of them can be seen.
+    pub(crate) fn page_in_sight(&self) -> bool {
+        self.page.is_some() && self.source.is_none() && self.view == View::Page && self.layout.editor.is_some()
     }
 
     /// `ui.linkMenu`: the menu of the link at the caret.
@@ -312,7 +404,7 @@ impl NotecraftApp {
     pub(crate) fn link_menu(&mut self, ui: &mut Ui, n: usize) {
         let here = self.block_id(n);
         let Some(mut menu) = self.editor.menu.take_if(|m| Some(&m.block) == here.as_ref()) else { return };
-        if !menu.new && self.focus_left(ui) {
+        if (!menu.new && self.focus_left(ui)) || self.block_text(n).as_deref() != Some(menu.text.as_str()) {
             return;
         }
         if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
@@ -351,11 +443,12 @@ impl NotecraftApp {
             menu.new = false;
             ui.ctx().request_repaint();
         }
-        let span = Span { words: menu.at..menu.at, whole: menu.at..menu.at, dest: menu.dest.clone() };
+        let span = Span { words: menu.at..menu.at, whole: menu.at..menu.at, said: String::new(), dest: menu.dest.clone() };
         if open {
             self.follow(n, &span);
         } else if repoint {
-            self.editor.picker = Some(Picker { block: menu.block, purpose: Purpose::Repoint { at: menu.at }, list: PageList::default(), new: true });
+            let purpose = Purpose::Repoint { at: menu.at };
+            self.editor.picker = Some(Picker { block: menu.block, purpose, text: menu.text, list: PageList::default(), new: true });
             ui.ctx().request_repaint();
         } else if remove {
             if self.select(n, menu.at, menu.at) {
@@ -380,12 +473,16 @@ impl NotecraftApp {
             (Some('['), Some('['), Some('[')) => 2,
             _ => return,
         };
-        if in_code(&text, to - len, to) || self.registry.get("text.setLink").is_none() {
+        // Judged on the text without what was typed, which may itself have broken a link.
+        let at = from - len;
+        let without: String = text.chars().take(at).chain(text.chars().skip(to)).collect();
+        let inside = self.spans_of(&without).iter().any(|s| s.whole.start < at && at < s.whole.end);
+        if inside || in_code(&text, at, to) || self.registry.get("text.setLink").is_none() {
             return;
         }
         let Some(block) = self.block_id(n) else { return };
         self.editor.close_panels();
-        self.editor.picker = Some(Picker { block, purpose: Purpose::Mention { at: from - len, len }, list: PageList::default(), new: true });
+        self.editor.picker = Some(Picker { block, purpose: Purpose::Mention { at, len }, text, list: PageList::default(), new: true });
     }
 
     /// The pages `list` finds, as buttons; arrows move and `enter` takes the one marked. Gives the
@@ -396,18 +493,25 @@ impl NotecraftApp {
             found.truncate(PICKER_ROWS);
             list.found = Some((list.query.clone(), found));
             list.selected = 0;
+            list.chosen = false;
         }
         let found = list.found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
         let count = found.len().max(1);
         let (down, up) = keys;
-        list.selected = (list.selected + usize::from(down) + if up { count - 1 } else { 0 }) % count;
-        let mut taken = if enter { found.get(list.selected).map(|f| f.0.clone()) } else { None };
+        if list.optional && !list.chosen && (down || up) {
+            list.chosen = true;
+            list.selected = if down { 0 } else { count - 1 };
+        } else {
+            list.selected = (list.selected + usize::from(down) + if up { count - 1 } else { 0 }) % count;
+        }
+        let none = list.optional && !list.chosen;
+        let mut taken = if enter && !none { found.get(list.selected).map(|f| f.0.clone()) } else { None };
         if found.is_empty() {
             let said = ui.label(tr("No page found"));
             ui.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
         }
         for (i, (id, title)) in found.iter().enumerate() {
-            let marked = i == list.selected;
+            let marked = !none && i == list.selected;
             let text = if marked { egui::RichText::new(title).strong() } else { egui::RichText::new(title) };
             if ui.add(egui::Button::new(text).selected(marked)).clicked() {
                 taken = Some(id.clone());
@@ -447,7 +551,10 @@ impl NotecraftApp {
             return;
         };
         match picker.purpose {
-            Purpose::Mention { at, len } => self.mention(n, at, len, &page),
+            _ if self.block_text(n).as_deref() != Some(picker.text.as_str()) => {
+                self.status = tr("The text changed while the page was chosen: nothing was linked.").to_owned();
+            }
+            Purpose::Mention { at, len } => self.mention(n, at, len, &picker.text, &page),
             Purpose::Repoint { at } => {
                 if self.select(n, at, at) {
                     let _ = self.run_command("text.setLink", &json!({ "page": page }));
@@ -458,9 +565,9 @@ impl NotecraftApp {
         ui.ctx().request_repaint();
     }
 
-    /// Puts a mention of `page` where the `len` characters from `at` opened the picker, as one
-    /// undo step.
-    fn mention(&mut self, n: usize, at: usize, len: usize, page: &str) {
+    /// Puts a mention of `page` where the `len` characters from `at` of `was` opened the picker,
+    /// as one undo step. Those characters and nothing else are replaced, or nothing is.
+    fn mention(&mut self, n: usize, at: usize, len: usize, was: &str, page: &str) {
         let Some((open, block)) = self.page.as_ref().map(|p| p.id.clone()).zip(self.block_id(n)) else { return };
         // The link goes in before what was typed, which is then taken out: taking it out first
         // could leave a space at the end of the block, which the file would keep as a reference.
@@ -469,22 +576,42 @@ impl NotecraftApp {
             ("text.setLink".to_owned(), json!({ "page": page })),
         ];
         commands.extend((0..len).map(|_| ("text.delete".to_owned(), json!({ "direction": "forward", "unit": "char" }))));
-        match self.session.batch(&commands, &Actor::app()) {
-            Ok(_) => self.status.clear(),
+        let done = self.session.batch(&commands, &Actor::app());
+        self.reload_page();
+        match done {
+            Ok(_) => {
+                self.status.clear();
+                if !self.block_text(n).is_some_and(|now| self.only_a_link_replaced(was, &now, at, len)) {
+                    let _ = self.run_command("edit.undo", &json!({}));
+                    self.status = tr("A mention cannot be written here: the text was left as it was.").to_owned();
+                }
+            }
             Err(e) => self.status = e.message,
         }
-        self.reload_page();
         self.refresh_source();
+    }
+
+    /// Whether `now` is `was` with one link in place of its `len` characters from `at`.
+    fn only_a_link_replaced(&self, was: &str, now: &str, at: usize, len: usize) -> bool {
+        let before: String = was.chars().take(at).collect();
+        let after: String = was.chars().skip(at + len).collect();
+        let Some(middle) = now.strip_prefix(&before).and_then(|rest| rest.strip_suffix(&after)) else { return false };
+        matches!(self.spans_of(middle).as_ref(), [link] if link.whole == (0..middle.chars().count()))
     }
 
     /// "Linked from", at the bottom of the page (SPEC §5.1.10).
     pub(crate) fn backlinks_ui(&mut self, ui: &mut Ui, acts: &mut Vec<LinkAct>) {
-        if self.links.backlinks.is_empty() && self.links.failed.is_none() {
+        let building = self.session.index_status() == IndexStatus::Building;
+        if !building && self.links.backlinks.is_empty() && self.links.failed.is_none() {
             return;
         }
         ui.add_space(self.metrics.gap * 2.0);
         ui.separator();
         ui.label(egui::RichText::new(tr("Linked from")).strong());
+        if building {
+            let said = ui.label(tr("The pages are being indexed: links are not checked yet."));
+            ui.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
+        }
         if let Some(why) = &self.links.failed {
             ui.label(why);
         }

@@ -409,6 +409,12 @@ fn font_of(app: &NotecraftApp, block: Option<&Block>) -> FontId {
     }
 }
 
+/// Whether `text` reads as the name of a web host: no space, and letters after its last dot.
+fn looks_like_host(text: &str) -> bool {
+    !text.contains(char::is_whitespace)
+        && text.rsplit_once('.').is_some_and(|(name, end)| !name.is_empty() && end.len() >= 2 && end.chars().all(char::is_alphabetic))
+}
+
 /// The colours of inline text, each with 4.5:1 on every surface it is drawn on.
 struct Inks {
     text: Color32,
@@ -461,13 +467,18 @@ fn styled(app: &NotecraftApp, block: &Block, wrap: f32, bold_only: bool) -> Layo
     let mut job = LayoutJob { wrap: TextWrapping { max_width: wrap, ..TextWrapping::default() }, ..LayoutJob::default() };
     let spans = app.spans_of(&block.text);
     let drawn = app.editor.styles.borrow_mut().of(&block.text);
+    // The runs and the links are both in order: one walk through each.
+    let mut links = spans.iter().peekable();
+    let (mut byte, mut chars) = (0, 0);
     for run in drawn.iter() {
         let Some(part) = block.text.get(run.range.clone()) else { continue };
         let code = run.marks.has(Marks::CODE);
         // What the link this run belongs to points at.
         let target = if run.link && !run.markup {
-            let at = block.text.get(..run.range.start).map_or(0, |s| s.chars().count());
-            spans.iter().find(|s| s.holds(at)).and_then(|s| app.links.target(&s.dest))
+            chars += block.text.get(byte..run.range.start).map_or(0, |s| s.chars().count());
+            byte = run.range.start;
+            while links.next_if(|s| s.words_end() <= chars).is_some() {}
+            links.peek().filter(|s| s.holds(chars)).and_then(|s| app.links.target(&s.dest))
         } else {
             None
         };
@@ -904,6 +915,8 @@ impl NotecraftApp {
         let typed = field.pages.query.trim();
         let address = ["://", "/", "#"].iter().any(|s| typed.contains(s)) || typed.starts_with("mailto:") || typed.starts_with("www.");
         let search = !typed.is_empty() && !address && field.pages.query != field.was;
+        // `harbour.org` is a web address first: a page of that title is chosen with the arrows.
+        field.pages.set_optional(looks_like_host(typed));
         let page = if search { self.page_list(ui, &mut field.pages, keys, false) } else { None };
         // Enter takes the page marked, when the text finds one.
         let marked = if search && enter { field.pages.marked() } else { None };

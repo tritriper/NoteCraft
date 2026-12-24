@@ -13,7 +13,7 @@ use super::tree::{FILE_MAX, LINKS_MAX, OPS_MAX, Pages, conflicted, resolver};
 use crate::adopted::adopted_id;
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
-use crate::files::EntryKind;
+use crate::files::{DirEntry, EntryKind};
 use crate::linkpath::{self, Named};
 use crate::pages::{Adopted, IdRef, Page, ROOT, Tree, scan, strip_md};
 use crate::registry::{CommandSpec, Handler};
@@ -99,6 +99,17 @@ pub(super) struct Mentioned {
     pub notices: Vec<Value>,
 }
 
+/// What the words of a mention say for a page without a title, so that the next title finds them.
+const UNTITLED: &str = "Untitled";
+
+fn not_checked(path: &str) -> Value {
+    json!({
+        "code": "mentions_not_updated",
+        "message": "This page could not be read for mentions (not UTF-8 text, over 10 MiB or too many links): any mention in it still shows the old title",
+        "path": path,
+    })
+}
+
 fn not_updated(path: &str, count: usize) -> Value {
     json!({
         "code": "mentions_not_updated",
@@ -113,9 +124,12 @@ fn not_updated(path: &str, count: usize) -> Value {
 /// would have to be written fails the whole command.
 pub(super) fn retitle_mentions(ctx: &mut Ctx<'_>, tree: &Tree, page: &Page, text: &str, title: &str) -> Result<Mentioned, CmdError> {
     let mut out = Mentioned::default();
-    let old = page.meta.title.as_deref().unwrap_or("");
-    // A link without words cannot be seen or followed: none is made.
-    if old.trim().is_empty() || title.trim().is_empty() || old == title {
+    // A link without words cannot be seen or followed: a page without a title is mentioned as
+    // "Untitled".
+    let named = |t: &str| if t.trim().is_empty() { UNTITLED.to_owned() } else { t.to_owned() };
+    let (old, title) = (named(page.meta.title.as_deref().unwrap_or("")), named(title));
+    let (old, title) = (old.as_str(), title.as_str());
+    if old == title {
         return Ok(out);
     }
     let pages = resolver(tree);
@@ -134,16 +148,25 @@ pub(super) fn retitle_mentions(ctx: &mut Ctx<'_>, tree: &Tree, page: &Page, text
     }
     out.own = own.text;
 
-    let mut sources: Vec<String> = with_state(ctx, |state| {
+    let (mut sources, mut unchecked): (Vec<String>, Vec<String>) = with_state(ctx, |state| {
         let targets = HashSet::from([page.path.as_str()]);
-        state.linking_to(&targets).into_iter().map(|(path, _)| path.to_string()).collect()
+        (
+            state.linking_to(&targets).into_iter().map(|(path, _)| path.to_string()).collect(),
+            state.unchecked().filter(|p| *p != page.path).map(str::to_string).collect(),
+        )
     })?;
+    unchecked.sort();
+    sources.retain(|s| !unchecked.contains(s));
     sources.sort();
+    out.notices.extend(unchecked.iter().map(|p| not_checked(p)));
     let by_path: HashMap<&str, &Page> = tree.pages.iter().map(|p| (p.path.as_str(), p)).collect();
     for source in sources {
         let Some(q) = by_path.get(source.as_str()).copied().filter(|q| q.adopted != Some(Adopted::Folder)) else { continue };
-        let Some(head) = ctx.peek(&q.path, FILE_MAX + 1)?.filter(|h| h.len() <= FILE_MAX) else { continue };
-        let Ok(head) = String::from_utf8(head) else { continue };
+        let Some(head) = ctx.peek(&q.path, FILE_MAX + 1)? else { continue };
+        let Some(head) = String::from_utf8(head).ok().filter(|h| h.len() <= FILE_MAX) else {
+            out.notices.push(not_checked(&q.path));
+            continue;
+        };
         let found = retitle(&head, q.folder(), &q.path)?;
         if found.skipped > 0 {
             out.notices.push(not_updated(&q.path, found.skipped));
@@ -182,54 +205,53 @@ pub enum LinkTarget {
     Broken,
 }
 
-/// What is at exactly `path`, each name compared as a folder lists it: a file system that ignores
-/// case must not make a link resolve here that another computer would find broken.
-fn exact(ctx: &Ctx<'_>, path: &str) -> Result<Option<EntryKind>, CmdError> {
-    let mut folder = String::new();
-    let mut kind = None;
-    for name in path.split('/') {
-        if kind == Some(EntryKind::File) {
-            return Ok(None);
-        }
-        // The root holds `pages` and its neighbours and is not listed.
-        kind = if folder.is_empty() {
-            Some(EntryKind::Dir)
-        } else {
-            match ctx.list(&folder)?.into_iter().find(|e| e.name == name) {
-                Some(e) => Some(e.kind),
-                None => return Ok(None),
-            }
-        };
-        if !folder.is_empty() {
-            folder.push('/');
-        }
-        folder.push_str(name);
+/// The folders listed so far, so that many links into one folder list it once.
+#[derive(Default)]
+struct Listed(HashMap<String, Vec<DirEntry>>);
+
+impl Listed {
+    /// The entries of `folder`; none when it cannot be listed.
+    fn of(&mut self, ctx: &Ctx<'_>, folder: &str) -> &[DirEntry] {
+        self.0.entry(folder.to_string()).or_insert_with(|| ctx.list(folder).unwrap_or_default())
     }
-    Ok(kind)
+
+    /// What is at exactly `path`, each name compared as a folder lists it: a file system that
+    /// ignores case must not make a link resolve here that another computer would find broken.
+    fn exact(&mut self, ctx: &Ctx<'_>, path: &str) -> Option<EntryKind> {
+        let mut folder = String::new();
+        let mut kind = None;
+        for name in path.split('/') {
+            if kind == Some(EntryKind::File) {
+                return None;
+            }
+            kind = Some(self.of(ctx, &folder).iter().find(|e| e.name == name)?.kind);
+            if !folder.is_empty() {
+                folder.push('/');
+            }
+            folder.push_str(name);
+        }
+        kind
+    }
 }
 
 /// The target of a link that names no indexed page.
-fn unindexed(ctx: &Ctx<'_>, named: &str) -> Result<LinkTarget, CmdError> {
-    // A path with a part no file can have (too long, a hidden folder) names nothing.
-    if named.split('/').any(|p| p.starts_with('.') || p.len() > 255) {
-        return Ok(LinkTarget::Broken);
-    }
-    if exact(ctx, named).ok().flatten() == Some(EntryKind::File) {
-        return Ok(LinkTarget::File);
+fn unindexed(ctx: &Ctx<'_>, listed: &mut Listed, named: &str) -> LinkTarget {
+    if listed.exact(ctx, named) == Some(EntryKind::File) {
+        return LinkTarget::File;
     }
     // A folder that holds pages and has no file is a page (file-format §2.0).
     let folder = strip_md(named).unwrap_or(named);
     let rel = folder.strip_prefix(ROOT).and_then(|r| r.strip_prefix('/'));
     if let Some(rel) = rel
-        && exact(ctx, folder).ok().flatten() == Some(EntryKind::Dir)
-        && ctx.list(folder)?.iter().any(|e| e.kind == EntryKind::Dir || strip_md(&e.name).is_some())
+        && listed.exact(ctx, folder) == Some(EntryKind::Dir)
+        && listed.of(ctx, folder).iter().any(|e| e.kind == EntryKind::Dir || strip_md(&e.name).is_some())
         && let Some(ws) = ctx.session().workspace()
     {
         let id = adopted_id(&ws.manifest().id_text, &format!("{rel}.md"));
         let title = folder.rsplit('/').next().unwrap_or(folder).to_string();
-        return Ok(LinkTarget::Page { id: id.to_string(), title, trashed: false });
+        return LinkTarget::Page { id: id.to_string(), title, trashed: false };
     }
-    Ok(LinkTarget::Broken)
+    LinkTarget::Broken
 }
 
 impl Session {
@@ -260,14 +282,10 @@ impl Session {
                 })
                 .collect()
         })?;
-        found
-            .into_iter()
-            .zip(named)
-            .map(|(t, name)| match t {
-                Some(t) => Ok(t),
-                None => unindexed(&ctx, name.as_deref().unwrap_or_default()),
-            })
-            .collect()
+        let mut listed = Listed::default();
+        let targets =
+            found.into_iter().zip(named).map(|(t, name)| t.unwrap_or_else(|| unindexed(&ctx, &mut listed, name.as_deref().unwrap_or_default())));
+        Ok(targets.collect())
     }
 }
 

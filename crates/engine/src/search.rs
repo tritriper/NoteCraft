@@ -36,6 +36,8 @@ struct Info {
     trashed: bool,
     adopted: bool,
     links: Vec<Out>,
+    /// The graph does not hold all its links: the file is too large, or holds too many.
+    unchecked: bool,
 }
 
 /// One link of a page to a Markdown file of the workspace: the path as the link names it (a stale
@@ -45,41 +47,67 @@ struct Out {
     snippet: String,
 }
 
-/// The most links of one page the graph holds, and how much of a line a snippet looks at.
+/// The most links of one page the graph holds.
 const LINKS_MAX: usize = 100_000;
-const SNIPPET_BEFORE: usize = 80;
-const SNIPPET_AFTER: usize = 200;
+/// A longer line, in bytes, gives the words of the link alone as its snippet.
+const LINE_MAX: usize = 8 << 10;
+/// How many characters of a line a snippet shows before the link, and in all.
+const SNIPPET_BEFORE: usize = 60;
+const SNIPPET_MAX: usize = 200;
 
-/// The line around byte `at` of `body`, as far as a snippet looks.
-fn snippet(body: &str, at: usize) -> String {
-    let mut from = at.saturating_sub(SNIPPET_BEFORE);
-    while !body.is_char_boundary(from) {
-        from -= 1;
-    }
-    let mut to = at.saturating_add(SNIPPET_AFTER).min(body.len());
-    while !body.is_char_boundary(to) {
-        to += 1;
-    }
-    let before = body.get(from..at).unwrap_or("");
-    let start = before.rfind('\n').map_or(from, |i| from + i + 1);
-    let end = body.get(at..to).and_then(|after| after.find('\n')).map_or(to, |i| at + i);
-    plain_line(body.get(start..end).unwrap_or(""))
+/// The lines of a body as a reader sees them, the last one read kept: many links can share a line.
+struct Lines<'a> {
+    body: &'a str,
+    start: usize,
+    end: usize,
+    plain: Option<String>,
 }
 
-/// The links of the page at `path`, one for each file they name. A page with more links than the
-/// graph holds counts none.
-fn outgoing(path: &str, body: &str) -> Vec<Out> {
+impl Lines<'_> {
+    /// What a reader sees around the link at byte `at`, whose words are `words`. The line is made
+    /// plain whole before it is cut, so no Markdown is ever cut in two and shown.
+    fn snippet(&mut self, at: usize, words: &str) -> String {
+        if self.plain.is_none() || at < self.start || at > self.end {
+            self.start = self.body.get(..at).and_then(|b| b.rfind('\n')).map_or(0, |i| i + 1);
+            self.end = self.body.get(at..).and_then(|a| a.find('\n')).map_or(self.body.len(), |i| at + i);
+            let line = self.body.get(self.start..self.end).unwrap_or("");
+            self.plain = Some(if line.len() <= LINE_MAX { plain_line(line) } else { String::new() });
+        }
+        let plain = self.plain.as_deref().unwrap_or("");
+        if plain.is_empty() {
+            return words.chars().take(SNIPPET_MAX).collect();
+        }
+        let found = if words.is_empty() { 0 } else { plain.find(words).unwrap_or(0) };
+        let before = plain.get(..found).map_or(0, |p| p.chars().count());
+        let skip = before.saturating_sub(SNIPPET_BEFORE);
+        let mut rest = plain.chars().skip(skip);
+        let mut out: String = if skip > 0 { "…".to_owned() } else { String::new() };
+        out.extend(rest.by_ref().take(SNIPPET_MAX));
+        if rest.next().is_some() {
+            out.push('…');
+        }
+        out
+    }
+}
+
+/// The links of the page at `path`, one for each file they name; `None` when it holds more than
+/// the graph does.
+fn outgoing(path: &str, body: &str) -> Option<Vec<Out>> {
     let folder = linkpath::folder_of(path);
     let mut seen = HashSet::new();
-    text_links(body, LINKS_MAX)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|link| {
-            let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
-            strip_md(&named)?;
-            seen.insert(named.clone()).then(|| Out { snippet: snippet(body, link.at), target: named })
-        })
-        .collect()
+    let mut lines = Lines { body, start: 0, end: 0, plain: None };
+    let links = text_links(body, LINKS_MAX).ok()?;
+    Some(
+        links
+            .into_iter()
+            .filter_map(|link| {
+                let named = linkpath::join(folder, &linkpath::parse(&link.dest)?.path)?;
+                strip_md(&named)?;
+                let words = link.text.as_deref().unwrap_or("");
+                seen.insert(named.clone()).then(|| Out { snippet: lines.snippet(link.at, words), target: named })
+            })
+            .collect(),
+    )
 }
 
 /// The index and what the engine knows of each indexed file, by workspace-relative path.
@@ -129,7 +157,9 @@ impl SearchState {
     /// Reads `path` again; a file that is gone, cannot be read or is not a page is forgotten.
     fn load(&mut self, src: &dyn Source, path: &str, workspace_id: Option<&str>, modified: u64) {
         self.forget(path);
-        let Ok(Some(bytes)) = src.head(path, FILE_MAX) else { return };
+        let Ok(Some(mut bytes)) = src.head(path, FILE_MAX + 1) else { return };
+        let cut = bytes.len() > FILE_MAX;
+        bytes.truncate(FILE_MAX);
         let head = Bytes(&bytes);
         let Some(page) = crate::pages::read_page(&head, path, workspace_id) else { return };
         let (id, meta, adopted) = page;
@@ -137,12 +167,14 @@ impl SearchState {
         let (_, body) = frontmatter::split_front_matter(&text);
         let title = meta.title.clone().unwrap_or_default();
         self.index.upsert(path, Doc { title: &title, body, modified });
+        let links = outgoing(path, body);
         let info = Info {
+            unchecked: cut || links.is_none(),
             id,
             title,
             trashed: meta.trashed.as_deref().is_some_and(frontmatter::is_trashed_value),
             adopted: adopted.is_some(),
-            links: outgoing(path, body),
+            links: links.unwrap_or_default(),
         };
         self.pages.insert(path.to_owned(), info);
         if let Some(dir) = strip_md(path) {
@@ -205,6 +237,11 @@ impl SearchState {
                 Some((path.as_str(), link.snippet.as_str()))
             })
             .collect()
+    }
+
+    /// The pages whose links the graph does not all hold.
+    pub(crate) fn unchecked(&self) -> impl Iterator<Item = &str> {
+        self.pages.iter().filter(|(_, i)| i.unchecked).map(|(p, _)| p.as_str())
     }
 
     /// The paths of the files that carry `id`.
