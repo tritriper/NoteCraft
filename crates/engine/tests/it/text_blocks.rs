@@ -128,6 +128,20 @@ fn page_get_on_a_missing_page_is_not_found() {
     assert_eq!(w.err("page.get", json!({ "page": "01JDX3Q5A0Z9V8K3F9AAAAAAAA" })).code.as_str(), "not_found");
 }
 
+/// A block inserted or deleted next to an indented code block leaves the code indented.
+#[test]
+fn inserting_and_deleting_around_indented_code_keeps_its_indentation() {
+    let mut w = W::new("x\n\n    code\n");
+    let x = w.block(0);
+    let before = w.file();
+    w.ok("block.insert", json!({ "page": w.page, "type": "paragraph", "after": x, "markdown": "new" }));
+    assert_eq!(w.file(), before.replace("x\n\n", "x\n\nnew\n\n"));
+    let new = w.block(1);
+    w.ok("block.delete", json!({ "page": w.page, "block": new }));
+    assert_eq!(w.file(), before);
+    assert_eq!(w.blocks()[1]["markdown"], "    code");
+}
+
 // ---- AT-L1-03-a ----
 
 #[test]
@@ -764,4 +778,33 @@ fn a_long_run_of_backslashes_before_a_block_start_does_not_overflow_the_stack() 
     w.ok("block.setText", json!({ "page": w.page, "block": a, "markdown": typed }));
     let mut again = reopen(&w);
     assert_eq!(again.text_of(0), typed);
+}
+
+/// An editor goes on typing after an undo: the step gives back the caret it was made from.
+#[test]
+fn undo_and_redo_give_back_the_caret_of_the_step() {
+    let mut w = W::new("ab\n");
+    let b = w.block(0);
+    w.select(&b, 1, 1);
+    w.ok("text.splitBlock", json!({}));
+    w.undo();
+    w.type_text("-");
+    assert_eq!(w.text_of(0), "a-b", "typing goes where the split was made");
+    w.undo();
+    w.ok("edit.redo", json!({}));
+    w.type_text("+");
+    assert_eq!(w.text_of(0), "a-+b", "after a redo the caret is where the step left it");
+}
+
+#[test]
+fn a_redone_word_gives_the_caret_back_after_the_whole_word() {
+    let mut w = W::new("ab\n");
+    let b = w.block(0);
+    w.select(&b, 1, 1);
+    w.type_text("x");
+    w.type_text("y");
+    w.undo();
+    w.ok("edit.redo", json!({}));
+    w.type_text("+");
+    assert_eq!(w.text_of(0), "axy+b");
 }

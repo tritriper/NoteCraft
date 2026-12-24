@@ -1,6 +1,5 @@
 //! Order keys (file-format §4.3): strings over `0-9A-Za-z`, compared by code point, with a key
-//! always available strictly between two others. This is the minimal part US-L1-01 needs (append,
-//! insert after a sibling); the full module, with repair of equal keys, comes with US-L1-02.
+//! always available strictly between two others, and the repair of missing or equal keys ([`place`]).
 //!
 //! A generated key never ends in `0`, the smallest character: nothing could then be placed
 //! before it. Keys that do (hand-made) are not usable as bounds; callers treat them as absent.

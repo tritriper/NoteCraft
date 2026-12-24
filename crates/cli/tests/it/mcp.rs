@@ -19,7 +19,7 @@ const ARGS_ENV: &str = "NOTECRAFT_IT_MCP_ARGS";
 const WAIT_ENV: &str = "NOTECRAFT_IT_MCP_WAIT_MS";
 
 /// An MCP client on a child's stdio. Killed and reaped on drop.
-struct Client {
+pub(crate) struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
     lines: Receiver<String>,
@@ -49,7 +49,7 @@ impl Client {
     }
 
     /// The shipped binary: `notecraft mcp --automation-read-root R --automation-write-root W [--workspace P]`.
-    fn binary(root: &Path, workspace: Option<&Path>) -> Client {
+    pub(crate) fn binary(root: &Path, workspace: Option<&Path>) -> Client {
         Client::binary_as(root, workspace, "it")
     }
 
@@ -130,7 +130,7 @@ impl Client {
         id
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(crate) fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.start(method, params);
         let reply = self.recv();
         assert_eq!(reply["id"], json!(id), "{reply}");
@@ -138,13 +138,13 @@ impl Client {
     }
 
     /// A `tools/call` result (the call itself must succeed at the protocol level).
-    fn tool(&mut self, name: &str, args: Value) -> Value {
+    pub(crate) fn tool(&mut self, name: &str, args: Value) -> Value {
         let reply = self.request("tools/call", json!({ "name": name, "arguments": args }));
         assert!(reply.get("error").is_none(), "{reply}");
         reply["result"].clone()
     }
 
-    fn execute(&mut self, command: &str, params: Value) -> Value {
+    pub(crate) fn execute(&mut self, command: &str, params: Value) -> Value {
         self.tool("execute", json!({ "command": command, "params": params }))
     }
 
@@ -553,7 +553,8 @@ fn the_mcp_actor_is_the_client_name_and_a_request_can_name_its_own() {
     let project = workspace(&s, "root/proj");
     let mut c = Client::fixture_as(&root, &project, LONG, "agent-x");
     let r = c.execute("test.whoami", json!({}));
-    assert_eq!(structured(&r), &json!({ "kind": "mcp", "name": "agent-x" }), "{r}");
+    // The client chose the name, so it is marked as data (SPEC §10.2).
+    assert_eq!(structured(&r), &json!({ "kind": "mcp", "name": "agent-x", "untrusted": ["name"] }), "{r}");
 
     // A name sent with the request in `_meta["io.modelcontextprotocol/clientInfo"]` (revision
     // 2026-07-28) wins for that request only.
@@ -561,7 +562,7 @@ fn the_mcp_actor_is_the_client_name_and_a_request_can_name_its_own() {
         "tools/call",
         json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "_meta": { "io.modelcontextprotocol/clientInfo": { "name": "agent-y", "version": "1" } } }),
     );
-    assert_eq!(structured(&reply["result"]), &json!({ "kind": "mcp", "name": "agent-y" }), "{reply}");
+    assert_eq!(structured(&reply["result"]), &json!({ "kind": "mcp", "name": "agent-y", "untrusted": ["name"] }), "{reply}");
     // No revision puts it in `params.clientInfo` or `_meta.clientInfo`: those are not read.
     for stray in [
         json!({ "name": "execute", "arguments": { "command": "test.whoami" }, "clientInfo": { "name": "agent-z", "version": "1" } }),

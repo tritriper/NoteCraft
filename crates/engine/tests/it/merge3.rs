@@ -1,5 +1,4 @@
-//! A three-way merge by lines for the tests that merge two clones. Taken from the helper US-L1-17
-//! wrote in `adopt.rs` (branch `feat/l1-17-adopt`), moved here so that there is one copy.
+//! A three-way merge by lines for the tests that merge two clones.
 
 /// A three-way merge by lines, as a line-based `git merge` does it: each side is its changes to
 /// `base`, and two changes that overlap or touch and differ are a conflict.

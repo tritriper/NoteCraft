@@ -200,7 +200,7 @@ fn notices(workspace: &Workspace) -> Vec<Value> {
     notices_of(scan_source(&files, Some(&workspace.manifest().id_text)))
 }
 
-fn notices_of(scan: Result<Tree, CmdError>) -> Vec<Value> {
+pub(crate) fn notices_of(scan: Result<Tree, CmdError>) -> Vec<Value> {
     let Ok(tree) = scan else {
         return vec![
             json!({ "code": "scan_incomplete", "message": "The page tree is too large to scan, so pages with unreadable metadata may not be listed" }),

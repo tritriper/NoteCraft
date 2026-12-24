@@ -11,7 +11,8 @@ use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
 
-use super::page::{invalid, keyed_text, read_text, required_id, rev_of, unreadable};
+use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
+use super::section::{HEADING_MAX, find, sections};
 use crate::blocks::{PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
@@ -23,9 +24,26 @@ use crate::session::Session;
 /// Markdown of one block, in bytes (commands.md §1.0: any string).
 const MARKDOWN_MAX: usize = 1 << 20;
 
-static PAGE_GET_FIELDS: [Field; 2] = [
+static PAGE_GET_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
-    Field { name: "format", kind: Kind::Enum(&["markdown", "blocks"]), required: false, description: "markdown (default) or blocks" },
+    Field {
+        name: "format",
+        kind: Kind::Enum(&["markdown", "blocks", "outline", "source"]),
+        required: false,
+        description: "markdown (default: the body), blocks, outline (headings only) or source (the whole file, as markdown)",
+    },
+    Field {
+        name: "section",
+        kind: Kind::String { max_len: HEADING_MAX },
+        required: false,
+        description: "only the section under the heading with this text",
+    },
+    Field {
+        name: "headingIndex",
+        kind: Kind::Integer { min: 0, max: 1 << 40 },
+        required: false,
+        description: "only the section under this heading, counted from 0",
+    },
 ];
 static PROPS_FIELDS: [Field; 6] = [
     Field { name: "level", kind: Kind::Integer { min: 1, max: 6 }, required: false, description: "heading level, 1 to 3" },
@@ -122,10 +140,12 @@ fn no_caret(id: &str) -> CmdError {
 
 /// A page's file read for block commands: the text, the parsed document and the block ids of the
 /// body (the blocks after a front matter), parallel to the body blocks of the document.
-struct Open {
-    page: Page,
-    text: String,
-    doc: Document,
+pub(super) struct Open {
+    pub page: Page,
+    pub text: String,
+    /// The text to write instead of the document's, for a command that splices the file itself.
+    pub text_after: Option<String>,
+    pub doc: Document,
     ids: Vec<Id>,
     /// 1 when the document starts with the front matter.
     off: usize,
@@ -151,8 +171,8 @@ impl Open {
         }
     }
 
-    fn set(&mut self, i: usize, kind: TextKind, text: &str, field: &str) -> Result<String, CmdError> {
-        self.doc.set_text_block(self.off + i, kind, text).map_err(|e| text_error(e, field))
+    fn set(&mut self, i: usize, kind: TextKind, text: &str, field: &str) -> Result<(), CmdError> {
+        self.doc.set_text_block(self.off + i, kind, text).map(drop).map_err(|e| text_error(e, field))
     }
 
     fn remove(&mut self, i: usize) {
@@ -197,10 +217,10 @@ fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
             fresh
         }
     };
-    Ok(Open { page, text, doc, ids, off })
+    Ok(Open { page, text, text_after: None, doc, ids, off })
 }
 
-fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
+pub(super) fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open, CmdError> {
     let r = required_id(p, "page")?;
     let tree = scan(ctx)?;
     let id = tree.resolve(&r, "page")?;
@@ -218,8 +238,8 @@ fn open_param(ctx: &Ctx<'_>, p: &Map<String, Value>, write: bool) -> Result<Open
 
 /// The file text after the document's changes; an adopted file gets its front matter with its
 /// first write (ADR 0015).
-fn final_text(ctx: &Ctx<'_>, open: &Open) -> Result<String, CmdError> {
-    let body = open.doc.write();
+pub(super) fn final_text(ctx: &Ctx<'_>, open: &Open) -> Result<String, CmdError> {
+    let body = open.text_after.clone().unwrap_or_else(|| open.doc.write());
     if body == open.text || open.page.adopted.is_none() {
         return Ok(body);
     }
@@ -242,15 +262,6 @@ fn normal(text: &str) -> String {
 
 fn count(s: &str) -> usize {
     s.chars().count()
-}
-
-/// Where a caret moves when the text it sits in is held as `held` instead of `asked`: only a
-/// heading's trailing `#` is held with an escape, at its end. Every other escape lives in the
-/// file only, so offsets are those of the typed text.
-fn shifted(caret: usize, asked: usize, held: &str) -> usize {
-    // Only a heading's trailing `#` is written with an escape that the model text lacks, at its end.
-    let h = count(held);
-    if h > asked && caret >= asked { caret + (h - asked) } else { caret }
 }
 
 fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
@@ -277,26 +288,68 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let id = tree.resolve(&r, "page")?;
     let page = locate(&tree, id, false)?;
     let parent = page.parent.and_then(|i| tree.pages.get(i)).map(|q| q.id.to_string());
-    let open = open_page(ctx, page, false)?;
     let mut out = json!({
-        "page": open.page.id.to_string(),
-        "title": open.page.meta.title,
+        "page": page.id.to_string(),
+        "title": page.meta.title,
         "parent": parent,
-        "order": open.page.meta.order,
-        "icon": open.page.meta.icon,
-        "created": open.page.meta.created,
-        "trashed": tree.is_hidden(&open.page),
-        "path": open.page.path,
-        "rev": rev_of(open.text.as_bytes()),
+        "order": page.meta.order,
+        "icon": page.meta.icon,
+        "created": page.meta.created,
+        "trashed": tree.is_hidden(&page),
+        "path": page.path,
     });
-    let blocks = p.get("format").and_then(Value::as_str) == Some("blocks");
-    if let Some(o) = out.as_object_mut() {
-        if blocks {
-            let list: Vec<Value> = (0..open.ids.len()).map(|i| block_json(&open, i)).collect();
+    let format = p.get("format").and_then(Value::as_str);
+    let wanted = p.contains_key("section") || p.contains_key("headingIndex");
+    if wanted && matches!(format, Some("outline" | "source")) {
+        return Err(invalid("format", "the outline and the source are of the whole page; ask for them without a section"));
+    }
+    let Some(o) = out.as_object_mut() else { return Err(CmdError::internal()) };
+    if format == Some("source") {
+        // The file as it is, conflicted or unreadable included: nothing is parsed.
+        let (text, bytes) = read_source(ctx, &page)?;
+        o.insert("rev".to_string(), json!(rev_of(&bytes)));
+        o.insert("markdown".to_string(), json!(text));
+        return Ok(out);
+    }
+    let open = open_page(ctx, page, false)?;
+    o.insert("rev".to_string(), json!(rev_of(open.text.as_bytes())));
+    let mut part = None;
+    if wanted {
+        let list = sections(&open.text);
+        let i = find(&list, p, "section")?;
+        if let Some(s) = list.get(i) {
+            o.insert("heading".to_string(), json!(s.heading.text));
+            o.insert("level".to_string(), json!(s.heading.level));
+            o.insert("headingIndex".to_string(), json!(i));
+            part = Some(s.range());
+        }
+    }
+    match format {
+        Some("outline") => {
+            let list: Vec<Value> = sections(&open.text)
+                .iter()
+                .enumerate()
+                .map(|(i, s)| {
+                    let size = open.text.get(s.range()).map_or(0, |t| t.chars().count());
+                    json!({ "level": s.heading.level, "text": s.heading.text, "headingIndex": i, "size": size })
+                })
+                .collect();
+            o.insert("headings".to_string(), Value::Array(list));
+        }
+        Some("blocks") => {
+            let inside = |i: usize| {
+                let span = open.doc.blocks().get(open.off + i).map(|b| b.span.start);
+                part.as_ref().is_none_or(|r| span.is_some_and(|at| r.contains(&at)))
+            };
+            let list: Vec<Value> = (0..open.ids.len()).filter(|i| inside(*i)).map(|i| block_json(&open, i)).collect();
             o.insert("blocks".to_string(), Value::Array(list));
-        } else {
-            let body = frontmatter::split_front_matter(&open.text).1;
-            o.insert("markdown".to_string(), json!(body));
+        }
+        _ => {
+            let markdown = match part {
+                Some(r) => open.text.get(r).unwrap_or(""),
+                None => frontmatter::split_front_matter(&open.text).1,
+            };
+            o.insert("markdown".to_string(), json!(markdown));
         }
     }
     Ok(out)
@@ -496,7 +549,6 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let chars_in_step = record.filter(|_| merge).map_or(0, |r| r.chars) + ins.len();
     let new_chars = spliced(&c.chars, c.from, c.to, &ins);
     let new_text = collect(&new_chars);
-    let asked = new_chars.len();
     let caret_at = c.from + ins.len();
     // A Markdown shortcut: `#`, `##` or `###` at the start of a paragraph, then a space.
     let level =
@@ -509,13 +561,12 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let rest = collect(new_chars.get(caret_at..).unwrap_or(&[]));
         c.open.set(c.i, TextKind::Heading(level), &rest, "text")?;
         set_selection(ctx, page, c.block, 0, 0);
-        ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, converted: true });
+        ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &c.open)?, "converted": "heading" }));
     }
-    let held = c.open.set(c.i, c.cur.kind, &new_text, "text")?;
-    let at = shifted(caret_at, asked, &held);
-    set_selection(ctx, page, c.block, at, at);
-    ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: at, converted: false });
+    c.open.set(c.i, c.cur.kind, &new_text, "text")?;
+    set_selection(ctx, page, c.block, caret_at, caret_at);
+    ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: caret_at, typed_to: caret_at, converted: false });
     Ok(json!({ "rev": stage(ctx, &c.open)? }))
 }
 
@@ -545,17 +596,15 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     };
     if let Some((a, b)) = range {
         let new_chars = spliced(&c.chars, a, b, &[]);
-        let held = c.open.set(c.i, c.cur.kind, &collect(&new_chars), "text")?;
-        let at = shifted(a, new_chars.len(), &held);
-        set_selection(ctx, page, c.block, at, at);
+        c.open.set(c.i, c.cur.kind, &collect(&new_chars), "text")?;
+        set_selection(ctx, page, c.block, a, a);
         return Ok(json!({ "rev": stage(ctx, &c.open)? }));
     }
     if backward {
         // At the start of the block.
         if let TextKind::Heading(_) = c.cur.kind {
-            let held = c.open.set(c.i, TextKind::Paragraph, &c.cur.text, "text")?;
-            let at = shifted(0, count(&c.cur.text), &held).min(count(&held));
-            set_selection(ctx, page, c.block, at, at);
+            c.open.set(c.i, TextKind::Paragraph, &c.cur.text, "text")?;
+            set_selection(ctx, page, c.block, 0, 0);
             return Ok(json!({ "rev": stage(ctx, &c.open)? }));
         }
         let Some(prev_i) = c.i.checked_sub(1) else { return unchanged(ctx, &c) };
@@ -566,9 +615,9 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             return Ok(json!({ "rev": stage(ctx, &c.open)? }));
         }
         let merged = format!("{}{}", prev.text, join_text(prev.kind, &c.cur.text));
-        let held = c.open.set(prev_i, prev.kind, &merged, "text")?;
+        c.open.set(prev_i, prev.kind, &merged, "text")?;
         c.open.remove(c.i);
-        let at = shifted(count(&prev.text), count(&merged), &held).min(count(&held));
+        let at = count(&prev.text);
         set_selection(ctx, page, prev_block, at, at);
         return Ok(json!({ "rev": stage(ctx, &c.open)? }));
     }
@@ -576,10 +625,9 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let next_i = c.i + 1;
     let Some(next) = c.open.text_block(next_i) else { return unchanged(ctx, &c) };
     let merged = format!("{}{}", c.cur.text, join_text(c.cur.kind, &next.text));
-    let held = c.open.set(c.i, c.cur.kind, &merged, "text")?;
+    c.open.set(c.i, c.cur.kind, &merged, "text")?;
     c.open.remove(next_i);
-    let at = shifted(len, count(&merged), &held).min(count(&held));
-    set_selection(ctx, page, c.block, at, at);
+    set_selection(ctx, page, c.block, len, len);
     Ok(json!({ "rev": stage(ctx, &c.open)? }))
 }
 
@@ -589,11 +637,10 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let left = collect(c.chars.get(..c.from).unwrap_or(&[]));
     let right = collect(c.chars.get(c.to..).unwrap_or(&[]));
     c.open.set(c.i, c.cur.kind, &left, "text")?;
-    let held = c.open.doc.insert_text_block(c.open.off + c.i + 1, TextKind::Paragraph, &right).map_err(|e| text_error(e, "text"))?;
+    c.open.doc.insert_text_block(c.open.off + c.i + 1, TextKind::Paragraph, &right).map_err(|e| text_error(e, "text"))?;
     let id = ctx.new_id()?;
     c.open.ids.insert(c.i + 1, id);
-    let at = shifted(0, count(&right), &held);
-    set_selection(ctx, page, id, at, at);
+    set_selection(ctx, page, id, 0, 0);
     let rev = stage(ctx, &c.open)?;
     Ok(json!({ "block": id.to_string(), "rev": rev }))
 }

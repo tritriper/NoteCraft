@@ -115,8 +115,10 @@ pub(crate) fn sweep(dir: &Path, project: Option<&Path>) -> Swept {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if kind.is_dir() {
-                // `.cache/` is rebuildable and not ours to clean (ADR 0008 #1).
-                if name == ".git" || (depth == 0 && name.eq_ignore_ascii_case(".cache")) {
+                // Dot folders belong to other tools or to later versions (file-format §9.2), and
+                // `.cache/` is rebuildable and not ours to clean (ADR 0008 #1). Only `.local/`,
+                // where this version writes, is swept.
+                if name.starts_with('.') && !(depth == 0 && name == ".local") {
                     continue;
                 }
                 if depth + 1 > MAX_DEPTH {

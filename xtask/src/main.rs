@@ -9,6 +9,7 @@ mod assets;
 mod bench;
 mod corpus;
 use corpus::Sink as _;
+mod instr;
 mod layers;
 mod lints;
 mod parity;
@@ -41,7 +42,8 @@ Commands:
   parity   Regenerate docs/parity-checklist.md from the engine catalog; `parity --check` only compares
   gen-corpus --size S|M|L [--pages N --rows N] [--seed N] (--out DIR | --hash)
            Write a deterministic synthetic workspace (S: 100 pages; M: 10,000 pages and a 10,000-row database; L: 100,000 rows)
-  bench    Run the benchmarks on corpus S; `--check` fails 15 % over xtask/bench-baseline.json, `--update` rewrites it
+  bench    Run the benchmarks on corpus S; `--check` fails over xtask/bench-baseline.json (10 % for folding,
+           parsing and search, 15 % otherwise), `--update` rewrites it, `--search` times 10,000 pages
   help     Print this help
 ";
 
@@ -62,6 +64,16 @@ const CHECKS: &[(&str, Check)] = &[
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Run by `bench` under valgrind.
+    if let [command, probe] = args.as_slice()
+        && command == "bench-probe"
+    {
+        let extra = std::env::var("XTASK_BENCH_REGRESS_PERCENT").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        return match instr::probe(probe, extra) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => usage_error(&e),
+        };
+    }
     if let Some((first, rest)) = args.split_first()
         && (first == "gen-corpus" || first == "bench")
     {
@@ -182,14 +194,14 @@ fn parity_check(root: &Path) -> Result<(), String> {
 }
 
 fn bench_check(root: &Path) -> Result<(), String> {
-    bench::run(root, &bench::Options { check: true, update: false, baseline: None })
+    bench::run(root, &bench::Options { check: true, update: false, baseline: None, search: false })
 }
 
 /// `gen-corpus` and `bench`, which take options.
 fn tool_command(name: &str, args: &[String]) -> ExitCode {
     let mut size = None;
     let (mut pages, mut rows, mut seed, mut out, mut baseline) = (None, None, 1u64, None, None);
-    let (mut check, mut update, mut hash) = (false, false, false);
+    let (mut check, mut update, mut hash, mut search) = (false, false, false, false);
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         let mut value = || it.next().cloned().ok_or_else(|| format!("`{arg}` needs a value"));
@@ -208,6 +220,10 @@ fn tool_command(name: &str, args: &[String]) -> ExitCode {
                 check = true;
                 Ok(())
             }
+            ("bench", "--search") => {
+                search = true;
+                Ok(())
+            }
             ("bench", "--update") => {
                 update = true;
                 Ok(())
@@ -219,7 +235,7 @@ fn tool_command(name: &str, args: &[String]) -> ExitCode {
         }
     }
     let result = if name == "bench" {
-        workspace_root().and_then(|root| bench::run(&root, &bench::Options { check, update, baseline }))
+        workspace_root().and_then(|root| bench::run(&root, &bench::Options { check, update, baseline, search }))
     } else {
         if out.is_some() == hash {
             return usage_error("gen-corpus needs --out DIR or --hash, not both");
