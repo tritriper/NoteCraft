@@ -19,28 +19,21 @@ use notecraft_store::{Journal, Manifest};
 use crate::pathological::{SEED, corpus};
 
 /// The most bytes of a case: big enough that quadratic code misses its bound.
-const MAX_INPUT: usize = 32 * 1024;
+const MAX_INPUT: usize = 256 * 1024;
 /// The most bytes of the text of one block given to the editing functions, which read it many
 /// times over.
-const MAX_BLOCK: usize = 2 * 1024;
+const MAX_BLOCK: usize = 16 * 1024;
 
 /// The time bound of one input: generous for a slow machine and a build without optimisation, and
 /// proportional to the size, which quadratic code leaves far behind.
-const BASE_TIME: Duration = Duration::from_millis(1500);
-const TIME_PER_BYTE: Duration = Duration::from_micros(60);
+const BASE_TIME: Duration = Duration::from_millis(250);
+const TIME_PER_BYTE: Duration = Duration::from_micros(10);
 
 /// How long a case may run before the process is stopped, as a multiple of its bound.
 const HANG: u32 = 10;
 
 fn bound(len: usize) -> Duration {
     BASE_TIME + TIME_PER_BYTE.saturating_mul(u32::try_from(len).unwrap_or(u32::MAX))
-}
-
-/// When to stop.
-#[derive(Clone, Copy)]
-pub enum Until {
-    Cases(u64),
-    Time(Duration),
 }
 
 struct Rng(u64);
@@ -138,7 +131,7 @@ fn journal() -> String {
 /// The starting inputs: the corpus, the two JSON files, and the Rust sources of the tests, which
 /// hold many Markdown and front matter literals.
 fn seeds(root: &Path) -> Vec<Vec<u8>> {
-    let mut out: Vec<Vec<u8>> = corpus(SEED).into_iter().map(|s| s.bytes).collect();
+    let mut out: Vec<Vec<u8>> = corpus(SEED).into_iter().map(|(_, bytes)| bytes).collect();
     out.push(MANIFEST.as_bytes().to_vec());
     out.push(journal().into_bytes());
     let mut sources = Vec::new();
@@ -406,7 +399,7 @@ fn watch(current: Current, done: mpsc::Receiver<()>) {
 }
 
 /// How many cases ran.
-pub fn run(root: &Path, seed: u64, until: Until) -> Result<u64, String> {
+pub fn run(root: &Path, seed: u64, budget: Duration) -> Result<u64, String> {
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let before = panic::take_hook();
@@ -425,11 +418,7 @@ pub fn run(root: &Path, seed: u64, until: Until) -> Result<u64, String> {
     let started = Instant::now();
     let mut case = 0u64;
     let outcome = loop {
-        let stop = match until {
-            Until::Cases(n) => case >= n,
-            Until::Time(t) => started.elapsed() >= t,
-        };
-        if stop {
+        if started.elapsed() >= budget {
             break Ok(case);
         }
         let index = usize::try_from(case % u64::try_from(TARGETS.len()).unwrap_or(1)).unwrap_or(0);
@@ -460,14 +449,15 @@ pub fn run(root: &Path, seed: u64, until: Until) -> Result<u64, String> {
 mod tests {
     use super::*;
 
-    /// The short pass of `cargo xtask ci`: a fixed seed and a fixed number of cases.
-    const CASES: u64 = 4_000;
+    /// The short pass of `cargo xtask ci`: a fixed seed, bounded by time and not by a number of
+    /// cases, since CI machines differ five-fold in speed.
+    const PASS: Duration = Duration::from_secs(4);
 
     #[test]
     fn at_l1_21_a_the_readers_survive_a_fixed_seed_fuzz_pass_in_bounded_time() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let ran = run(root, 1, Until::Cases(CASES)).unwrap_or_else(|e| panic!("{e}"));
-        assert_eq!(ran, CASES);
+        let ran = run(root, 1, PASS).unwrap_or_else(|e| panic!("{e}"));
+        println!("{ran} cases in {PASS:?}");
     }
 
     #[test]

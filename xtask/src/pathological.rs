@@ -2,10 +2,7 @@
 //! `cargo xtask fuzz` mutates them, and the test below opens every one through a real workspace.
 
 /// One hostile page: its file name under `pages/` and its bytes.
-pub struct Sample {
-    pub name: String,
-    pub bytes: Vec<u8>,
-}
+pub type Sample = (String, Vec<u8>);
 
 /// How big the repeating parts are: the corpus of the workspace test is full size, the fuzzer's
 /// seeds are small so that mutating them is cheap.
@@ -16,6 +13,7 @@ pub struct Size {
 }
 
 /// The sizes of file-format §10: 100,000 of everything, and a page just past 10 MiB.
+#[cfg(test)]
 pub const FULL: Size = Size { count: 100_000, huge: (10 << 20) + (64 << 10) + 1 };
 pub const SEED: Size = Size { count: 40, huge: 4096 };
 
@@ -42,7 +40,7 @@ pub fn corpus(size: Size) -> Vec<Sample> {
     let n = size.count;
     let deep = n.min(10_000);
     let mut out: Vec<Sample> = Vec::new();
-    let mut add = |name: &str, bytes: Vec<u8>| out.push(Sample { name: name.to_string(), bytes });
+    let mut add = |name: &str, bytes: Vec<u8>| out.push((name.to_string(), bytes));
     let mut page = |name: &str, extra: &str, body: &str| add(name, format!("{}{body}", head(out_len(name), extra)).into_bytes());
 
     page("huge.md", "", &filled("", "a line of a very large page\n\n", size.huge));
@@ -148,9 +146,9 @@ mod tests {
         let pages = project.0.join("notecraft/pages");
         let corpus = corpus(FULL);
         let mut ids = HashSet::new();
-        for s in &corpus {
-            assert!(ids.insert(out_len(&s.name)), "two samples share an id: {}", s.name);
-            std::fs::write(pages.join(&s.name), &s.bytes).unwrap();
+        for (name, bytes) in &corpus {
+            assert!(ids.insert(out_len(name)), "two samples share an id: {name}");
+            std::fs::write(pages.join(name), bytes).unwrap();
         }
         let before = files(&pages);
         run("workspace.close", json!({})).unwrap();
@@ -161,7 +159,7 @@ mod tests {
         let listed = run("page.list", json!({})).unwrap();
         let mut by_path = BTreeMap::new();
         for item in listed["items"].as_array().unwrap() {
-            let id = item["page"].as_str().unwrap().to_string();
+            let id = item["id"].as_str().unwrap().to_string();
             // A page whose id cannot be read is opened by the id the list gives it.
             let got = run("page.get", json!({ "page": id, "format": "source" }));
             let at = match &got {
@@ -176,9 +174,9 @@ mod tests {
             }
             by_path.insert(at, id);
         }
-        for s in &corpus {
-            let at = format!("pages/{}", s.name);
-            assert!(by_path.contains_key(&at) || noticed.contains(&at), "{} was neither opened nor noticed", s.name);
+        for (name, _) in &corpus {
+            let at = format!("pages/{name}");
+            assert!(by_path.contains_key(&at) || noticed.contains(&at), "{name} was neither opened nor noticed");
         }
         assert_eq!(files(&pages), before, "reading changed a file");
     }

@@ -213,7 +213,7 @@ fn fuzz_command(args: &[String]) -> ExitCode {
         let Some(value) = it.next().and_then(|v| v.parse().ok()) else { return usage_error(&format!("`{arg}` needs a number")) };
         *slot = value;
     }
-    let result = workspace_root().and_then(|root| fuzz::run(&root, seed, fuzz::Until::Time(Duration::from_secs(seconds))));
+    let result = workspace_root().and_then(|root| fuzz::run(&root, seed, Duration::from_secs(seconds)));
     match result {
         Ok(cases) => {
             println!("xtask fuzz: {cases} cases in {seconds} s with seed {seed}, no failure");
