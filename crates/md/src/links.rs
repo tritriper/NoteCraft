@@ -183,17 +183,26 @@ impl Title {
         Title { text, map }
     }
 
-    /// Where the bytes `range` of the title stand in `body`, when they are written there as they
-    /// read.
-    fn place(&self, body: &str, range: &Range<usize>) -> Option<Range<usize>> {
-        let start = *self.map.get(range.start)?;
-        let end = start + range.len();
-        (body.get(start..end).is_some_and(|b| self.text.get(range.clone()) == Some(b))).then_some(start..end)
+    /// Where the bytes `range` of the title stand in `body`; something of the title follows them.
+    fn place(&self, range: &Range<usize>) -> Option<Range<usize>> {
+        Some(*self.map.get(range.start)?..*self.map.get(range.end)?)
     }
 }
 
-/// Where a destination's bytes sit in the text, and whether they are in angle brackets.
-type Found = (Range<usize>, bool);
+/// Where a destination's bytes sit in the text.
+struct Found {
+    range: Range<usize>,
+    /// They are in angle brackets.
+    angle: bool,
+    /// They are in a toggle title, written with character references.
+    title: bool,
+}
+
+impl Found {
+    fn new((range, angle): (Range<usize>, bool)) -> Found {
+        Found { range, angle, title: false }
+    }
+}
 
 /// A link or image being read: where its text ends so far, what the parser made of its
 /// destination, and whether it is written inline (`[text](destination)`).
@@ -221,7 +230,7 @@ fn walk(body: &str, max_links: usize, visit: &mut dyn FnMut(Option<Found>, &str)
             let mut inside: Vec<Open> = Vec::new();
             for (event, span) in Parser::new_ext(&title.text, options()).into_offset_iter() {
                 destination_event(&title.text, event, span, &mut inside, &mut count, max_links, &mut |found, raw| {
-                    visit(found.and_then(|(r, angle)| Some((title.place(body, &r)?, angle))), raw);
+                    visit(found.and_then(|f| Some(Found { range: title.place(&f.range)?, title: true, ..f })), raw);
                 })?;
             }
             continue;
@@ -236,7 +245,7 @@ fn walk(body: &str, max_links: usize, visit: &mut dyn FnMut(Option<Found>, &str)
             return Err(TooManyLinks);
         }
         let found = definition_destination(body, &span).filter(|(range, _)| body.get(range.clone()) == Some(parsed.as_str()));
-        visit(found, &parsed);
+        visit(found.map(Found::new), &parsed);
     }
     Ok(())
 }
@@ -270,7 +279,7 @@ fn destination_event(
                 return Err(TooManyLinks);
             }
             let found = destination(text, open.at).filter(|(range, _)| text.get(range.clone()) == Some(open.parsed.as_str()));
-            visit(found, &open.parsed);
+            visit(found.map(Found::new), &open.parsed);
         }
         _ => grow(stack, span.end),
     }
@@ -298,12 +307,12 @@ pub fn rewrite_link_destinations(text: &str, max_links: usize, f: &mut dyn FnMut
     }
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     walk(body, max_links, &mut |found, raw| {
-        if let Some((range, angle)) = found
+        if let Some(Found { range, angle, title }) = found
             && let Some(new) = f(raw)
             && new != raw
             && let Some(written) = adapt(&new, angle)
         {
-            edits.push((range, written));
+            edits.push((range, if title { crate::container::summary_text(&written) } else { written }));
         }
     })?;
     if edits.is_empty() {
@@ -405,7 +414,7 @@ pub fn text_links(text: &str, max_links: usize) -> Result<Vec<TextLink>, TooMany
                 link_event(&markdown, event, span, &mut inside, &mut found, max_links)?;
             }
             for mut link in found {
-                link.words = link.words.and_then(|w| title.place(body, &w)).map(|w| w.start + bom..w.end + bom);
+                link.words = link.words.and_then(|w| title.place(&w)).map(|w| w.start + bom..w.end + bom);
                 link.at = title.map.get(link.at).copied().unwrap_or(0) + bom;
                 link.title = true;
                 if out.len() >= max_links {

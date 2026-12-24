@@ -117,6 +117,7 @@ fn an_unknown_language_is_kept_and_its_code_shown_as_plain_text() {
 fn at_l1_05_c_the_callout_kind_and_emoji_are_changed_by_keyboard() {
     let mut p = Page::new("callout", "intro\n\n> [!NOTE]\n> a\n");
     walk(&mut p, 1);
+    p.key(Key::End);
     press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
     p.key(Key::Tab);
     p.key(Key::Enter);
@@ -130,6 +131,8 @@ fn at_l1_05_c_the_callout_kind_and_emoji_are_changed_by_keyboard() {
     p.key(Key::Enter);
     assert_eq!(p.body(), "intro\n\n> [!TIP]\n> 🎬 a\n");
     assert_eq!(focused(&p), "🎬 a");
+    p.type_text("!");
+    assert_eq!(focused(&p), "🎬 a!", "the caret stayed at the end of the text");
 }
 
 #[test]
