@@ -10,10 +10,11 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use craft_control::ControlRequest;
-use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, Session};
+use notecraft_engine::{Actor, CmdError, CmdResult, Session};
 use serde_json::{Value, json};
 
 use crate::app::NotecraftApp;
+use crate::commands::{UI_CLICK, UI_INSPECT, UI_KEY, UI_TEXT};
 use crate::control::{ControlConfig, ControlServer};
 use crate::error::UiError;
 
@@ -22,20 +23,22 @@ pub const UI_LOCK_WAIT: Duration = Duration::from_millis(200);
 /// Most requests answered in one `poll`, so a flood cannot hold a frame.
 const POLL_BATCH: usize = 16;
 
-/// Methods of the control channel that arrive with a later story (commands.md §9.2).
-const NOT_IMPLEMENTED: [&str; 4] = ["workspace.inspect", "ui.click", "ui.key", "ui.text"];
+/// Methods that read what the window shows, so they wait for a frame that shows it.
+const READS_WINDOW: [&str; 4] = [UI_INSPECT, UI_CLICK, UI_KEY, UI_TEXT];
 
 /// The app's session and window state, and the control channel that drives them.
 pub struct ControlHost {
     app: NotecraftApp,
     channel: Option<(ControlServer, Receiver<ControlRequest>)>,
+    /// A request that waits for the window to be drawn.
+    waiting: Option<ControlRequest>,
 }
 
 impl ControlHost {
     pub fn new(mut app: NotecraftApp, mut session: Session) -> ControlHost {
         session.set_lock_wait(UI_LOCK_WAIT);
         app.attach_session(session);
-        ControlHost { app, channel: None }
+        ControlHost { app, channel: None, waiting: None }
     }
 
     /// Starts the control channel. A port in use is an error naming it.
@@ -76,10 +79,6 @@ impl ControlHost {
     /// One request of the control channel (its actor is `control`): the methods of commands.md §9.2,
     /// else a command id.
     pub fn handle(&mut self, method: &str, params: &Value) -> CmdResult {
-        if NOT_IMPLEMENTED.contains(&method) {
-            return Err(CmdError::new(ErrorCode::Disabled, format!("{method} is not available yet: it arrives with a later story"))
-                .with_detail("reason", "notImplemented"));
-        }
         match method {
             "engine.commands" => Ok(json!({ "commands": self.app.session().registry().list().iter().map(|c| c.to_json()).collect::<Vec<_>>() })),
             "engine.execute" => {
@@ -98,19 +97,29 @@ impl ControlHost {
         }
     }
 
-    /// Answers the requests the server has queued (at most a batch); how many were answered.
-    pub fn poll(&mut self) -> usize {
-        let mut queued = Vec::new();
-        if let Some((_, rx)) = &self.channel {
-            while queued.len() < POLL_BATCH {
-                match rx.try_recv() {
-                    Ok(req) => queued.push(req),
-                    Err(_) => break,
-                }
-            }
+    /// One frame of the window: answers the channel, then draws the app.
+    pub fn ui(&mut self, ui: &mut egui::Ui) {
+        if self.listening() {
+            // Requests are answered on this thread, between frames (never from the server thread).
+            let live = self.app.live.clone();
+            live.enter(ui.ctx());
+            self.poll();
+            live.leave();
         }
-        let answered = queued.len();
-        for req in queued {
+        self.app.ui(ui);
+    }
+
+    /// Answers the requests the server has queued (at most a batch); how many were answered. In a
+    /// window, a request that must see what those before it did stays for a later frame.
+    pub fn poll(&mut self) -> usize {
+        let mut answered = 0;
+        while answered < POLL_BATCH {
+            let next = self.waiting.take().or_else(|| self.channel.as_ref().and_then(|(_, rx)| rx.try_recv().ok()));
+            let Some(req) = next else { break };
+            if self.app.live.must_wait(reads_window(&req.method, &req.params)) {
+                self.waiting = Some(req);
+                break;
+            }
             req.started.store(true, Ordering::Relaxed);
             // A panic in a handler is an error reply, never the end of the window.
             let outcome = catch_unwind(AssertUnwindSafe(|| self.handle(&req.method, &req.params))).unwrap_or_else(|_| Err(CmdError::internal()));
@@ -118,8 +127,18 @@ impl ControlHost {
                 Ok(result) => json!({ "ok": true, "result": result }),
                 Err(e) => json!({ "ok": false, "error": e.to_json() }),
             };
+            if !reads_window(&req.method, &req.params) {
+                self.app.live.changed();
+            }
             let _ = req.reply.send(reply);
+            answered += 1;
         }
         answered
     }
+}
+
+/// Whether the request reads the window, by its own name or through `engine.execute`.
+fn reads_window(method: &str, params: &Value) -> bool {
+    let id = if method == "engine.execute" { params.get("command").and_then(Value::as_str).unwrap_or_default() } else { method };
+    READS_WINDOW.contains(&id)
 }

@@ -7,6 +7,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use egui_kittest::Harness;
 use notecraft_engine::{CmdResult, CommandSpec, Ctx, Field, Handler, Kind, ParamsSchema, Registry, Session};
 use notecraft_ui_egui::{ControlConfig, ControlHost, NotecraftApp, register_commands};
 use serde_json::{Map, Value, json};
@@ -373,21 +374,120 @@ fn at_l0_09_c_a_failed_command_replies_with_the_error_object_and_leaves_the_work
     assert_eq!(before, tree(&project), "no file changed");
 }
 
-// ---- AT-L0-09-d ----
+// ---- AT-L1-29-a ----
+
+/// As `drive`, with a window: `client` talks to an app that is drawn frame after frame.
+fn drive_window<T: Send>(h: &mut Harness<'static, ControlHost>, client: impl FnOnce(Client) -> T + Send) -> T {
+    let (port, token) = (h.state().port().unwrap(), token_of(h.state()));
+    std::thread::scope(|s| {
+        let handle = s.spawn(move || client(Client::authed(port, &token)));
+        while !handle.is_finished() {
+            h.step();
+        }
+        handle.join().unwrap()
+    })
+}
+
+fn window(tokens: &Path, project: &Path) -> Harness<'static, ControlHost> {
+    let mut host = host(tokens, None);
+    create_workspace(&mut host, project);
+    Harness::builder().with_size(egui::vec2(1000.0, 640.0)).build_ui_state(|ui, host: &mut ControlHost| host.ui(ui), host)
+}
+
+/// The nodes of `ui.inspect` with this role and a label that holds `label`.
+fn nodes(c: &mut Client, role: &str, label: &str) -> Vec<Value> {
+    let tree = c.call("ui.inspect", json!({}));
+    let all = tree["result"]["nodes"].as_array().unwrap();
+    all.iter().filter(|n| n["role"] == role && n["label"].as_str().unwrap_or("").contains(label)).cloned().collect()
+}
+
+fn reason(reply: &Value) -> &str {
+    assert_eq!(reply["ok"], json!(false), "{reply}");
+    reply["error"]["details"]["reason"].as_str().unwrap_or("")
+}
 
 #[test]
-fn at_l0_09_d_methods_that_arrive_with_a_later_story_answer_disabled_not_implemented() {
+fn at_l1_29_a_an_agent_clicks_types_and_presses_keys_on_what_it_finds() {
+    let s = Scratch::new("drive");
+    let mut h = window(&s.dir("tokens"), &s.dir("project"));
+    drive_window(&mut h, |mut c| {
+        let button = nodes(&mut c, "Button", "New page").remove(0);
+        let clicked = c.call("ui.click", json!({ "id": button["id"] }));
+        assert_eq!(clicked["result"]["element"]["label"], "New page", "{clicked}");
+        // The next request sees what the click did, with no wait of the client's own.
+        let pages = c.call("page.list", json!({}));
+        assert_eq!(pages["result"]["items"].as_array().unwrap().len(), 1, "{pages}");
+        let page = pages["result"]["items"][0]["id"].clone();
+        c.call("ui.openPage", json!({ "page": page }));
+        let line = nodes(&mut c, "Paragraph", "Empty page").remove(0);
+        c.call("ui.click", json!({ "id": line["id"] }));
+        let long = "x".repeat(120);
+        for (method, params) in [
+            ("ui.text", json!({ "text": "# Plan" })),
+            ("ui.key", json!({ "key": "Enter" })),
+            ("ui.text", json!({ "text": long })),
+            ("ui.key", json!({ "key": "Mod+Shift+Home" })),
+            ("ui.key", json!({ "key": "Mod+B" })),
+        ] {
+            let reply = c.call(method, params);
+            assert_eq!(reply["ok"], json!(true), "{reply}");
+        }
+        let body = c.call("page.get", json!({ "page": page, "format": "markdown" }));
+        assert!(body["result"]["markdown"].as_str().unwrap().ends_with(&format!("# Plan\n\n**{long}**\n")), "{body}");
+        c.call("engine.execute", json!({ "command": "ui.key", "params": { "key": "Mod+Z" } }));
+        let body = c.call("page.get", json!({ "page": page, "format": "markdown" }));
+        assert!(!body["result"]["markdown"].as_str().unwrap().contains("**"), "{body}");
+        let state = c.call("workspace.inspect", json!({}));
+        let state = &state["result"];
+        assert_eq!((&state["open"], &state["page"]["page"], &state["canRedo"]), (&json!(true), &page, &json!(true)), "{state}");
+        assert_eq!((&state["selection"]["page"], &state["workspace"]["pages"]), (&page, &json!(1)), "{state}");
+        // A panel is there for the request after the key that opens it, and takes the text.
+        c.call("ui.key", json!({ "key": "Mod+Shift+P" }));
+        c.call("ui.text", json!({ "text": "open trash" }));
+        c.call("ui.key", json!({ "key": "Enter" }));
+        assert!(!nodes(&mut c, "Heading", "Trash").is_empty());
+    });
+}
+
+#[test]
+fn an_element_that_cannot_be_reached_is_refused_and_nothing_happens() {
+    let s = Scratch::new("reach");
+    let mut h = window(&s.dir("tokens"), &s.dir("project"));
+    drive_window(&mut h, |mut c| {
+        assert_eq!(reason(&c.call("ui.text", json!({ "text": "a" }))), "noFocus");
+        assert_eq!(reason(&c.call("ui.click", json!({ "id": "12" }))), "noElement");
+        assert_eq!(c.call("ui.click", json!({}))["error"]["code"], "invalid_params");
+        assert_eq!(c.call("ui.key", json!({ "key": "Mod+" }))["error"]["code"], "invalid_params");
+        assert_eq!(c.call("ui.text", json!({ "text": "a\nb" }))["error"]["code"], "invalid_params");
+        assert_eq!(reason(&c.call("ui.key", json!({ "key": "Mod+V" }))), "emptyClipboard");
+        for title in ["Same", "Same"] {
+            c.call("page.create", json!({ "title": title }));
+        }
+        assert_eq!(reason(&c.call("ui.click", json!({ "role": "TreeItem", "label": "Same" }))), "ambiguous");
+        for n in 0..40 {
+            c.call("page.create", json!({ "title": format!("P{n}") }));
+        }
+        assert_eq!(reason(&c.call("ui.click", json!({ "role": "TreeItem", "label": "P39" }))), "notVisible");
+        // Under the shortcut sheet, a button is there for no one.
+        c.call("ui.shortcuts", json!({}));
+        assert_eq!(reason(&c.call("ui.click", json!({ "role": "Button", "label": "New page" }))), "covered");
+        assert_eq!(c.call("ui.click", json!({ "role": "Button", "label": "Close" }))["ok"], json!(true));
+        assert_eq!(c.call("ui.click", json!({ "role": "Button", "label": "New page" }))["ok"], json!(true));
+        assert_eq!(c.call("workspace.info", json!({}))["result"]["pages"], json!(43));
+    });
+}
+
+#[test]
+fn without_a_window_the_input_methods_are_refused() {
     let s = Scratch::new("d");
     let mut host = host(&s.dir("tokens"), None);
     let (port, token) = (host.port().unwrap(), token_of(&host));
     let replies = drive(&mut host, || {
         let mut c = Client::authed(port, &token);
-        ["workspace.inspect", "ui.click", "ui.key", "ui.text"].map(|m| (m, c.call(m, json!({ "x": 1 }))))
+        [("ui.click", json!({ "id": "1" })), ("ui.key", json!({ "key": "A" })), ("ui.text", json!({ "text": "a" }))].map(|(m, p)| c.call(m, p))
     });
-    for (method, reply) in replies {
-        assert_eq!(reply["ok"], json!(false), "{method} is never a fake success");
-        assert_eq!(reply["error"]["code"], json!("disabled"), "{method}");
-        assert_eq!(reply["error"]["details"]["reason"], json!("notImplemented"), "{method}");
+    for reply in &replies {
+        assert_eq!(reason(reply), "noWindow");
     }
 }
 

@@ -16,9 +16,9 @@ use crate::b64;
 use crate::capture;
 use crate::clipboard::RichClipboard;
 use crate::commands::{
-    UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
-    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SET_THEME, UI_SHORTCUTS, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE,
-    UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_ADD_FILE, UI_BLOCK_MENU, UI_CLICK, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_KEY, UI_LINK_MENU,
+    UI_OPEN_PAGE, UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SET_THEME, UI_SHORTCUTS, UI_SIDEBAR, UI_SLASH_MENU,
+    UI_SOURCE_MODE, UI_TEXT, UI_TOGGLE_BLOCK, UI_TRASH, WORKSPACE_INSPECT,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -161,6 +161,8 @@ pub struct NotecraftApp {
     /// A folder without a workspace that was to be opened: one can be made there.
     pub(crate) offer: Option<PathBuf>,
     pub(crate) clipboard: Option<Box<dyn RichClipboard>>,
+    /// The window as the control channel drives it.
+    pub(crate) live: crate::drive::LiveHandle,
 }
 
 impl NotecraftApp {
@@ -213,6 +215,7 @@ impl NotecraftApp {
             file_help: FileHelp::default(),
             offer: None,
             clipboard: None,
+            live: crate::drive::LiveHandle::default(),
         };
         app.resolve_theme();
         app
@@ -264,8 +267,8 @@ impl NotecraftApp {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
                 UI_ADD_FILE | UI_OPEN_WORKSPACE | UI_CREATE_WORKSPACE | UI_OPEN_SAMPLE => self.file_help.dialogs,
-                UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
-                | UI_CONFLICTS | UI_SHORTCUTS | UI_SET_THEME | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                UI_SCREENSHOT | UI_INSPECT | UI_CLICK | UI_KEY | UI_TEXT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU
+                | UI_SIDEBAR | UI_PALETTE | UI_TRASH | UI_CONFLICTS | UI_SHORTCUTS | UI_SET_THEME | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -378,7 +381,12 @@ impl NotecraftApp {
         if id == RESCAN {
             return self.rescanned(params, actor);
         }
-        let result = self.session.run(id, params, actor);
+        let mut result = self.session.run(id, params, actor);
+        if id == WORKSPACE_INSPECT
+            && let Ok(state) = &mut result
+        {
+            self.add_window_state(state);
+        }
         match &result {
             Ok(value) => {
                 // Nothing read of one workspace's links is kept for another.
@@ -519,7 +527,16 @@ impl NotecraftApp {
             UI_CREATE_WORKSPACE => self.ask_for_folder(Pick::NewFolder),
             UI_OPEN_SAMPLE => self.ask_for_folder(Pick::SampleFolder),
             UI_SCREENSHOT => self.screenshot(params),
+            UI_CLICK => self.click_element(params),
+            UI_KEY => self.press_key(params),
+            UI_TEXT => self.type_text(params),
             UI_INSPECT => {
+                // The window as it is, unless a size is asked for.
+                if params.get("width").or_else(|| params.get("height")).is_none()
+                    && let Some(tree) = self.inspect_live()
+                {
+                    return Ok(tree);
+                }
                 let int = |key: &str, default: u32| params.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(default);
                 capture::inspect(self, int("width", 1280), int("height", 720)).map_err(|e| CmdError::invalid(None, e.to_string()))
             }

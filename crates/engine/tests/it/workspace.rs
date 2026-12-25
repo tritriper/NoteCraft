@@ -885,3 +885,17 @@ fn workspace_commands_are_registered_and_do_not_mutate() {
         assert!(!c.mutates, "{id}");
     }
 }
+
+#[test]
+fn workspace_inspect_tells_what_is_open_and_what_can_be_undone() {
+    let mut s = notecraft_engine::Session::new(notecraft_engine::Registry::builtin());
+    let actor = notecraft_engine::Actor::app();
+    assert_eq!(s.run("workspace.inspect", &json!({}), &actor).unwrap(), json!({ "open": false }));
+    let dir = crate::support::TempDir::new();
+    s.run("workspace.create", &json!({ "path": dir.path().to_str().unwrap() }), &actor).unwrap();
+    let state = s.run("workspace.inspect", &json!({}), &actor).unwrap();
+    assert_eq!((&state["open"], &state["canUndo"], &state["conflicts"]), (&json!(true), &json!(false), &json!(0)), "{state}");
+    s.run("page.create", &json!({ "title": "A" }), &actor).unwrap();
+    let state = s.run("workspace.inspect", &json!({}), &actor).unwrap();
+    assert_eq!((&state["workspace"]["pages"], &state["canUndo"], &state["selection"]), (&json!(1), &json!(true), &json!(null)), "{state}");
+}
