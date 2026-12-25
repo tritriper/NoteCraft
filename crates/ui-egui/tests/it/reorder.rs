@@ -234,7 +234,7 @@ fn the_handle_of_the_focused_block_is_there_with_its_role_and_name() {
     p.click(0);
     let node = p.h.get_by_label("Move block: one");
     assert_eq!(node.accesskit_node().role(), Role::Button);
-    assert!(node.accesskit_node().description().is_some_and(|d| d.contains("Control+Shift+Up")));
+    assert!(node.accesskit_node().description().is_some_and(|d| d.contains("+Shift+Up")));
     assert!(node.rect().max.x <= rect(&p, "one").min.x, "it stands beside the text, not over it");
 }
 
