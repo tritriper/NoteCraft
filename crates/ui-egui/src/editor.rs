@@ -1499,7 +1499,7 @@ impl NotecraftApp {
         let search = !typed.is_empty() && !address && field.pages.query != field.was;
         // `harbour.org` is a web address first: a page of that title is chosen with the arrows.
         field.pages.set_optional(looks_like_host(typed));
-        let page = if search { self.page_list(ui, &mut field.pages, keys, false) } else { None };
+        let page = if search { self.page_list(ui, &mut field.pages, keys, false, link_field_id()) } else { None };
         // Enter takes the page marked, when the text finds one.
         let marked = if search && enter { field.pages.marked() } else { None };
         let mut done = escape;
@@ -1888,6 +1888,12 @@ impl NotecraftApp {
         let resp = ui.interact(rect, id, sense);
         let origin = rect.min + vec2(m.gap + mark_width(self, block), m.gap / 2.0 + above);
         self.describe_block(ui, &resp, block, writable);
+        if let Some(held) = self.held_in(n) {
+            ui.ctx().accesskit_node_builder(resp.id, |node| {
+                let about = node.description().unwrap_or_default().to_owned();
+                node.set_description(format!("{held} {about}"));
+            });
+        }
         self.paint_frames(ui, row.with_min_x(row.min.x + gutter), block);
         if focus == Some(n) {
             ui.memory_mut(|mem| mem.request_focus(id));

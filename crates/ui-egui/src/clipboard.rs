@@ -198,10 +198,17 @@ impl NotecraftApp {
 
     fn say_picked(&mut self) {
         let count = self.picked_tops().len();
-        self.status = match count {
+        let said = match count {
             0 => return,
             1 => tr("1 block selected").to_owned(),
             _ => format!("{count} {}", tr("blocks selected")),
+        };
+        // The one the arrows came to: the focus stays on the page.
+        let head = self.editor.picked.as_ref().map(|p| p.head.clone());
+        let at = head.and_then(|h| self.blocks()?.1.iter().position(|b| b.id == h));
+        self.status = match at.and_then(|n| self.block_said(n)) {
+            Some(block) => format!("{said}. {block}"),
+            None => said,
         };
     }
 

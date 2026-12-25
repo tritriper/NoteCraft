@@ -82,6 +82,8 @@ pub struct Palette {
     pub mode: Mode,
     pub query: String,
     pub selected: usize,
+    /// The arrows chose the entry marked: it is read, and not the field.
+    pub arrows: bool,
     pub prompt: Option<Prompt>,
     pub return_focus: Option<Focus>,
     /// The pages listed for a query (id and title), so a frame without typing searches nothing.
@@ -90,7 +92,7 @@ pub struct Palette {
 
 impl Palette {
     pub fn new(return_focus: Option<Focus>, mode: Mode) -> Palette {
-        Palette { mode, query: String::new(), selected: 0, prompt: None, return_focus, found: None }
+        Palette { mode, query: String::new(), selected: 0, arrows: false, prompt: None, return_focus, found: None }
     }
 }
 

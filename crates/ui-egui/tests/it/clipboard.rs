@@ -68,10 +68,10 @@ fn at_l1_23_a_blocks_chosen_with_the_keys_are_copied_as_markdown_with_html_besid
     let mut p = Page::new("cb-copy", "# One\n\ntwo **b**\n\n- three\n\nfour\n");
     let held = with_clipboard(&mut p);
     pick(&mut p, 0, 0);
-    assert_eq!(status(&p), "1 block selected");
+    assert_eq!(status(&p), "1 block selected. Heading 1: One");
     press(&mut p.h, SHIFT, Key::ArrowDown);
     press(&mut p.h, SHIFT, Key::ArrowDown);
-    assert_eq!(status(&p), "3 blocks selected");
+    assert_eq!(status(&p), "3 blocks selected. List item: three");
     event(&mut p, Event::Copy);
     let (html, text) = held.lock().unwrap().clone();
     assert_eq!(text, "# One\n\ntwo **b**\n\n- three");
@@ -146,7 +146,7 @@ fn a_shift_click_in_another_block_chooses_the_blocks_between() {
     event(&mut p, Event::ModifiersChanged(SHIFT));
     p.click_at(at);
     event(&mut p, Event::ModifiersChanged(Modifiers::NONE));
-    assert_eq!(status(&p), "3 blocks selected");
+    assert_eq!(status(&p), "3 blocks selected. Paragraph: b");
     p.key(Key::Delete);
     assert_eq!(p.body(), "c\n");
 }
@@ -225,6 +225,6 @@ fn a_copy_without_a_selection_takes_the_block_and_the_choice_is_told() {
     paste(&mut p, &held);
     assert_eq!(p.body().matches("---").count(), 1, "{}", p.body());
     pick(&mut p, 0, 0);
-    let said = p.h.get_by_label("1 block selected");
+    let said = p.h.get_by_label("1 block selected. Paragraph: a");
     assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite);
 }

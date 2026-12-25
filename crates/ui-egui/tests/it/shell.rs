@@ -304,16 +304,16 @@ fn the_palette_lists_commands_filters_by_typing_and_disables_what_it_cannot_ask_
     let (project, _) = workspace(&s, &["Alpha"]);
     let mut h = harness(&project);
     press(&mut h, CMD_SHIFT, Key::P);
-    item(&h, Role::Button, "Open trash");
-    let all = h.query_all_by_role(Role::Button).count();
+    item(&h, Role::ListBoxOption, "Open trash");
+    let all = h.query_all_by_role(Role::ListBoxOption).count();
     h.get_by_role_and_label(Role::TextInput, "Search commands").type_text("trash");
     h.run();
-    assert!(h.query_all_by_role(Role::Button).count() < all, "typing filters");
-    item(&h, Role::Button, "Open trash");
+    assert!(h.query_all_by_role(Role::ListBoxOption).count() < all, "typing filters");
+    item(&h, Role::ListBoxOption, "Open trash");
     // A command whose parameters the palette cannot ask for is listed, disabled, with a reason.
     let mut h2 = harness(&project);
     press(&mut h2, CMD_SHIFT, Key::P);
-    let mv = item(&h2, Role::Button, "Move page");
+    let mv = item(&h2, Role::ListBoxOption, "Move page");
     assert!(mv.accesskit_node().is_disabled());
     assert!(mv.accesskit_node().label().unwrap().contains("needs"), "{:?}", mv.accesskit_node().label());
 }

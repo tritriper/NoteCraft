@@ -154,7 +154,7 @@ fn the_palette_overlay_is_a_dialog_and_an_entry_is_named_by_its_label_before_its
     press(&mut h, CMD_SHIFT, Key::P);
     h.get_by_role_and_label(Role::Dialog, "Command palette");
     let entry = h
-        .query_all_by_role(Role::Button)
+        .query_all_by_role(Role::ListBoxOption)
         .filter_map(|n| n.accesskit_node().label())
         .find(|l| l.starts_with("Command palette"))
         .expect("an entry named by its label");

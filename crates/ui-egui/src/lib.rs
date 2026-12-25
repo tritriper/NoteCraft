@@ -34,6 +34,7 @@ mod shortcut;
 mod shortcuts;
 mod slash;
 mod source;
+mod spoken;
 mod structure;
 mod tables;
 mod theme;

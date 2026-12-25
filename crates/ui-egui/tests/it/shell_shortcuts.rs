@@ -57,7 +57,7 @@ fn a_greater_than_first_in_pages_mode_switches_to_commands_without_keeping_it() 
     let input = h.get_by_role_and_label(Role::TextInput, COMMANDS_INPUT);
     assert!(input.accesskit_node().value().unwrap_or_default().is_empty(), "the > is not in the filter");
     assert!(input.is_focused());
-    item(&h, Role::Button, "Open trash");
+    item(&h, Role::ListBoxOption, "Open trash");
     // Emptying the filter does not switch back.
     h.get_by_role_and_label(Role::TextInput, COMMANDS_INPUT).type_text("x");
     h.run();
@@ -88,10 +88,10 @@ fn a_subsequence_of_a_nested_title_opens_that_page_from_pages_mode() {
     }
     let mut h = harness(&project);
     press(&mut h, Modifiers::COMMAND, Key::P);
-    item(&h, Role::Button, "Quarterly Roadmap");
+    item(&h, Role::ListBoxOption, "Quarterly Roadmap");
     h.get_by_role_and_label(Role::TextInput, PAGES_INPUT).type_text("qrdm");
     h.run();
-    assert!(h.query_all_by_role(Role::Button).all(|n| n.accesskit_node().label().is_none_or(|l| !l.contains("Beta"))), "filtered");
+    assert!(h.query_all_by_role(Role::ListBoxOption).all(|n| n.accesskit_node().label().is_none_or(|l| !l.contains("Beta"))), "filtered");
     press(&mut h, Modifiers::NONE, Key::Enter);
     assert!(!is_open(&h, "Open page"), "closed after opening");
     assert_eq!(h.state().open_page_title().as_deref(), Some("Quarterly Roadmap"));

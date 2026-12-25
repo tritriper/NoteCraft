@@ -17,6 +17,7 @@ use crate::commands::{UI_CONFLICTS, UI_OPEN_PAGE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::keymap::{self, Does, Place};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::source;
+use crate::spoken;
 use crate::tree::{Row, Step};
 
 /// Where the regions of the last frame stand, for tests and automation.
@@ -178,7 +179,12 @@ impl NotecraftApp {
         let narrow = self.narrow;
         sb.horizontal(|ui| {
             ui.heading(tr("Pages"));
-            if ui.button(tr("New page")).clicked() {
+            let new = ui.button(tr("New page"));
+            if let Some(keys) = self.registry.get("page.create").and_then(|s| s.shortcut) {
+                let said = keymap::spoken_text(keys, craft_keymap::egui::platform(ui.ctx()));
+                ui.ctx().accesskit_node_builder(new.id, |n| n.set_keyboard_shortcut(said));
+            }
+            if new.clicked() {
                 acts.push(Act::Run("page.create", json!({})));
             }
             if narrow && ui.button(tr("Hide pages")).clicked() {
@@ -723,6 +729,7 @@ impl NotecraftApp {
                     ctx.accesskit_node_builder(input.id, |n| n.set_label(name.clone()));
                     if input.changed() {
                         pal.selected = 0;
+                        pal.arrows = false;
                         // A `>` typed first turns pages mode into commands mode; it stays out of the filter.
                         if pal.mode == Mode::Pages && pal.prompt.is_none() && pal.query.starts_with('>') {
                             pal.mode = Mode::Commands;
@@ -753,6 +760,9 @@ impl NotecraftApp {
                         ctx.accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
                     }
                     let n = count;
+                    let moved = down || up;
+                    pal.arrows |= moved;
+                    let read = pal.arrows.then_some(input.id);
                     if down && n > 0 {
                         pal.selected = (pal.selected + 1) % n;
                     }
@@ -770,10 +780,15 @@ impl NotecraftApp {
                     }
                     let mut chosen: Option<usize> = if enter { Some(pal.selected) } else { None };
                     egui::ScrollArea::vertical().max_height(m.row_height * m.palette_rows as f32).show(ui, |ui| {
+                        spoken::list(ui, if pal.mode == Mode::Pages { tr("Pages found") } else { tr("Commands found") });
                         for (i, (_, title)) in pages.iter().enumerate() {
                             let text = if i == pal.selected { egui::RichText::new(title).strong() } else { egui::RichText::new(title) };
                             let button =
                                 ui.add(egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)));
+                            spoken::option(&ctx, button.id, i == pal.selected, read);
+                            if moved && i == pal.selected {
+                                button.scroll_to_me(None);
+                            }
                             if button.clicked() {
                                 chosen = Some(i);
                             }
@@ -788,6 +803,10 @@ impl NotecraftApp {
                                 e.enabled(),
                                 egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)),
                             );
+                            spoken::option(&ctx, button.id, i == pal.selected, read);
+                            if moved && i == pal.selected {
+                                button.scroll_to_me(None);
+                            }
                             if button.clicked() {
                                 chosen = Some(i);
                             }

@@ -275,6 +275,11 @@ pub(crate) fn written(chords: &[Chord], platform: Platform) -> (String, String) 
     (join(&|c| c.display(platform)), join(&|c| c.spoken(platform)))
 }
 
+/// A registry shortcut as a screen reader says it.
+pub(crate) fn spoken_text(text: &str, platform: Platform) -> String {
+    written(&chords(text).collect::<Vec<_>>(), platform).1
+}
+
 /// A registry shortcut as `platform` writes it.
 pub(crate) fn written_text(text: &str, platform: Platform) -> String {
     written(&chords(text).collect::<Vec<_>>(), platform).0
