@@ -632,6 +632,12 @@ fn escaped(plain: &str, all: bool) -> String {
     out
 }
 
+/// An inline image or link written alone (see [`crate::media`]).
+pub(crate) fn media_source(image: bool, text: &str, dest: &str, title: &str) -> String {
+    let link = Link { dest: dest.to_string(), title: title.to_string() };
+    format!("{}[{}{}", if image { "!" } else { "" }, escaped(text, false), close_of(&link))
+}
+
 /// What closes a new link to `link`.
 fn close_of(link: &Link) -> String {
     // A `&` that would read as a character reference is written as one.

@@ -401,7 +401,8 @@ fn block_insert_refuses_other_types_and_nesting_and_says_why() {
     let e = w.err("block.insert", json!({ "page": w.page, "type": "image" }));
     assert_eq!(e.code.as_str(), "invalid_params");
     assert_eq!(e.details.get("reason").and_then(Value::as_str), Some("unsupported"));
-    assert!(e.message.contains("later"), "{}", e.message);
+    assert!(e.message.contains("attachment.add"), "{}", e.message);
+    assert!(w.err("block.insert", json!({ "page": w.page, "type": "view" })).message.contains("later"));
     let a = w.block(0);
     assert_eq!(w.err("block.insert", json!({ "page": w.page, "type": "paragraph", "parent": a })).code.as_str(), "invalid_params");
     assert_eq!(w.err("block.insert", json!({ "page": w.page, "type": "heading", "props": { "level": 5 } })).code.as_str(), "invalid_params");

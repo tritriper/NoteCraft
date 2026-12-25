@@ -218,6 +218,7 @@ fn attacks(command: &str, blocks: &[String]) -> Vec<Value> {
         "text.toggleMark" => vec![json!({ "mark": "bold" })],
         "text.setLink" => vec![json!({ "url": "https://example.org" }), json!({ "page": A })],
         "table.insertRow" | "table.insertColumn" | "table.deleteRow" | "table.deleteColumn" => vec![block(1, json!({ "index": 0 }))],
+        "attachment.add" => vec![json!({ "page": C, "data": "YQ==" })],
         "table.setCell" => vec![block(1, json!({ "row": 0, "column": 0, "markdown": "x" }))],
         "edit.undo" | "edit.redo" => vec![json!({})],
         // A new file, and at most new keys for siblings (`after`): both refusals are tested on their own.

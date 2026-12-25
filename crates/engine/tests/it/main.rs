@@ -3,6 +3,7 @@
 mod actor;
 mod address;
 mod adopt;
+mod attachments;
 mod batch;
 mod batch_lock;
 mod catalog;

@@ -27,3 +27,7 @@ The desktop window watches folders with these crates, used unmodified:
   xxhash-rust (BSL-1.0), https://github.com/DoumanAsh/xxhash-rust
   objc2-core-services (Zlib OR Apache-2.0 OR MIT), https://github.com/madsmtm/objc2
   windows-sys and windows-link (MIT OR Apache-2.0), https://github.com/microsoft/windows-rs
+
+Images are read with craft-image-codecs of https://github.com/storytold/craft-libs. This software is
+based in part on the work of the Independent JPEG Group (through the crate jpeg-encoder,
+(MIT OR Apache-2.0) AND IJG, https://github.com/vstroebel/jpeg-encoder).

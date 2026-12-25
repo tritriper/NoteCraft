@@ -40,6 +40,7 @@ craft-format = { git = "https://github.com/storytold/craft-libs", rev = "110d4a7
 
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 
 # external (ui-egui only: `cargo xtask layers` keeps egui and eframe out of every other crate)

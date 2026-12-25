@@ -10,7 +10,7 @@ use notecraft_md::frontmatter;
 use notecraft_md::links::text_links;
 use notecraft_md::{
     CalloutKind, Changed, Code, Document, ListKind, Marks, Shown, Table, TextBlock, TextError, TextKind, Typed, Wrap, block_holds, close_signs,
-    cuts_a_pair, erase, join, reference_definitions, runs_in, set_link_in, shown, split, toggle_mark_in, type_text,
+    cuts_a_pair, erase, join, reference_definitions, runs_in, set_link_in, shown, split, toggle_mark_in, type_text, write_media,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -332,6 +332,10 @@ impl<'a> Links<'a> {
             let words = match &node.content {
                 Content::Raw(source) => source.as_str(),
                 Content::Code(_) => "",
+                Content::Media(media) => {
+                    source = write_media(media).unwrap_or_default();
+                    source.as_str()
+                }
                 Content::Table(table) => {
                     source = table.source();
                     source.as_str()
@@ -596,6 +600,19 @@ fn blocks_json(open: &Open) -> Vec<Value> {
                 Content::Box { wrap: Wrap::Toggle { .. }, text } => json!({ "block": id, "type": "toggle", "markdown": text }),
                 Content::Code(code) => json!({ "block": id, "type": "code", "language": code.language, "markdown": code.code }),
                 Content::Divider => json!({ "block": id, "type": "divider" }),
+                Content::Media(media) => {
+                    let path = linkpath::parse(&media.dest).and_then(|d| linkpath::join(linkpath::folder_of(&open.page.path), &d.path));
+                    let markdown = write_media(media).unwrap_or_default();
+                    let mut out =
+                        json!({ "block": id, "type": if media.image { "image" } else { "file" }, "markdown": markdown, "attachment": path });
+                    if let Some(o) = out.as_object_mut() {
+                        o.insert(if media.image { "alt" } else { "name" }.to_string(), json!(media.text));
+                        if media.image {
+                            o.insert("caption".to_string(), json!(media.caption));
+                        }
+                    }
+                    out
+                }
                 Content::Table(table) => {
                     let rows: Vec<Vec<String>> = (0..table.rows()).map(|r| (0..table.columns()).filter_map(|c| table.cell(r, c)).collect()).collect();
                     let align: Vec<&str> = (0..table.columns()).map(|c| table.align(c).name()).collect();
@@ -707,7 +724,11 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 // ---- block.* ----
 
 fn unsupported_type(ty: &str) -> CmdError {
-    let known = ["image", "file", "embed", "view"];
+    if ["image", "file"].contains(&ty) {
+        let message = format!("a {ty} block is made with attachment.add, which copies the file");
+        return invalid("type", &message).with_detail("reason", "unsupported").with_detail("type", ty);
+    }
+    let known = ["embed", "view"];
     if known.contains(&ty) {
         invalid("type", &format!("the {ty} block type comes in a later story")).with_detail("reason", "unsupported").with_detail("type", ty)
     } else {
@@ -784,6 +805,7 @@ fn prop_names(content: &Content) -> &'static [&'static str] {
         Content::Item { kind: ListKind::Todo(_), .. } => &["checked"],
         Content::Code(_) => &["language"],
         Content::Box { wrap: Wrap::Callout { .. }, .. } => &["kind", "icon"],
+        Content::Media(media) if media.image => &["caption"],
         _ => &[],
     }
 }
@@ -834,6 +856,14 @@ fn apply_props(content: &mut Content, props: &Map<String, Value>) -> Result<(), 
                 };
             }
         }
+        Content::Media(media) if media.image => {
+            if let Some(caption) = text("caption") {
+                if caption.contains(char::is_control) {
+                    return Err(invalid("props.caption", "a caption is one line"));
+                }
+                media.caption = caption.trim().to_string();
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -866,6 +896,19 @@ fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         apply_props(&mut content, props)?;
     }
     let mut open = open_param(ctx, p, true)?;
+    let (id, rev) = insert_content(ctx, p, &mut open, content, "markdown")?;
+    Ok(json!({ "block": id.to_string(), "rev": rev }))
+}
+
+/// Puts a new block where `after` and `parent` of `p` say, else at the end of the page: its id and
+/// the page's new revision.
+pub(super) fn insert_content(
+    ctx: &mut Ctx<'_>,
+    p: &Map<String, Value>,
+    open: &mut Open,
+    content: Content,
+    field: &str,
+) -> Result<(Id, String), CmdError> {
     let parent = match p.get("parent") {
         Some(_) => {
             let at = open.find(p, "parent")?;
@@ -917,8 +960,8 @@ fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             .map(|a| At { item: None, ..a });
     }
     open.nodes.insert(at.min(open.nodes.len()), node);
-    let rev = stage(ctx, &mut open, "markdown")?;
-    Ok(json!({ "block": id.to_string(), "rev": rev }))
+    let rev = stage(ctx, open, field)?;
+    Ok((id, rev))
 }
 
 fn no_text() -> CmdError {

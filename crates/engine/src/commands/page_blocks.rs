@@ -7,8 +7,8 @@
 //! the recursion of reading and writing.
 
 use notecraft_md::{
-    BlockKind, Code, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, Table, TextBlock, TextError, TextKind, Wrap, read_code,
-    read_container, read_table, render_text, rewrite_list, same_reading, write_code, write_container, write_table,
+    BlockKind, Code, Document, ListItem, ListKind, MAX_LIST_DEPTH, Media, Origin, Slot, Table, TextBlock, TextError, TextKind, Wrap, read_code,
+    read_container, read_media, read_table, render_text, rewrite_list, same_reading, write_code, write_container, write_media, write_table,
 };
 use notecraft_model::{Id, emoji};
 use serde_json::{Map, Value};
@@ -42,6 +42,8 @@ pub(super) enum Content {
     Code(Code),
     Table(Table),
     Divider,
+    /// An image or a file alone in its paragraph.
+    Media(Media),
     /// Kept as written; the text without its final line ending.
     Raw(String),
 }
@@ -53,6 +55,11 @@ impl Content {
 
     pub(super) fn is_paragraph(&self) -> bool {
         matches!(self, Content::Text(TextBlock { kind: TextKind::Paragraph, .. }))
+    }
+
+    /// Whether it is written as a paragraph is.
+    pub(super) fn reads_as_paragraph(&self) -> bool {
+        self.is_paragraph() || matches!(self, Content::Media(_))
     }
 
     pub(super) fn is_item(&self) -> bool {
@@ -131,7 +138,7 @@ impl Node {
             Content::Text(t) => Some(&t.text),
             Content::Item { text, .. } | Content::Box { text, .. } => Some(text),
             Content::Code(c) => Some(&c.code),
-            Content::Table(_) | Content::Divider | Content::Raw(_) => None,
+            Content::Table(_) | Content::Divider | Content::Media(_) | Content::Raw(_) => None,
         }
     }
 
@@ -159,7 +166,7 @@ impl Node {
                     table.set_cell(r, c, &new);
                 }
             }
-            Content::Divider | Content::Raw(_) => {}
+            Content::Divider | Content::Media(_) | Content::Raw(_) => {}
         }
     }
 
@@ -214,7 +221,9 @@ fn read_block(doc: &Document, pos: usize, scope: Option<usize>, depth: u8, keys:
     let blank = Node::new(Id::from_bytes([0; 16]), depth, Content::Divider);
     let mut node = Node { key, at, old: Some(source.to_string()), ..blank };
     let raw = || Content::Raw(source.trim_end_matches(['\r', '\n']).to_string());
-    if let Some(text) = doc.text_block(pos) {
+    if let Some(media) = (doc.kind(pos) == Some(BlockKind::Paragraph)).then(|| read_media(source)).flatten() {
+        node.content = Content::Media(media);
+    } else if let Some(text) = doc.text_block(pos) {
         node.content = Content::Text(text);
     } else if doc.kind(pos) == Some(BlockKind::Divider) {
         node.content = Content::Divider;
@@ -287,7 +296,7 @@ pub(super) fn subtree_end(nodes: &[Node], i: usize) -> usize {
 /// The kind of document block `content` is written as.
 fn block_kind(content: &Content) -> BlockKind {
     match content {
-        Content::Text(TextBlock { kind: TextKind::Paragraph, .. }) => BlockKind::Paragraph,
+        Content::Text(TextBlock { kind: TextKind::Paragraph, .. }) | Content::Media(_) => BlockKind::Paragraph,
         Content::Text(_) => BlockKind::Heading,
         Content::Item { .. } => BlockKind::List,
         Content::Box { wrap: Wrap::Quote, .. } => BlockKind::Quote,
@@ -341,6 +350,7 @@ fn block_source(node: &Node, under: &[Node], how: &Writing) -> Result<(BlockKind
         }
         Content::Item { .. } => return Err(fail(TextError::Unrepresentable)),
         Content::Table(table) => (BlockKind::Table, write_table(table).map_err(fail)?),
+        Content::Media(media) => (BlockKind::Paragraph, write_media(media).map_err(fail)?),
         Content::Divider => {
             (BlockKind::Divider, old.filter(|o| Document::parse_fragment(o).kind(0) == Some(BlockKind::Divider)).unwrap_or("---").to_string())
         }
@@ -366,7 +376,7 @@ fn block_source(node: &Node, under: &[Node], how: &Writing) -> Result<(BlockKind
                 let lead = lead.filter(|t| t.kind == TextKind::Paragraph);
                 let empty_lead = lead.as_ref().is_some_and(|t| t.text.is_empty());
                 // Without a text of its own, a paragraph under it would be taken for one.
-                if !text.is_empty() || empty_lead || under.first().is_some_and(|n| n.content.is_paragraph()) {
+                if !text.is_empty() || empty_lead || under.first().is_some_and(|n| n.content.reads_as_paragraph()) {
                     let mut own = Node::new(node.id, node.depth.saturating_add(1), Content::paragraph(text.clone()));
                     // Only a text of the container as read is where it was read.
                     if lead.is_some() {
@@ -607,7 +617,16 @@ fn compared<'a>(blocks: impl Iterator<Item = &'a Node>) -> Vec<(usize, u8, Conte
     for (at, node) in blocks.enumerate() {
         let mut block = node.content.clone();
         match &mut block {
-            Content::Text(t) => unix(&mut t.text),
+            Content::Text(t) => {
+                unix(&mut t.text);
+                // A text that is an image or a file alone is read back as that.
+                if t.kind == TextKind::Paragraph
+                    && let Some(media) = read_media(&t.text)
+                {
+                    block = Content::Media(media);
+                }
+            }
+            Content::Media(_) => {}
             Content::Item { text, .. } | Content::Box { text, .. } => unix(text),
             Content::Code(c) => unix(&mut c.code),
             // A table counts as what its cells say: its lines may be written with other pipes.
@@ -850,6 +869,7 @@ impl Open {
             Content::Text(block) => *block = read.text_block(0)?,
             Content::Code(code) => *code = read_code(&source)?,
             Content::Table(table) => *table = read_table(&source)?,
+            Content::Media(media) => *media = read_media(&source)?,
             Content::Item { .. } | Content::Box { .. } | Content::Divider => {}
         }
         node.old = Some(source);
@@ -873,7 +893,7 @@ impl Open {
             // A placeholder that is written already makes room.
             let held = n.old.as_deref().and_then(|o| read_container(o.trim_end_matches(['\r', '\n'])));
             let placeholder = held.is_some_and(|c| Document::parse_fragment(&c.inner).text_block(0).is_some_and(|t| t.text.is_empty()));
-            (text.is_empty() && !placeholder && !first.content.is_paragraph()).then_some(n.id)
+            (text.is_empty() && !placeholder && !first.content.reads_as_paragraph()).then_some(n.id)
         };
         self.nodes.iter().enumerate().filter_map(textless).collect()
     }
@@ -881,7 +901,7 @@ impl Open {
     /// Whether one of [`Open::closed_to_paragraphs`] now starts with a paragraph.
     pub(super) fn needs_placeholder(&self) -> bool {
         self.nodes.windows(2).any(|w| match w {
-            [holder, first] => first.depth > holder.depth && first.content.is_paragraph() && self.closed_to_paragraphs.contains(&holder.id),
+            [holder, first] => first.depth > holder.depth && first.content.reads_as_paragraph() && self.closed_to_paragraphs.contains(&holder.id),
             _ => false,
         })
     }
@@ -900,6 +920,8 @@ impl Open {
             Content::Table(_) => "the table",
             Content::Box { .. } => "the quote, callout or toggle",
             Content::Divider => "the divider",
+            Content::Media(m) if m.image => "the image",
+            Content::Media(_) => "the file",
         };
         format!("{what} (block {})", node.id)
     }
@@ -972,7 +994,7 @@ impl Open {
                         *code = read;
                     }
                 }
-                Content::Item { .. } | Content::Box { .. } | Content::Table(_) | Content::Divider => {}
+                Content::Item { .. } | Content::Box { .. } | Content::Table(_) | Content::Divider | Content::Media(_) => {}
             }
         }
         true
