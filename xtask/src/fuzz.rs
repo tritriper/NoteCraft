@@ -321,6 +321,25 @@ fn block_texts(doc: &Document) -> Vec<String> {
     (0..doc.len()).map(|i| doc.block_text(i).unwrap_or("").trim_end_matches(['\r', '\n']).to_string()).collect()
 }
 
+/// The blocks the file held, without the one at `pos`.
+fn others(doc: &Document, pos: usize) -> Vec<String> {
+    let mut texts = block_texts(doc);
+    if pos < texts.len() {
+        texts.remove(pos);
+    }
+    texts
+}
+
+/// Whether every one of `texts` is in `out`, one after the other.
+fn holds_in_order(out: &str, texts: &[String]) -> bool {
+    let mut from = 0;
+    texts.iter().all(|text| {
+        let found = out.get(from..).and_then(|o| o.find(text.as_str()));
+        from += found.unwrap_or(0) + text.len();
+        found.is_some()
+    })
+}
+
 /// Editing one block keeps every byte of the others.
 fn edits_keep_the_rest(text: &str, doc: &Document) -> Result<(), String> {
     let at = (0..doc.len().min(16)).find(|i| doc.kind(*i) == Some(BlockKind::Paragraph));
@@ -336,12 +355,7 @@ fn edits_keep_the_rest(text: &str, doc: &Document) -> Result<(), String> {
     check(removed.remove_block(pos), "a block that is there was not removed")?;
     let out = removed.write();
     check(out.starts_with(before.trim_end()), "removing a block changed bytes before it")?;
-    let mut from = 0;
-    for other in block_texts(&removed) {
-        let found = out.get(from..).and_then(|o| o.find(&other));
-        check(found.is_some(), "removing a block lost the text of another")?;
-        from += found.unwrap_or(0) + other.len();
-    }
+    check(holds_in_order(&out, &others(doc, pos)), "removing a block lost the text of another")?;
     let mut added = doc.clone();
     if added.insert_block(added.len(), BlockKind::Paragraph, "added") {
         let out = added.write();
@@ -595,6 +609,12 @@ fn shown(input: &[u8]) -> String {
     format!("b\"{}\"{more} ({} bytes)", cut.escape_ascii(), input.len())
 }
 
+/// Writes to the process's own error output: what `eprintln!` writes under `cargo test` is held
+/// back, and lost when the process ends before the test does.
+fn say(message: &str) {
+    let _ = writeln!(std::io::stderr(), "{message}");
+}
+
 /// The case that runs now, for the watchdog.
 type Current = Arc<Mutex<Option<(Instant, Duration, String)>>>;
 
@@ -605,7 +625,7 @@ fn watch(current: Current, done: mpsc::Receiver<()>) {
         if let Some((start, most, what)) = case.as_ref()
             && start.elapsed() > *most
         {
-            eprintln!("fuzz: a case did not end in {} s\n{what}", most.as_secs());
+            say(&format!("fuzz: a case did not end in {} s\n{what}", most.as_secs()));
             std::process::exit(1);
         }
     }
@@ -710,7 +730,7 @@ fn run_targets(targets: &[Target], root: &Path, seed: u64, budget: Duration) -> 
         share.time += start.elapsed().max(Duration::from_micros(1));
         if let Some(found) = failed {
             // Said before shrinking, which may itself not end.
-            eprintln!("fuzz: {case}: {found}\ninput: {}", shown(&input));
+            say(&format!("fuzz: {case}: {found}\ninput: {}", shown(&input)));
             let small = shrink(target, input, &found, &mut guard);
             break Err(format!("{case}: {found}\ninput: {}", shown(&small)));
         }
@@ -783,5 +803,13 @@ mod tests {
         let input = b"a very bad input".to_vec();
         let what = failure(target, &input).unwrap();
         assert_eq!(shrink(target, input, &what, &mut guard), b"bad");
+    }
+
+    #[test]
+    fn a_removal_that_loses_another_block_is_seen() {
+        let doc = Document::parse("p1\n\np2\n\np3\n");
+        let kept = others(&doc, 0);
+        assert!(holds_in_order("p2\n\np3\n", &kept));
+        assert!(!holds_in_order("p2\n", &kept));
     }
 }
