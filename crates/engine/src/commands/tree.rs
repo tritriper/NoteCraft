@@ -711,7 +711,7 @@ pub(crate) fn specs() -> [CommandSpec; 3] {
             id: "page.move",
             label: "Move page",
             location: "Page › Move to…",
-            shortcut: Some("Mod+Shift+P"),
+            shortcut: Some("Mod+Shift+M"),
             params: ParamsSchema(&MOVE_FIELDS),
             mutates: true,
             enabled,

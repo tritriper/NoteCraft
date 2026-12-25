@@ -28,6 +28,7 @@ use crate::app::{Body, NotecraftApp, tr};
 use crate::attachments::OpenAsk;
 use crate::clipboard::Picked;
 use crate::conflicts::Conflicted;
+use crate::keymap::{self, Does, Place};
 use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
 use crate::reorder::{Drag, Row, kind_word};
 use crate::slash::Slash;
@@ -444,34 +445,16 @@ enum Input {
     PastePlain,
 }
 
-/// The heading a key press asks for (SPEC §5.1.4): `Cmd+Alt+1…3` on macOS, `Ctrl+Shift+1…3`
-/// elsewhere, by the place of the digit key whatever the layout types there.
-fn heading_chord(digit: Key, mods: Modifiers, mac: bool) -> Option<u8> {
-    let held = if mac { mods.alt && !mods.shift && !mods.ctrl } else { mods.shift && !mods.alt };
-    let level = match digit {
-        Key::Num1 => 1,
-        Key::Num2 => 2,
-        Key::Num3 => 3,
+/// What a shortcut of the text does (SPEC §5.1.4, §5.1.5).
+fn shortcut(does: Does) -> Option<Input> {
+    Some(match does {
+        Does::Heading(level) => Input::Heading(level),
+        Does::Mark(mark) => Input::Mark(mark),
+        Does::Link => Input::Link,
+        Does::SelectAll => Input::SelectAll,
+        Does::PastePlain => Input::PastePlain,
         _ => return None,
-    };
-    (mods.command && held).then_some(level)
-}
-
-/// The editor's shortcuts (SPEC §5.1.5), and `Mod+A`.
-fn format_chord(key: Key, mods: Modifiers) -> Option<Input> {
-    if !mods.command || mods.alt {
-        return None;
-    }
-    match (key, mods.shift) {
-        (Key::B, false) => Some(Input::Mark("bold")),
-        (Key::I, false) => Some(Input::Mark("italic")),
-        (Key::X, true) => Some(Input::Mark("strike")),
-        (Key::E, false) => Some(Input::Mark("code")),
-        (Key::K, false) => Some(Input::Link),
-        (Key::A, false) => Some(Input::SelectAll),
-        (Key::V, true) => Some(Input::PastePlain),
-        _ => None,
-    }
+    })
 }
 
 /// `tab`: the focused block is in the text where Tab stays: a list item, which it nests, or a
@@ -489,7 +472,7 @@ fn takes_key(key: Key, mods: Modifiers, tab: bool) -> bool {
 /// Removes from the frame's events those the editor handles, in order.
 fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
     let mut out = Vec::new();
-    let mac = ui.ctx().os().is_mac();
+    let platform = craft_keymap::egui::platform(ui.ctx());
     ui.input_mut(|i| {
         i.events.retain(|e| match e {
             Event::Copy => {
@@ -513,9 +496,7 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
                 false
             }
             Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                if let Some(level) = heading_chord(physical_key.unwrap_or(*key), *modifiers, mac) {
-                    out.push(Input::Heading(level));
-                } else if let Some(input) = format_chord(*key, *modifiers) {
+                if let Some(input) = keymap::action(Place::Text, *key, *physical_key, *modifiers, platform).and_then(shortcut) {
                     out.push(input);
                 } else if takes_key(*key, *modifiers, tab) {
                     out.push(Input::Key(*key, *modifiers));
@@ -1042,7 +1023,7 @@ impl NotecraftApp {
             self.editor.row_end = None;
         }
         let moving = match input {
-            Input::Key(key, mods) => self.move_chord(key, mods),
+            Input::Key(key, mods) => self.move_chord(craft_keymap::egui::platform(ui.ctx()), key, mods),
             _ => None,
         };
         let not_yet = match input {

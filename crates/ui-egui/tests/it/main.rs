@@ -6,6 +6,7 @@ mod containers;
 mod control;
 mod editor;
 mod inline;
+mod keymap;
 mod limits;
 mod links;
 mod lists;

@@ -158,7 +158,7 @@ fn the_palette_overlay_is_a_dialog_and_an_entry_is_named_by_its_label_before_its
         .filter_map(|n| n.accesskit_node().label())
         .find(|l| l.starts_with("Command palette"))
         .expect("an entry named by its label");
-    assert!(entry.contains("Mod+Shift+P"), "the shortcut follows the label: {entry}");
+    assert!(entry.contains("Ctrl+Shift+P"), "the shortcut follows the label: {entry}");
 }
 
 // ---- R9: ui.sidebar follows what is shown ----

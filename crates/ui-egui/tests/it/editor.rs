@@ -424,20 +424,22 @@ fn at_l1_25_c_a_character_typed_with_alt_gr_is_inserted_and_runs_nothing() {
         // AZERTY: `~` is AltGr+2, `#` AltGr+3, `@` AltGr+0. Reported as Ctrl+Alt, then as no
         // modifier at all (winit takes AltGr out when it knows the layout has it).
         for mods in [ALT_GR, Modifiers::NONE] {
-            for (digit, c) in [(Key::Num2, "~"), (Key::Num3, "#"), (Key::Num0, "@")] {
+            for (digit, c) in
+                [(Key::Num2, "~"), (Key::Num3, "#"), (Key::Num4, "{"), (Key::Num5, "["), (Key::Num6, "|"), (Key::Num8, "\\"), (Key::Num0, "@")]
+            {
                 keystroke(&mut p.h, mods, digit, digit, Some(c));
             }
         }
         // A text event alone, and a key whose character is that of a shortcut.
         p.type_text("{");
         keystroke(&mut p.h, ALT_GR, Key::Z, Key::Z, Some("«"));
-        assert_eq!(texts(&p.h), ["a~#@~#@{«"], "{os:?}");
+        assert_eq!(texts(&p.h), ["a~#{[|\\@~#{[|\\@{«"], "{os:?}");
         assert_eq!(blocks(&p.h)[0].role, Role::Paragraph, "no heading");
         // Without its text, Ctrl+Alt still runs nothing: it is never a binding.
         for key in [Key::Num1, Key::Num2, Key::Num3, Key::Z, Key::Backspace] {
             keystroke(&mut p.h, ALT_GR, key, key, None);
         }
-        assert_eq!((texts(&p.h), blocks(&p.h)[0].role), (vec!["a~#@~#@{«".to_owned()], Role::Paragraph), "{os:?}");
+        assert_eq!((texts(&p.h), blocks(&p.h)[0].role), (vec!["a~#{[|\\@~#{[|\\@{«".to_owned()], Role::Paragraph), "{os:?}");
     }
 }
 

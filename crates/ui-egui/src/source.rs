@@ -5,12 +5,13 @@
 //! The editor works on LF lines without a byte order mark; both are put back on save, so an
 //! untouched line keeps its bytes. A file with mixed line endings is edited as it is.
 
-use egui::{Id, Key, Modifiers, Ui};
+use egui::{Id, Key, Ui};
 use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode};
 use serde_json::{Value, json};
 
 use crate::app::{Focus, NotecraftApp, PAGE_CUT, View, tr};
 use crate::commands::UI_SOURCE_MODE;
+use crate::keymap::{self, Does, Place};
 
 const BOM: char = '\u{FEFF}';
 const SET_MARKDOWN: &str = "page.setMarkdown";
@@ -206,7 +207,7 @@ impl NotecraftApp {
         let fixed_workspace = self.workspace.as_ref().is_some_and(|w| w.read_only);
         let read_only = fixed_workspace || src.cut;
         let title = self.page.as_ref().filter(|p| p.id == src.page).map(|p| p.title.clone()).unwrap_or_default();
-        let save_key = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
+        let save_key = keymap::take(ui, Place::Source) == Some(Does::Save);
         ui.heading(&title);
         let (mut back, mut save, mut discard) = (false, save_key, false);
         let mut back_id = None;

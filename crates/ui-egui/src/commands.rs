@@ -30,6 +30,8 @@ pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 pub const UI_SLASH_MENU: &str = "ui.slashMenu";
 /// Asks for an image or a file to add after the block at the caret.
 pub const UI_ADD_FILE: &str = "ui.addFile";
+/// Shows every keyboard shortcut.
+pub const UI_SHORTCUTS: &str = "ui.shortcuts";
 /// Makes the sample workspace in a folder the person picks, and opens it.
 pub const UI_OPEN_SAMPLE: &str = "ui.openSample";
 /// Shows the trash.
@@ -100,7 +102,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 18] {
+fn specs() -> [CommandSpec; 19] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -126,6 +128,7 @@ fn specs() -> [CommandSpec; 18] {
         CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
         spec(UI_SLASH_MENU, "Insert a block", ParamsSchema::NONE),
         spec(UI_ADD_FILE, "Add an image or a file…", ParamsSchema(&ADD_FILE_FIELDS)),
+        CommandSpec { shortcut: Some("F1"), ..spec(UI_SHORTCUTS, "Keyboard shortcuts", ParamsSchema::NONE) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         spec(UI_CONFLICTS, "Show conflicts", ParamsSchema(&CONFLICTS_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },

@@ -234,8 +234,8 @@ impl NotecraftApp {
                 }
                 Event::Key { key: key @ (Key::ArrowUp | Key::ArrowDown), modifiers, .. } => {
                     let down = key == Key::ArrowDown;
-                    if modifiers.command && modifiers.shift {
-                        self.move_picked(down);
+                    if let Some(way) = self.move_chord(craft_keymap::egui::platform(ui.ctx()), key, modifiers) {
+                        self.move_picked(way > 0);
                     } else if !modifiers.command {
                         self.pick_next(down, modifiers.shift);
                     }

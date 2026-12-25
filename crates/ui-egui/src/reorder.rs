@@ -8,7 +8,6 @@ use serde_json::{Value, json};
 
 use crate::app::{Body, NotecraftApp, tr};
 use crate::editor::{Block, BlockType};
-use crate::shortcut;
 
 /// The drag of a block's handle.
 #[derive(Debug)]
@@ -36,15 +35,6 @@ pub(crate) struct Row {
     pub bottom: f32,
     pub left: f32,
     pub right: f32,
-}
-
-/// Which way a key press moves, by the shortcuts of `block.move`: up, then down.
-fn chord(shortcuts: &[(Modifiers, Key)], key: Key, mods: Modifiers) -> Option<i64> {
-    if mods.alt || (mods.ctrl && mods.mac_cmd) {
-        return None;
-    }
-    let way = shortcuts.iter().position(|(want, k)| *k == key && mods.matches_logically(*want))?;
-    Some(if way == 0 { -1 } else { 1 })
 }
 
 /// Whether block `holder` can take `child` under it, as `block.move` sees it. `before`: the first
@@ -122,9 +112,8 @@ pub(crate) fn drop_target(blocks: &[Block], rows: &[Row], dragged: usize, closed
 
 impl NotecraftApp {
     /// Which way `Mod+Shift+Up/Down` moves; `None` for another key.
-    pub(crate) fn move_chord(&self, key: Key, mods: Modifiers) -> Option<i64> {
-        let declared = self.registry.get("block.move").and_then(|s| s.shortcut).map(shortcut::parse_list).unwrap_or_default();
-        chord(&declared, key, mods)
+    pub(crate) fn move_chord(&self, platform: craft_keymap::Platform, key: Key, mods: Modifiers) -> Option<i64> {
+        crate::keymap::block_way(&self.registry, key, mods, platform)
     }
 
     /// Whether the block `id` is being dragged.
@@ -158,9 +147,12 @@ impl NotecraftApp {
         if elsewhere {
             return;
         }
+        let platform = craft_keymap::egui::platform(ui.ctx());
         let pressed = ui.input_mut(|i| {
             let before = i.events.len();
-            i.events.retain(|e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if self.move_chord(*key, *modifiers).is_some()));
+            i.events.retain(
+                |e| !matches!(e, egui::Event::Key { key, pressed: true, modifiers, .. } if self.move_chord(platform, *key, *modifiers).is_some()),
+            );
             before != i.events.len()
         });
         if pressed {

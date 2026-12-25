@@ -17,7 +17,7 @@ use crate::capture;
 use crate::clipboard::RichClipboard;
 use crate::commands::{
     UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
-    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SHORTCUTS, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -125,6 +125,7 @@ pub struct NotecraftApp {
     pub(crate) sidebar_narrow: bool,
     pub(crate) narrow: bool,
     pub(crate) palette: Option<Palette>,
+    pub(crate) shortcuts: Option<crate::shortcuts::Sheet>,
     pub(crate) focus_request: Option<Focus>,
     pub(crate) last_focus: Option<Focus>,
     pub(crate) notices: usize,
@@ -182,6 +183,7 @@ impl NotecraftApp {
             sidebar_narrow: false,
             narrow: false,
             palette: None,
+            shortcuts: None,
             focus_request: None,
             last_focus: None,
             notices: 0,
@@ -285,7 +287,7 @@ impl NotecraftApp {
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
                 UI_ADD_FILE | UI_OPEN_WORKSPACE | UI_CREATE_WORKSPACE | UI_OPEN_SAMPLE => self.file_help.dialogs,
                 UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
-                | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                | UI_CONFLICTS | UI_SHORTCUTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -366,10 +368,12 @@ impl NotecraftApp {
         }
         ui.painter().rect_filled(ui.max_rect(), 0.0, self.background());
         if self.workspace.is_none() {
+            self.handle_shortcuts(ui);
             self.empty_state(ui);
         } else {
             self.shell_ui(ui);
         }
+        self.shortcuts_ui(ui);
     }
 
     /// Runs a command by id as the app: `ui.*` in the window, every other command in the session.
@@ -647,6 +651,10 @@ impl NotecraftApp {
                 } else {
                     Err(CmdError::new(ErrorCode::Disabled, tr("Files cannot be chosen from here.")).with_detail("reason", "no_dialog"))
                 }
+            }
+            UI_SHORTCUTS => {
+                self.open_shortcuts();
+                Ok(json!({ "open": true }))
             }
             UI_SLASH_MENU => {
                 self.need_workspace(id)?;
