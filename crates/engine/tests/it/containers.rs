@@ -11,9 +11,9 @@ use crate::support::*;
 
 pub(crate) struct W {
     _dir: TempDir,
-    ws: PathBuf,
-    s: Session,
-    page: String,
+    pub(crate) ws: PathBuf,
+    pub(crate) s: Session,
+    pub(crate) page: String,
     path: String,
     head: String,
 }

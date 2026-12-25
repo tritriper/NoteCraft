@@ -2,6 +2,7 @@
 
 pub(crate) mod attachment;
 pub(crate) mod block;
+pub(crate) mod clipboard;
 pub(crate) mod conflict;
 pub(crate) mod duplicate;
 pub(crate) mod edit;

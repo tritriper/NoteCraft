@@ -870,11 +870,11 @@ fn apply_props(content: &mut Content, props: &Map<String, Value>) -> Result<(), 
 }
 
 /// The deepest a block of `content` can be put.
-fn depth_limit(content: &Content) -> u8 {
+pub(super) fn depth_limit(content: &Content) -> u8 {
     if matches!(content, Content::Box { .. }) { DEPTH_MAX - 2 } else { DEPTH_MAX - 1 }
 }
 
-fn too_deep(field: &str) -> CmdError {
+pub(super) fn too_deep(field: &str) -> CmdError {
     invalid(field, "blocks cannot nest deeper than 32 levels").with_detail("reason", "too_deep")
 }
 
@@ -979,7 +979,7 @@ fn set_text(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 
 /// The text of a code block as inline Markdown that shows the same characters: marks are escaped,
 /// lines end in hard breaks, and each run of blank lines starts another paragraph.
-fn literal_markdown(code: &str) -> Vec<String> {
+pub(super) fn literal_markdown(code: &str) -> Vec<String> {
     let mut groups: Vec<Vec<String>> = vec![Vec::new()];
     for line in code.split('\n') {
         if line.trim().is_empty() {
@@ -1407,7 +1407,11 @@ fn shortcut(before: &[char]) -> Option<(Type, &'static str)> {
 fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let typed = normal(p.get("text").and_then(Value::as_str).unwrap_or(""));
     if typed.contains(['\n', '\r']) {
-        return Err(invalid("text", "typed text has no line break; Enter is text.splitBlock").with_detail("reason", "line_break"));
+        // In code a line break is text.
+        let code = caret(ctx, "text.insert").is_ok_and(|c| matches!(c.content, Content::Code(_)));
+        if !code {
+            return Err(invalid("text", "typed text has no line break; Enter is text.splitBlock").with_detail("reason", "line_break"));
+        }
     }
     let mut c = caret(ctx, "text.insert")?;
     if typed.is_empty() && c.from == c.to {

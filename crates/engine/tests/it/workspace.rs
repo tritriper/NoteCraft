@@ -60,6 +60,7 @@ fn params_for(id: &str) -> Value {
         "table.insertRow" | "table.insertColumn" | "table.deleteRow" | "table.deleteColumn" => {
             json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "index": 0 })
         }
+        "block.paste" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "markdown": "x" }),
         "attachment.add" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "data": "YQ==" }),
         "table.setCell" => {
             json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "row": 0, "column": 0, "markdown": "x" })

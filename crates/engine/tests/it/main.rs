@@ -7,6 +7,7 @@ mod attachments;
 mod batch;
 mod batch_lock;
 mod catalog;
+mod clipboard;
 mod conflicts;
 mod containers;
 mod crash;

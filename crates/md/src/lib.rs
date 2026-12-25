@@ -12,6 +12,7 @@
 mod container;
 pub mod frontmatter;
 mod headings;
+mod html;
 mod inline;
 pub mod links;
 mod list;
@@ -22,6 +23,7 @@ mod text;
 
 pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
 pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
+pub use html::{HTML_MARK, from_html, to_html};
 pub use inline::{
     Changed, Definitions, INLINE_MAX, Link, Marks, Piece, Run, Shown, ShownRun, Side, Typed, Unrepresentable, autolinks_in, block_holds, close_signs,
     cuts_a_pair, erase, excerpt, in_code, join, link_at, link_at_in, links_in as inline_links, pieces, reference_definitions, runs, runs_in,

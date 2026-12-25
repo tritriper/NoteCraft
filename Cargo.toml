@@ -41,6 +41,7 @@ craft-format = { git = "https://github.com/storytold/craft-libs", rev = "110d4a7
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-html = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-image-codecs = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-control = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
@@ -54,7 +55,7 @@ egui_kittest = "0.37"
 notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 
 # external (md: Markdown block spans)
-pulldown-cmark = { version = "0.13", default-features = false }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 # external (model: ids, file-name slugs)
 unicode-normalization = { version = "0.1.26", default-features = false, features = ["std"] }

@@ -5,6 +5,8 @@
 use notecraft_model::Id;
 use notecraft_store::Actor;
 
+use crate::commands::clipboard::Copied;
+
 /// The most page versions whose block ids are remembered.
 const TABLE_MAX: usize = 512;
 /// The most block ids remembered in all (16 bytes each), so large pages keep fewer versions.
@@ -132,6 +134,8 @@ pub(crate) struct EditState {
     pub selection: Option<Selection>,
     pub coalesce: Option<Coalesce>,
     pub armed: Option<Armed>,
+    /// What was copied last.
+    pub copied: Option<Copied>,
 }
 
 /// What a `text.insert` tells the session about its undo step.
