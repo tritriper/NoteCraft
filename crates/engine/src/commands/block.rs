@@ -9,8 +9,8 @@
 use notecraft_md::frontmatter;
 use notecraft_md::links::text_links;
 use notecraft_md::{
-    CalloutKind, Changed, Code, Document, ListKind, Marks, TextBlock, TextError, TextKind, Wrap, block_holds, reference_definitions, runs_in,
-    set_link_in, toggle_mark_in,
+    CalloutKind, Changed, Code, Document, ListKind, Marks, Shown, TextBlock, TextError, TextKind, Typed, Wrap, block_holds, close_signs, cuts_a_pair,
+    erase, join, reference_definitions, runs_in, set_link_in, shown, split, toggle_mark_in, type_text,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -187,8 +187,15 @@ static SELECT_FIELDS: [Field; 4] = [
     Field { name: "from", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: true, description: "start, in characters" },
     Field { name: "to", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: true, description: "end, in characters (equal to from: a caret)" },
 ];
-static INSERT_TEXT_FIELDS: [Field; 1] =
-    [Field { name: "text", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: true, description: "the text, without line breaks" }];
+static INSERT_TEXT_FIELDS: [Field; 2] = [
+    Field { name: "text", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: true, description: "the text, without line breaks" },
+    Field {
+        name: "typed",
+        kind: Kind::Bool,
+        required: false,
+        description: "typed in the editor: shown as typed, at the edge of a format as the editor shows it, closing signs apply their format",
+    },
+];
 static DELETE_TEXT_FIELDS: [Field; 2] = [
     Field { name: "direction", kind: Kind::Enum(&["backward", "forward"]), required: true, description: "backspace or delete" },
     Field { name: "unit", kind: Kind::Enum(&["char", "word"]), required: false, description: "a character (default) or a word" },
@@ -1266,6 +1273,39 @@ fn spliced(chars: &[char], from: usize, to: usize, with: &[char]) -> Vec<char> {
 
 // ---- text.* ----
 
+/// The caret's text as the editor shows it: code has no signs to hide.
+fn view(c: &Caret, defs: &str) -> Shown {
+    let text = collect(&c.chars);
+    if matches!(c.content, Content::Code(_)) { Shown::as_written(&text) } else { shown(&text, defs) }
+}
+
+/// `text` without its characters `[a, b)`, the signs of its formats kept paired: the new text
+/// and the caret. `None`: there is nothing shown there to remove.
+fn without(c: &Caret, defs: &str, a: usize, b: usize) -> Option<(String, usize)> {
+    let cut = || (collect(&spliced(&c.chars, a, b, &[])), a);
+    if matches!(c.content, Content::Code(_)) {
+        return Some(cut());
+    }
+    let text = collect(&c.chars);
+    let seen = shown(&text, defs);
+    if seen.to_shown(a) == seen.end_to_shown(b) {
+        // Only signs: they go where the text still looks the same without them.
+        let after = shown(&cut().0, defs);
+        return (after.text() == seen.text() && after.runs() == seen.runs()).then(cut);
+    }
+    Some(erase(&text, defs, a, b).map_or_else(cut, |done| (done.text, done.to)))
+}
+
+/// Puts `second` after `first` in a block: each shows what it showed.
+fn joined(into: &Content, first: &str, second: &str, defs: &str) -> String {
+    if matches!(into, Content::Code(_)) { format!("{first}{second}") } else { join(first, second, defs) }
+}
+
+/// Where a caret between the two parts of `text` goes, the first showing as `first` does.
+fn seam(into: &Content, text: &str, first: &str, defs: &str) -> usize {
+    if matches!(into, Content::Code(_)) { count(first) } else { shown(text, defs).typing(shown(first, defs).len()) }
+}
+
 /// The block a Markdown shortcut typed at the start of a paragraph makes, and its name.
 fn shortcut(before: &[char]) -> Option<(Type, &'static str)> {
     let s = collect(before);
@@ -1302,6 +1342,9 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     });
     let ins: Vec<char> = typed.chars().collect();
     let page = c.open.page.id;
+    let defs = definitions(&c);
+    // Keys of the editor, outside code: what is shown is what was typed (SPEC §5.1.5).
+    let keyed = p.get("typed").and_then(Value::as_bool) == Some(true) && !matches!(c.content, Content::Code(_));
     // One undo step with the previous typing?
     let (record, now) = (ctx.session().edit_state().borrow().coalesce, ctx.session().clock_ms());
     let word_break = ins.first().is_some_and(|ch| ch.is_whitespace());
@@ -1315,9 +1358,27 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
                 && !(r.chars >= STEP_CHARS && word_break)
         });
     let chars_in_step = record.filter(|_| merge).map_or(0, |r| r.chars) + ins.len();
-    let new_chars = spliced(&c.chars, c.from, c.to, &ins);
-    let new_text = collect(&new_chars);
-    let caret_at = c.from + ins.len();
+    let chosen: Vec<(Marks, bool)> = armed.iter().flat_map(|a| &a.marks).filter_map(|(name, on)| Some((mark_named(name)?, *on))).collect();
+    let done = keyed
+        .then(|| type_text(&collect(&c.chars), &defs, c.from, c.to, &typed, &chosen))
+        .flatten()
+        .filter(|done| block_holds(text_kind(&c.content), &done.text, &defs));
+    let (new_text, caret_at) = match &done {
+        Some(done) => (done.text.clone(), done.to),
+        None => {
+            // Over a selection that holds one sign of a pair, what is shown is removed first.
+            let cut = (c.from < c.to && !matches!(c.content, Content::Code(_)) && cuts_a_pair(&collect(&c.chars), &defs, c.from, c.to))
+                .then(|| erase(&collect(&c.chars), &defs, c.from, c.to))
+                .flatten();
+            let (mut chars, at, to) = match cut {
+                Some(done) => (done.text.chars().collect(), done.to, done.to),
+                None => (c.chars.clone(), c.from, c.to),
+            };
+            chars = spliced(&chars, at, to, &ins);
+            (collect(&chars), at + ins.len())
+        }
+    };
+    let new_chars: Vec<char> = new_text.chars().collect();
     // A Markdown shortcut: a block mark at the start of a paragraph, then a space.
     let mark = if c.content.is_paragraph() && typed == " " && c.from == c.to { shortcut(c.chars.get(..c.from).unwrap_or(&[])) } else { None };
     c.node()?.set_text(new_text);
@@ -1348,12 +1409,37 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")?, "converted": name }));
     }
+    // The signs just closed apply their format: a step of its own, after the typed characters.
+    let closed = done.as_ref().filter(|_| c.from == c.to && typed.ends_with(['*', '~', '`', ')'])).and_then(|_| {
+        let address = |url: &str| destination(url).ok();
+        close_signs(c.open.node(c.i)?.text()?, &defs, caret_at, &address).filter(|done| block_holds(text_kind(&c.content), &done.text, &defs))
+    });
+    if let Some(closed) = closed {
+        let body = c.open.render("text")?;
+        let mid = final_text(ctx, &c.open, body)?;
+        ctx.set_mid(&c.open.page.path, mid.as_bytes());
+        ctx.session().block_ids().borrow_mut().put(&c.open.page.path, &digest(mid.as_bytes()), ids(&c.open));
+        let name = closed_name(&closed);
+        c.node()?.set_text(closed.text);
+        set_selection(ctx, page, c.block, closed.to, closed.to);
+        ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: 0, typed_to: caret_at, converted: true });
+        let rev = stage(ctx, &mut c.open, "text")?;
+        let marks: Vec<(&'static str, bool)> = closed.waiting.iter().filter_map(|(m, on)| Some((name_of(*m)?, *on))).collect();
+        if !marks.is_empty() {
+            let armed = Armed { page, block: c.block, at: closed.to, rev: rev.clone(), actor: ctx.actor().clone(), marks };
+            ctx.session().edit_state().borrow_mut().armed = Some(armed);
+        }
+        return Ok(json!({ "rev": rev, "converted": name }));
+    }
     let mut caret_at = caret_at;
     // The marks still to carry: white space takes none (but code), so they wait for the word.
     let mut kept = Vec::new();
     let mut lost = false;
-    if let Some(armed) = &armed {
-        let defs = definitions(&c);
+    if let Some(done) = &done {
+        kept = done.waiting.iter().filter_map(|(m, on)| Some((name_of(*m)?, *on))).collect();
+        let blank = typed.chars().all(char::is_whitespace);
+        lost = !blank && chosen.iter().any(|(m, on)| done.from < done.to && has_mark(&done.text, &defs, done.from, done.to, *m) != *on);
+    } else if let Some(armed) = &armed {
         let (mut text, mut from, mut to) = (c.node()?.text().unwrap_or_default().to_string(), c.from, caret_at);
         for (name, on) in &armed.marks {
             let Some(mark) = mark_named(name) else { continue };
@@ -1374,8 +1460,9 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     set_selection(ctx, page, c.block, caret_at, caret_at);
     ctx.set_typing(Typing { merge, page, block: c.block, chars: chars_in_step, caret: caret_at, typed_to: caret_at, converted: false });
     let rev = stage(ctx, &mut c.open, "text")?;
-    if let Some(armed) = armed.filter(|_| !kept.is_empty()) {
-        ctx.session().edit_state().borrow_mut().armed = Some(Armed { at: caret_at, rev: rev.clone(), marks: kept, ..armed });
+    if !kept.is_empty() {
+        let actor = ctx.actor().clone();
+        ctx.session().edit_state().borrow_mut().armed = Some(Armed { page, block: c.block, at: caret_at, rev: rev.clone(), actor, marks: kept });
     }
     let mut out = json!({ "rev": rev });
     if lost && let Some(o) = out.as_object_mut() {
@@ -1394,6 +1481,23 @@ fn mark_named(name: &str) -> Option<Marks> {
         "code" => Marks::CODE,
         _ => return None,
     })
+}
+
+/// The name of a single mark.
+fn name_of(mark: Marks) -> Option<&'static str> {
+    ["bold", "italic", "strike", "code"].into_iter().find(|n| mark_named(n) == Some(mark))
+}
+
+/// What the format applied by closing signs is called in the result.
+fn closed_name(done: &Typed) -> &'static str {
+    let marks = shown(&done.text, "");
+    let at = marks.to_shown(done.from);
+    let run = marks.runs().iter().find(|r| r.range.contains(&at));
+    match run {
+        Some(r) if r.link => "link",
+        Some(r) => [Marks::CODE, Marks::STRIKE, Marks::BOLD, Marks::ITALIC].into_iter().find(|m| r.marks.has(*m)).and_then(name_of).unwrap_or("link"),
+        None => "link",
+    }
 }
 
 /// Whether the characters `[from, to)` of `text` that can show `mark` all have it.
@@ -1436,21 +1540,25 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let by_word = p.get("unit").and_then(Value::as_str) == Some("word");
     let mut c = caret(ctx, "text.delete")?;
     let page = c.open.page.id;
-    let len = c.chars.len();
     let own = collect(&c.chars);
+    let defs = definitions(&c);
+    // A caret deletes by what is shown: a hidden sign is no character.
+    let seen = view(&c, &defs);
+    let chars: Vec<char> = seen.text().chars().collect();
+    let at = seen.to_shown(c.from);
     let range = if c.from != c.to {
         Some((c.from, c.to))
-    } else if backward && c.from > 0 {
-        Some((if by_word { word_start(&c.chars, c.from) } else { cluster_start(&c.chars, c.from) }, c.from))
-    } else if !backward && c.from < len {
-        Some((c.from, if by_word { word_end(&c.chars, c.from) } else { cluster_end(&c.chars, c.from) }))
+    } else if backward && at > 0 {
+        Some(seen.selection(if by_word { word_start(&chars, at) } else { cluster_start(&chars, at) }, at))
+    } else if !backward && at < chars.len() {
+        Some(seen.selection(at, if by_word { word_end(&chars, at) } else { cluster_end(&chars, at) }))
     } else {
         None
     };
     if let Some((a, b)) = range {
-        let new_text = collect(&spliced(&c.chars, a, b, &[]));
+        let Some((new_text, caret)) = without(&c, &defs, a, b) else { return unchanged(&c) };
         c.node()?.set_text(new_text);
-        set_selection(ctx, page, c.block, a, a);
+        set_selection(ctx, page, c.block, caret, caret);
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
     }
     if backward {
@@ -1472,6 +1580,7 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             return drop_block(ctx, &mut c, prev_i);
         }
         let at = count(&prev_text);
+        let prev_content = prev.content.clone();
         // Text does not become code: the caret goes to the end of the code.
         if matches!(prev.content, Content::Code(_)) {
             let block = prev.id;
@@ -1482,7 +1591,8 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             }
             return unchanged(&c);
         }
-        let merged = format!("{prev_text}{}", join_text(&prev.content, &own));
+        let merged = joined(&prev_content, &prev_text, &join_text(&prev_content, &own), &defs);
+        let at = seam(&prev_content, &merged, &prev_text, &defs);
         let prev_block = prev.id;
         if let Some(prev) = c.open.nodes.get_mut(prev_i) {
             prev.set_text(merged);
@@ -1493,6 +1603,7 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     }
     // At the end of the block: the next text joins this one.
     let next_i = c.i + 1;
+    let len = c.from;
     let Some(next) = c.open.node(next_i) else { return unchanged(&c) };
     if next.content == Content::Divider {
         set_selection(ctx, page, c.block, len, len);
@@ -1502,9 +1613,10 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let Some(next) = next.text().filter(|t| joins && (t.is_empty() || !matches!(c.content, Content::Code(_)))) else {
         return unchanged(&c);
     };
-    let merged = format!("{own}{}", join_text(&c.content, next));
+    let merged = joined(&c.content, &own, &join_text(&c.content, next), &defs);
+    let at = seam(&c.content, &merged, &own, &defs);
     c.node()?.set_text(merged);
-    set_selection(ctx, page, c.block, len, len);
+    set_selection(ctx, page, c.block, at, at);
     drop_block(ctx, &mut c, next_i)
 }
 
@@ -1520,8 +1632,16 @@ fn enter_shortcut(text: &str) -> Option<(Content, &'static str)> {
 fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let mut c = caret(ctx, "text.splitBlock")?;
     let page = c.open.page.id;
-    let left = collect(c.chars.get(..c.from).unwrap_or(&[]));
-    let right = collect(c.chars.get(c.to..).unwrap_or(&[]));
+    let defs = definitions(&c);
+    let seen = view(&c, &defs);
+    // Where the caret stands in what is shown: a hidden sign is no character.
+    let at_start = seen.to_shown(c.from) == 0 && seen.end_to_shown(c.to) == 0;
+    let at_end = seen.to_shown(c.from) == seen.len();
+    let (left, right) = if matches!(c.content, Content::Code(_)) {
+        (collect(c.chars.get(..c.from).unwrap_or(&[])), collect(c.chars.get(c.to..).unwrap_or(&[])))
+    } else {
+        split(&collect(&c.chars), &defs, c.from, c.to)
+    };
     // Enter in code is a line break.
     if matches!(c.content, Content::Code(_)) {
         let at = c.from + 1;
@@ -1555,13 +1675,13 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let id = ctx.new_id()?;
     // Before the text of a quote, callout or toggle: an empty paragraph goes before it, so that the
     // text does not move past what the block holds.
-    if matches!(c.content, Content::Box { .. }) && c.from == 0 && c.to == 0 && !c.chars.is_empty() {
+    if matches!(c.content, Content::Box { .. }) && at_start && !c.chars.is_empty() {
         c.open.nodes.insert(c.i, Node::new(id, depth, Content::paragraph(String::new())));
         let rev = stage(ctx, &mut c.open, "text")?;
         return Ok(json!({ "block": id.to_string(), "rev": rev }));
     }
     if c.content.is_paragraph()
-        && c.from == c.chars.len()
+        && at_end
         && let Some((content, name)) = enter_shortcut(&left)
     {
         let divider = content == Content::Divider;
@@ -1587,7 +1707,7 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
                 node.at = from;
                 node
             };
-            if c.from == 0 && c.to == 0 {
+            if at_start {
                 // At the start: an empty item goes before; the item and its caret stay.
                 (c.i, fresh(depth, String::new()))
             } else {
@@ -1726,8 +1846,11 @@ fn arm(ctx: &mut Ctx<'_>, c: &Caret, name: &'static str, mark: Marks) -> Value {
     let armed = !marks.iter().any(|(n, _)| *n == name);
     if armed {
         // Whether text typed here would already have the mark: the press then turns it off.
-        let typed = collect(&spliced(&c.chars, c.from, c.from, &['x']));
-        marks.push((name, !has_mark(&typed, &definitions(c), c.from, c.from + 1, mark)));
+        let defs = definitions(c);
+        let seen = view(c, &defs);
+        let at = seen.typing(seen.to_shown(c.from));
+        let typed = collect(&spliced(&c.chars, at, at, &['x']));
+        marks.push((name, !has_mark(&typed, &defs, at, at + 1, mark)));
     } else {
         marks.retain(|(n, _)| *n != name);
     }

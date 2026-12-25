@@ -417,3 +417,147 @@ fn the_armed_marks_are_those_of_the_client_that_armed_them() {
     assert!(w.s.armed_marks(&Actor::app()).is_empty());
     assert_eq!(w.s.armed_marks(&Actor::mcp(None)), [("bold", true)]);
 }
+
+// ---- the signs are hidden (AT-L1-14-f, g) ----
+
+/// The text block `n` shows and whether any of it has a mark or a link.
+fn look(w: &mut W, n: usize) -> (String, bool) {
+    let shown = notecraft_md::shown(&w.text(n), "");
+    let styled = shown.runs().iter().any(|r| r.link || r.marks != notecraft_md::Marks::NONE);
+    (shown.text().to_string(), styled)
+}
+
+fn delete(w: &mut W, direction: &str, unit: &str) {
+    w.ok("text.delete", json!({ "direction": direction, "unit": unit }));
+}
+
+/// Types `text` one key at a time, as the window does.
+fn keys(w: &mut W, text: &str) {
+    for c in text.chars() {
+        w.ok("text.insert", json!({ "text": c.to_string(), "typed": true }));
+    }
+}
+
+#[test]
+fn at_l1_14_f_deleting_the_last_letter_of_a_format_removes_its_signs() {
+    // Backspace, from either side of the closing sign; Delete before the letter; a selection.
+    for (from, to, direction) in [(5, 5, "backward"), (7, 7, "backward"), (2, 2, "forward"), (4, 4, "forward"), (4, 5, "backward")] {
+        let mut w = W::new("a **b** c\n");
+        w.select(0, from, to);
+        delete(&mut w, direction, "char");
+        assert_eq!(w.body(), "a  c\n", "{from}..{to} {direction}");
+    }
+    let mut w = W::new("x [**w**](https://a.example) y\n");
+    w.select(0, 6, 6);
+    delete(&mut w, "backward", "char");
+    assert_eq!(w.body(), "x  y\n");
+    // A word deletion takes the whole bold word with its signs.
+    let mut w = W::new("one **two** three\n");
+    w.select(0, 11, 11);
+    delete(&mut w, "backward", "word");
+    assert_eq!(w.body(), "one  three\n");
+}
+
+#[test]
+fn at_l1_14_f_a_deletion_over_a_sign_never_leaves_half_a_pair() {
+    let mut w = W::new("**ab** cd\n");
+    w.select(0, 3, 8);
+    delete(&mut w, "backward", "char");
+    assert_eq!(w.body(), "**a**d\n");
+    // Signs alone hold nothing to delete.
+    let mut w = W::new("**ab**\n");
+    w.select(0, 0, 2);
+    delete(&mut w, "forward", "char");
+    assert_eq!(w.body(), "**ab**\n");
+    // Typing over a selection that cuts a pair, a paste included.
+    let mut w = W::new("**ab** cd\n");
+    w.select(0, 3, 8);
+    w.ok("text.insert", json!({ "text": "Z" }));
+    assert_eq!(look(&mut w, 0).0, "aZd");
+}
+
+#[test]
+fn a_block_that_starts_or_ends_with_a_format_is_joined_and_split_without_signs() {
+    let mut w = W::new("**a**\n\n**b**\n");
+    // The start of the second block is inside its bold.
+    w.select(1, 2, 2);
+    delete(&mut w, "backward", "char");
+    assert_eq!(w.body(), "**ab**\n");
+    let mut w = W::new("**a**\n\n**b**\n");
+    w.select(0, 3, 3);
+    delete(&mut w, "forward", "char");
+    assert_eq!(w.body(), "**ab**\n");
+    let mut w = W::new("**abcd**\n");
+    w.select(0, 4, 4);
+    w.ok("text.splitBlock", json!({}));
+    assert_eq!(w.body(), "**ab**\n\n**cd**\n");
+    let mut w = W::new("**ab**\n");
+    w.select(0, 4, 4);
+    w.ok("text.splitBlock", json!({}));
+    assert_eq!((w.text(0), w.text(1)), ("**ab**".to_string(), String::new()));
+}
+
+#[test]
+fn at_l1_14_g_closing_signs_apply_the_format_and_undo_gives_the_typed_characters() {
+    for (typed, formatted, seen) in [
+        ("**word**", "**word**", "word"),
+        ("*word*", "*word*", "word"),
+        ("~~word~~", "~~word~~", "word"),
+        ("`word`", "`word`", "word"),
+        ("[text](https://a.example)", "[text](https://a.example)", "text"),
+    ] {
+        let mut w = W::new("&nbsp;\n");
+        w.select(0, 0, 0);
+        keys(&mut w, typed);
+        assert_eq!(w.body(), format!("{formatted}\n"), "{typed}");
+        assert_eq!(look(&mut w, 0), (seen.to_string(), true), "{typed}");
+        w.ok("edit.undo", json!({}));
+        assert_eq!(look(&mut w, 0), (typed.to_string(), false), "{typed} undone");
+        // Read again from the file, it is still plain.
+        let project = w.ws.parent().unwrap().to_path_buf();
+        w.s.run("workspace.open", &path_param(&project), &Actor::app()).unwrap();
+        assert_eq!(look(&mut w, 0), (typed.to_string(), false), "{typed} read again");
+    }
+}
+
+#[test]
+fn what_is_typed_is_what_is_shown_and_not_in_code() {
+    for typed in ["2 * 3 * 4", "a_b_ c", "**", "* [a] <b> &nbsp; ~x~", "[a](javascript:x)", "![a](u)", "``", "a ` b"] {
+        let mut w = W::new("x\n");
+        w.select(0, 1, 1);
+        keys(&mut w, typed);
+        assert_eq!(look(&mut w, 0), (format!("x{typed}"), false), "{typed} in {:?}", w.body());
+    }
+    let mut w = W::new("```\nx\n```\n");
+    w.select(0, 1, 1);
+    keys(&mut w, "**a**");
+    assert_eq!(w.text(0), "x**a**");
+    // Text put in at once, a paste or a program's, is Markdown as before.
+    let mut w = W::new("**b**\n");
+    w.select(0, 5, 5);
+    w.ok("text.insert", json!({ "text": "x *y*" }));
+    assert_eq!(w.body(), "**b**x *y*\n");
+}
+
+#[test]
+fn typing_at_the_edge_of_a_format_goes_on_with_it() {
+    let mut w = W::new("`c`\n");
+    w.select(0, 2, 2);
+    keys(&mut w, "x");
+    assert_eq!(w.body(), "`c`x\n");
+    let mut w = W::new("**b**\n");
+    w.select(0, 5, 5);
+    keys(&mut w, " and c");
+    assert_eq!(w.body(), "**b and c**\n");
+    // After the signs that closed a format, what is typed next is outside it.
+    let mut w = W::new("&nbsp;\n");
+    w.select(0, 0, 0);
+    keys(&mut w, "**a** b");
+    assert_eq!(w.body(), "**a** b\n");
+    // Mod+B at the end of bold text turns it off for what is typed.
+    let mut w = W::new("**b**\n");
+    w.select(0, 3, 3);
+    w.mark("bold");
+    keys(&mut w, "xy");
+    assert_eq!(w.body(), "**b**xy\n");
+}

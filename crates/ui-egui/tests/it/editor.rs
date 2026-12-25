@@ -94,7 +94,7 @@ impl Page {
     }
 
     /// Types one character at a time, as a keyboard does.
-    fn type_keys(&mut self, text: &str) {
+    pub(crate) fn type_keys(&mut self, text: &str) {
         for c in text.chars() {
             self.type_text(&c.to_string());
         }

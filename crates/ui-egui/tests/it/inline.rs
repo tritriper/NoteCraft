@@ -234,7 +234,7 @@ fn inline_text_colours_have_the_contrast_of_text_on_every_surface_in_both_themes
     for dark in [false, true] {
         p.h.state_mut().set_dark(dark);
         let pairs = p.h.state().inline_contrasts();
-        assert!(["link", "delimiter", "code"].iter().all(|n| pairs.iter().any(|p| p.0.starts_with(n))), "{pairs:?}");
+        assert!(["link", "gone link", "code"].iter().all(|n| pairs.iter().any(|p| p.0.starts_with(n))), "{pairs:?}");
         for (what, text, surface) in pairs {
             let rgba = |c: egui::Color32| {
                 let [r, g, b, _] = c.to_array();
@@ -270,7 +270,7 @@ fn escape_from_the_link_field_of_a_new_line_leaves_the_file_as_it_was_and_enter_
 #[test]
 fn a_url_pasted_over_a_url_in_code_replaces_the_text() {
     let mut p = Page::new("in-code", "`curl http://old`\n");
-    select(&mut p, 0, 6, 10);
+    select(&mut p, 0, 5, 10);
     assert_eq!(selected(&p), "http://old");
     p.h.event(Event::Paste("https://new.example".to_owned()));
     p.h.run();
@@ -309,15 +309,14 @@ fn shift_up_and_down_select_across_a_wrapped_line_and_enter_and_delete_replace_i
 }
 
 #[test]
-fn a_whole_paragraph_can_be_linked_and_a_selection_in_the_address_changes_that_link() {
+fn a_whole_paragraph_can_be_linked_and_a_selection_in_its_words_changes_that_link() {
     let mut p = Page::new("in-whole", "the report\n");
     start_of(&mut p, 0);
     press(&mut p.h, COMMAND, Key::A);
     p.h.event(Event::Paste("https://a.example/attachments/r.pdf".to_owned()));
     p.h.run();
     assert_eq!(p.body(), "[the report](https://a.example/attachments/r.pdf)\n");
-    let at = p.body().find("example").unwrap();
-    select(&mut p, 0, at, 7);
+    select(&mut p, 0, 4, 6);
     press(&mut p.h, COMMAND, Key::K);
     assert_eq!(p.h.get_by_role(Role::TextInput).accesskit_node().value().as_deref(), Some("https://a.example/attachments/r.pdf"));
     press(&mut p.h, COMMAND, Key::A);
@@ -361,7 +360,12 @@ fn a_url_pasted_over_text_that_merely_holds_code_links_it() {
 #[test]
 fn a_url_pasted_over_delimiters_alone_says_that_nothing_changed() {
     let mut p = Page::new("in-nothing", "**a** b\n");
-    select(&mut p, 0, 0, 2);
+    p.click(0);
+    // Signs cannot be selected in the window, but a command can.
+    let page = p.id().to_owned();
+    let read = p.h.state_mut().run_command("page.get", &serde_json::json!({ "page": page, "format": "blocks" })).unwrap();
+    let signs = serde_json::json!({ "page": page, "block": read["blocks"][0]["block"], "from": 0, "to": 2 });
+    p.h.state_mut().run_command("select.set", &signs).unwrap();
     p.h.event(Event::Paste("https://a.example".to_owned()));
     p.h.run();
     assert!(p.h.state().status().contains("Nothing was changed"), "{}", p.h.state().status());

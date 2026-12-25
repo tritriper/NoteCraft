@@ -24,7 +24,7 @@ pub const UI_SOURCE_MODE: &str = "ui.sourceMode";
 pub const UI_LINK_MENU: &str = "ui.linkMenu";
 /// Opens or closes a toggle (a view state, never written).
 pub const UI_TOGGLE_BLOCK: &str = "ui.toggleBlock";
-/// Opens the menu of the callout or code block at the caret.
+/// Opens the menu of the block at the caret: its format, a callout's kind, the language of code.
 pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 /// Opens the slash insertion menu at the caret.
 pub const UI_SLASH_MENU: &str = "ui.slashMenu";

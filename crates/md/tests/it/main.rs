@@ -10,7 +10,9 @@ mod links;
 mod lists;
 mod reader;
 mod roundtrip;
+mod shown;
 mod text;
+mod typed;
 mod untouched;
 
 use notecraft_md::{BlockKind, Document};
