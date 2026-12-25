@@ -7,7 +7,6 @@
 //! the text **as shown** ([`NotecraftApp::view`]). `caret` and `select` are the first, `seen_caret`
 //! and `select_seen` the second; the anchor and the rows of a wrapped text are kept in the second.
 
-use craft_theme::{Contrast, Rgba, ensure_contrast, text_contrast_min};
 use egui::accesskit::{Role, Toggled};
 use egui::emath::TSTransform;
 use egui::text::{CCursor, LayoutJob, TextFormat, TextWrapping};
@@ -574,19 +573,9 @@ struct Inks {
 impl NotecraftApp {
     fn inks(&self) -> Inks {
         use craft_theme::ColorToken as C;
-        let fallback = Color32::GRAY;
         let page = self.colour(C::SurfacePage, self.background());
         let code = self.colour(C::SurfaceSunken, self.background());
-        let rgba = |c: Color32| {
-            let [r, g, b, _] = c.to_array();
-            Rgba::rgb(r, g, b)
-        };
-        let readable = |token| {
-            let min = text_contrast_min(Contrast::Standard);
-            let colour = [page, code].iter().fold(rgba(self.colour(token, fallback)), |c, surface| ensure_contrast(c, rgba(*surface), min));
-            let [r, g, b, _] = colour.0;
-            Color32::from_rgb(r, g, b)
-        };
+        let readable = |token| self.readable(token, &[page, code]);
         Inks { text: readable(C::TextNormal), muted: readable(C::TextMuted), link: readable(C::AccentText), page, code }
     }
 
@@ -2320,7 +2309,7 @@ impl NotecraftApp {
         let sense = if editable { Sense::CLICK } else { Sense::hover() };
         let resp = ui.interact(area, id.with("header"), sense);
         resp.widget_info(|| WidgetInfo::labeled(Role::Button, editable, title));
-        let line = if resp.has_focus() || resp.hovered() { C::LineFocus } else { C::LineBorder };
+        let line = if resp.has_focus() || resp.hovered() { C::LineFocus } else { C::LineControlEdge };
         ui.painter().rect_stroke(area, m.radius, Stroke::new(m.stroke_thin, self.colour(line, colour)), StrokeKind::Inside);
         ui.painter().galley(pos2(at.x + m.gap, area.center().y - galley.size().y / 2.0), galley, colour);
         resp.clicked()

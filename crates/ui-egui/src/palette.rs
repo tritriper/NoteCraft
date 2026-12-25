@@ -4,10 +4,11 @@
 //! listed disabled with the reason (rule 15), never run half-filled.
 
 use notecraft_engine::{CommandSpec, Kind, Registry, Session, fold};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::app::{Focus, tr};
-use crate::commands::{UI_INSPECT, UI_SCREENSHOT};
+use crate::commands::{UI_INSPECT, UI_SCREENSHOT, UI_SET_THEME};
+use crate::theme::ThemeChoice;
 
 /// Commands the palette will not run, with the reason it shows.
 const REFUSED: [(&str, &str); 6] = [
@@ -137,15 +138,26 @@ pub fn entries(registry: &Registry, session: &Session, page: Option<&str>, windo
         .list()
         .into_iter()
         .filter(|c| !HIDDEN.contains(&c.id))
-        .filter_map(|c| {
-            let spec = registry.get(c.id)?;
-            Some(Entry {
+        .flat_map(|c| {
+            // One entry for each theme: there is nothing to type.
+            if c.id == UI_SET_THEME {
+                let theme = |t: ThemeChoice| Entry {
+                    id: c.id,
+                    label: t.label(),
+                    location: c.location,
+                    shortcut: None,
+                    invocation: Invocation::Ready(json!({ "theme": t.name() })),
+                };
+                return ThemeChoice::ALL.into_iter().map(theme).collect();
+            }
+            let spec = registry.get(c.id).map(|spec| Entry {
                 id: c.id,
                 label: c.label,
                 location: c.location,
                 shortcut: c.shortcut,
                 invocation: invocation(spec, session, page, window_runs(c.id)),
-            })
+            });
+            spec.into_iter().collect::<Vec<_>>()
         })
         .filter(|e| e.matches(query))
         .collect()

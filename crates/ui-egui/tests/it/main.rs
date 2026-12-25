@@ -27,6 +27,7 @@ mod shown;
 mod slash;
 mod source;
 mod tables;
+mod theme;
 mod watch;
 mod welcome;
 mod whole;
