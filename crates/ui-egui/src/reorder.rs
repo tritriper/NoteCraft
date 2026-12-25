@@ -2,6 +2,7 @@
 //! handle beside a block, dragged to a line between blocks. Every move is `block.move`.
 
 use egui::{Key, Modifiers, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
+use notecraft_engine::CmdError;
 use notecraft_md::{BlockKind as MdKind, Document};
 use serde_json::{Value, json};
 
@@ -15,6 +16,9 @@ pub(crate) struct Drag {
     /// The block dragged, by id.
     block: String,
 }
+
+/// How much of a neighbour's first line a refusal says, in characters.
+const LINE_SAID: usize = 60;
 
 /// Where a drop would put the block, and where its line is drawn.
 #[derive(Debug, PartialEq)]
@@ -159,6 +163,20 @@ impl NotecraftApp {
         }
     }
 
+    /// The refusal of a move names the neighbour in the way by its id, page text being kept out of
+    /// messages: a person is told its first line instead.
+    fn say_neighbour(&mut self, e: &CmdError) {
+        let Some(id) = e.details.get("block").and_then(Value::as_str) else { return };
+        let Some(block) = self.blocks().and_then(|(_, b)| b.iter().find(|b| b.id == id)) else { return };
+        let view = self.view(block);
+        let line = view.text().lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_else(|| kind_word(block.kind));
+        let mut said: String = line.chars().take(LINE_SAID).collect();
+        if line.chars().nth(LINE_SAID).is_some() {
+            said.push('…');
+        }
+        self.status = e.message.replace(&format!("(block {id})"), &format!("“{said}”"));
+    }
+
     /// `Mod+Shift+Up/Down` on block `n`: one place among the blocks at its level, with what is
     /// under it. The caret stays in it.
     pub(crate) fn move_by_key(&mut self, n: usize, delta: i64) {
@@ -177,7 +195,7 @@ impl NotecraftApp {
                 let edge = if delta < 0 { tr("The block is already first at its level.") } else { tr("The block is already last at its level.") };
                 self.status = edge.to_owned();
             }
-            Err(_) => {}
+            Err(e) => self.say_neighbour(&e),
         }
     }
 
@@ -297,12 +315,10 @@ impl NotecraftApp {
         self.editor.close_panels();
         self.editor.row_end = None;
         let before: Vec<(String, usize)> = self.places();
-        if self.run_command("block.move", &Value::Object(params)).is_ok() {
-            if self.places() == before {
-                self.status = tr("The block stays where it was.").to_owned();
-            } else {
-                self.said_moved(&id, tr("Block moved: place {n} of {count}"));
-            }
+        match self.run_command("block.move", &Value::Object(params)) {
+            Ok(_) if self.places() == before => self.status = tr("The block stays where it was.").to_owned(),
+            Ok(_) => self.said_moved(&id, tr("Block moved: place {n} of {count}")),
+            Err(e) => self.say_neighbour(&e),
         }
         ui.ctx().request_repaint();
     }
@@ -314,7 +330,7 @@ impl NotecraftApp {
 }
 
 /// What a block without text is called.
-fn kind_word(kind: BlockType) -> &'static str {
+pub(crate) fn kind_word(kind: BlockType) -> &'static str {
     match kind {
         BlockType::Divider => tr("Divider"),
         BlockType::Table => tr("Table"),
@@ -325,6 +341,7 @@ fn kind_word(kind: BlockType) -> &'static str {
         BlockType::Heading(_) => tr("Empty heading"),
         BlockType::Bulleted | BlockType::Numbered => tr("Empty list item"),
         BlockType::Todo(_) => tr("Empty to-do"),
-        BlockType::Paragraph | BlockType::Raw => tr("Empty paragraph"),
+        BlockType::Raw => tr("Block shown as source"),
+        BlockType::Paragraph => tr("Empty paragraph"),
     }
 }

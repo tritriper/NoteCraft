@@ -338,7 +338,7 @@ impl NotecraftApp {
         // A divider holds no caret, nor does a block kept as written: the next place to type, else a
         // new paragraph.
         if kind == BlockType::Divider {
-            let Some(next) = self.neighbour(to, true) else {
+            let Some(next) = (to + 1..=count).find(|i| self.editable_at(*i)) else {
                 self.start_paragraph();
                 self.editor.refocus = self.editor.focused;
                 return;

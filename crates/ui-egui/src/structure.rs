@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use crate::app::{NotecraftApp, tr};
-use crate::editor::{Block, BlockType, MARKS, has_view};
+use crate::editor::{Block, BlockType, MARKS};
 use crate::tables::ACTIONS;
 
 /// The callout kinds as `block.setProps` names them, with what the window calls them.
@@ -154,7 +154,7 @@ impl NotecraftApp {
         if !self.can_edit() {
             return false;
         }
-        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).filter(|b| has_view(b) || header(b).is_some()) else { return false };
+        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)) else { return false };
         let menu = BlockMenu { block: block.id.clone(), icon: block.icon.clone().unwrap_or_default(), new: true };
         self.editor.close_panels();
         self.editor.block_menu = Some(menu);
@@ -186,6 +186,9 @@ impl NotecraftApp {
         }
         if kind == BlockType::Table {
             return self.table_menu(ui, n, menu);
+        }
+        if self.textless(n) {
+            return self.whole_menu(ui, n, menu);
         }
         let options: &[(&str, &str)] = match kind {
             BlockType::Callout => &CALLOUT_KINDS,
@@ -237,6 +240,43 @@ impl NotecraftApp {
         } else {
             self.editor.block_menu = Some(menu);
         }
+    }
+
+    /// The menu of a block without text: what can be done with it as a whole.
+    fn whole_menu(&mut self, ui: &mut Ui, n: usize, mut menu: BlockMenu) {
+        let mut taken = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, name) in ["Move up", "Move down", "Add a paragraph after", "Delete block"].into_iter().enumerate() {
+                let resp = ui.button(tr(name));
+                if menu.new && i == 0 {
+                    resp.request_focus();
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    taken = Some(i);
+                }
+            }
+        });
+        menu.new = false;
+        let Some(taken) = taken else {
+            self.editor.block_menu = Some(menu);
+            return;
+        };
+        match taken {
+            0 => self.move_by_key(n, -1),
+            1 => self.move_by_key(n, 1),
+            2 => {
+                self.paragraph_after(n);
+            }
+            _ => {
+                self.delete_whole(n, true);
+            }
+        }
+        // The block chosen moved with the selection; elsewhere the caret says where the focus goes.
+        let to = if taken < 2 { self.caret().map(|c| c.0) } else { self.editor.focused };
+        self.editor.focused = to.or(Some(n));
+        self.editor.refocus = self.editor.focused;
+        ui.ctx().request_repaint();
     }
 
     /// The marks, those of the selection or at the caret pressed; the one clicked is given back.

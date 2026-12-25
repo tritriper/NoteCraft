@@ -300,3 +300,14 @@ fn a_paragraph_is_dragged_into_an_empty_callout() {
     drag(&mut p, "para", |_, from| pos2(from.x + 16.0, callout.max.y - 2.0), false);
     assert_eq!(p.body(), "> [!NOTE]\n> &nbsp;\n>\n> para\n", "{}", said(&p));
 }
+
+#[test]
+fn a_refused_move_names_the_neighbour_by_its_words_and_not_by_an_id() {
+    let mut p = Page::new("move-refused", "- ## h\n\ntext\n\n- a\n");
+    p.click(1);
+    press(&mut p.h, MOVE, Key::ArrowUp);
+    let status = said(&p);
+    assert!(status.contains("“- ## h”") || status.contains("“a”"), "{status}");
+    assert!(!status.contains("(block "), "{status}");
+    assert_eq!(p.body(), "- ## h\n\ntext\n\n- a\n");
+}

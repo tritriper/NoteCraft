@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
 use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
-use crate::reorder::{Drag, Row};
+use crate::reorder::{Drag, Row, kind_word};
 use crate::slash::Slash;
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
 use crate::tables::{Cells, cell_width, follow_cells, is_table};
@@ -617,6 +617,9 @@ pub(crate) fn styled(app: &NotecraftApp, block: &Block, view: &Shown, wrap: f32,
     job
 }
 
+/// How much of the first line of a block shown as source is in its name, in characters.
+const SAID_MAX: usize = 120;
+
 /// The marks, by the names `text.toggleMark` takes, in the order they are told.
 pub(crate) const MARKS: [(&str, Marks); 4] = [("bold", Marks::BOLD), ("italic", Marks::ITALIC), ("strike", Marks::STRIKE), ("code", Marks::CODE)];
 
@@ -628,6 +631,11 @@ fn mark_name(mark: &str) -> &'static str {
         "strike" => "strikethrough",
         _ => "code",
     })
+}
+
+/// Whether the block holds no text to type in: it takes the focus as a whole.
+fn is_textless(block: &Block) -> bool {
+    matches!(block.kind, BlockType::Raw | BlockType::Divider)
 }
 
 /// Whether what a block shows can differ from its text: not in code, nor in a block kept as written.
@@ -716,10 +724,20 @@ impl NotecraftApp {
         self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(ends))
     }
 
+    /// Whether block `n` holds no text: it takes the focus as a whole (SPEC §5.1.7).
+    pub(crate) fn textless(&self, n: usize) -> bool {
+        self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(is_textless)
+    }
+
+    /// Whether the arrows stop on block `n`, or on the empty line at `n`.
+    fn stops_at(&self, n: usize) -> bool {
+        self.editable_at(n) || (self.textless(n) && !self.hidden(n))
+    }
+
     pub(crate) fn editable_at(&self, n: usize) -> bool {
         let Some((_, blocks)) = self.blocks() else { return false };
         match blocks.get(n) {
-            Some(b) => !matches!(b.kind, BlockType::Raw | BlockType::Divider) && !self.hidden(n),
+            Some(b) => !is_textless(b) && !self.hidden(n),
             None => n == blocks.len() && self.new_line(),
         }
     }
@@ -772,8 +790,8 @@ impl NotecraftApp {
         let Some((_, blocks)) = self.blocks() else { return };
         let same = blocks.iter().enumerate().filter(|(_, b)| b.text == *text).min_by_key(|(i, _)| i.abs_diff(*n)).map(|(i, _)| i);
         let Some(at) = same.or_else(|| blocks.len().checked_sub(1).map(|last| last.min(*n))) else { return };
-        let len = blocks.get(at).map_or(0, |b| b.text.chars().count());
-        if self.editable_at(at) {
+        let len = blocks.get(at).filter(|b| !is_textless(b)).map_or(0, |b| b.text.chars().count());
+        if self.stops_at(at) {
             self.select(at, (*from).min(len), (*to).min(len));
         }
     }
@@ -809,7 +827,11 @@ impl NotecraftApp {
         self.run_command("select.set", &params).is_ok()
     }
 
+    /// The caret goes to the end of block `n`; a block without text is chosen whole.
     pub(crate) fn select_end(&mut self, n: usize) -> bool {
+        if self.textless(n) {
+            return !self.hidden(n) && self.select(n, 0, 0);
+        }
         let len = self.view_at(n).map_or(0, |v| v.len());
         self.editable_at(n) && self.select_seen(n, len, len)
     }
@@ -971,6 +993,9 @@ impl NotecraftApp {
             }
             return true;
         }
+        if self.textless(n) {
+            return self.whole_key(n, input);
+        }
         match input {
             Input::Text(text) => {
                 if !text.is_empty()
@@ -1059,6 +1084,56 @@ impl NotecraftApp {
             && self.editor.focused.is_some_and(|f| f < count)
         {
             self.editor.focused = Some(at);
+        }
+        true
+    }
+
+    /// A key on block `n`, which holds no text (SPEC §5.1.7). `false` leaves the editor.
+    fn whole_key(&mut self, n: usize, input: Input) -> bool {
+        match input {
+            Input::Key(Key::Escape, _) => return false,
+            Input::Key(Key::ArrowUp | Key::ArrowLeft, _) => self.step_to(n, false),
+            Input::Key(Key::ArrowDown | Key::ArrowRight, _) => self.step_to(n, true),
+            Input::Key(Key::Enter, _) => {
+                self.paragraph_after(n);
+            }
+            Input::Key(key @ (Key::Backspace | Key::Delete), _) => {
+                self.delete_whole(n, key == Key::Delete);
+            }
+            // The space of a key press comes as text too, and Home and End have nowhere to go.
+            Input::Key(..) => {}
+            _ => self.status = tr("This block holds no text to type in. Enter adds a paragraph after it.").to_owned(),
+        }
+        true
+    }
+
+    /// Adds an empty paragraph after block `n` and puts the caret in it.
+    pub(crate) fn paragraph_after(&mut self, n: usize) -> bool {
+        let Some((page, block)) = self.blocks().and_then(|(p, b)| Some((p.to_owned(), b.get(n)?.id.clone()))) else { return false };
+        let Ok(made) = self.run_command("block.insert", &json!({ "page": page, "type": "paragraph", "after": block })) else { return false };
+        let id = made.get("block").and_then(Value::as_str);
+        let Some(to) = self.blocks().and_then(|(_, b)| b.iter().position(|x| Some(x.id.as_str()) == id)) else { return false };
+        self.editor.focused = Some(to);
+        self.select(to, 0, 0)
+    }
+
+    /// Deletes block `n` whole. The caret goes to the nearest text, `forward` looking after the
+    /// block first, and without any to the empty line, or to the block that is left.
+    pub(crate) fn delete_whole(&mut self, n: usize, forward: bool) -> bool {
+        if !self.block_command("block.delete", n, json!({})) {
+            return false;
+        }
+        let count = self.blocks().map_or(0, |(_, b)| b.len());
+        let after = (n..count).find(|i| self.editable_at(*i));
+        let before = (0..n.min(count)).rev().find(|i| self.editable_at(*i));
+        let to = if forward { after.or(before) } else { before.or(after) }.or_else(|| self.new_line().then_some(count)).unwrap_or(0);
+        self.editor.focused = Some(to);
+        if to >= count {
+            self.session.disarm();
+        } else if to >= n && self.cells(to).is_none() {
+            self.select_seen(to, 0, 0);
+        } else if !self.enter_table(to, to >= n) {
+            self.select_end(to);
         }
         true
     }
@@ -1414,10 +1489,10 @@ impl NotecraftApp {
         let _ = self.run_command("block.turnInto", &json!({ "page": page, "block": block, "type": "heading", "level": level }));
     }
 
-    /// The nearest editable block before (`forward` false) or after `n`.
+    /// The nearest block the arrows stop on before (`forward` false) or after `n`.
     pub(crate) fn neighbour(&self, n: usize, forward: bool) -> Option<usize> {
         let count = self.blocks().map_or(0, |(_, b)| b.len());
-        if forward { (n + 1..=count).find(|i| self.editable_at(*i)) } else { (0..n).rev().find(|i| self.editable_at(*i)) }
+        if forward { (n + 1..=count).find(|i| self.stops_at(*i)) } else { (0..n).rev().find(|i| self.stops_at(*i)) }
     }
 
     /// Moves into the neighbouring block, the caret at the end nearest to `n`.
@@ -1432,7 +1507,7 @@ impl NotecraftApp {
             self.session.disarm();
         } else {
             self.editor.pending = None;
-            if forward {
+            if forward && !self.textless(to) {
                 self.select_seen(to, 0, 0);
             } else {
                 self.select_end(to);
@@ -1524,6 +1599,10 @@ impl NotecraftApp {
 
     /// The caret goes to block `n`'s first (`down`) or last row, under the column `x` of the page.
     fn enter_at_column(&mut self, ui: &Ui, n: usize, x: f32, down: bool) {
+        if self.textless(n) {
+            self.select_end(n);
+            return;
+        }
         if self.enter_table(n, down) {
             return;
         }
@@ -1610,7 +1689,13 @@ impl NotecraftApp {
             rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
             let id = block_widget(&page, n);
             let writable = editable && !raw && !divider;
-            let mut sense = if writable { Sense::CLICK | Sense::DRAG } else { Sense::hover() };
+            let mut sense = if editable && !writable {
+                Sense::CLICK
+            } else if writable {
+                Sense::CLICK | Sense::DRAG
+            } else {
+                Sense::hover()
+            };
             // After Escape, Tab goes on past the text instead of straight back into it.
             if roving == Some(n) && !self.editor.left {
                 sense |= Sense::FOCUSABLE;
@@ -1645,38 +1730,20 @@ impl NotecraftApp {
             // The selection stays in sight while the link field or the block's menu is open.
             let linking = self.editor.link.as_ref().is_some_and(|f| block.map(|b| &b.id) == f.block.as_ref())
                 || self.editor.block_menu.as_ref().is_some_and(|m| block.is_some_and(|b| b.id == m.block));
-            let selection = seen.filter(|c| c.0 == n && (focused || linking)).map(|c| {
+            let selection = seen.filter(|c| c.0 == n && (focused || linking) && !raw && !divider).map(|c| {
                 let (stays, head) = self.ends(c);
                 (next_row(stays), self.cursor(n, head))
             });
-            if let Some((stays, head)) = selection {
-                // The text runs and the selection, for assistive technology.
-                let range = CCursorRange::two(stays, head);
-                let place = TSTransform::from_translation(origin.to_vec2());
-                egui::text_selection::accesskit_text::update_accesskit_for_text_widget(ui.ctx(), id, Some(range), place, &galley);
-                if let Some(said) = self.format_said() {
-                    ui.ctx().accesskit_node_builder(id, |node| {
-                        let about = node.description().unwrap_or_default().to_owned();
-                        node.set_description(format!("{about}. {said}"));
-                    });
-                }
-                if let Some(b) = block
-                    && stays != head
-                {
-                    // A paragraph's text selection is not passed on by every platform layer, so
-                    // it is also said in words.
-                    let (from, to) = (stays.index.0.min(head.index.0), stays.index.0.max(head.index.0));
-                    let chosen: String = self.view(b).text().chars().skip(from).take(to - from).collect();
-                    ui.ctx().accesskit_node_builder(id, |node| {
-                        let about = node.description().unwrap_or_default().to_owned();
-                        node.set_description(format!("{about}. {}: {chosen}", tr("Selected")));
-                    });
-                }
+            if let Some(ends) = selection {
+                self.tell_selection(ui, id, block, ends, origin, &galley);
             }
             let bold = block
                 .filter(|b| !raw && !code && b.text.contains(['*', '_']))
                 .map(|b| ui.painter().layout_job(styled(self, b, &self.view(b), text_width(self, block, wrap), true)));
             let moved = caret != self.editor.seen;
+            if moved && focused && (raw || divider) {
+                ui.scroll_to_rect(rect, None);
+            }
             let text = block.filter(|_| !raw && !code && !divider);
             let drawn = text.map(|_| galley.clone());
             let galley = crate::highlight::coloured(self, ui, block, rect, galley);
@@ -1732,10 +1799,40 @@ impl NotecraftApp {
         }
     }
 
+    /// Tells assistive technology the text runs of the block with the caret, the selection and the
+    /// format there.
+    fn tell_selection(&self, ui: &Ui, id: Id, block: Option<&Block>, (stays, head): (CCursor, CCursor), origin: Pos2, galley: &Galley) {
+        let range = CCursorRange::two(stays, head);
+        let place = TSTransform::from_translation(origin.to_vec2());
+        egui::text_selection::accesskit_text::update_accesskit_for_text_widget(ui.ctx(), id, Some(range), place, galley);
+        let add = |said: &str| {
+            ui.ctx().accesskit_node_builder(id, |node| {
+                let about = node.description().unwrap_or_default().to_owned();
+                node.set_description(format!("{about}. {said}"));
+            });
+        };
+        if let Some(said) = self.format_said() {
+            add(&said);
+        }
+        if let Some(b) = block
+            && stays != head
+        {
+            // A paragraph's text selection is not passed on by every platform layer, so it is also
+            // said in words.
+            let (from, to) = (stays.index.0.min(head.index.0), stays.index.0.max(head.index.0));
+            let chosen: String = self.view(b).text().chars().skip(from).take(to - from).collect();
+            add(&format!("{}: {chosen}", tr("Selected")));
+        }
+    }
+
     /// Puts the caret or the selection of block `n` where the pointer says.
     fn point(&mut self, n: usize, what: Pointer) {
         self.editor.close_panels();
         self.editor.focused = Some(n);
+        if self.textless(n) {
+            self.select_end(n);
+            return;
+        }
         let chars: Vec<char> = self.view_at(n).map_or_else(Vec::new, |v| v.text().chars().collect());
         match what {
             Pointer::Click(Some(at), shift) => match self.seen_caret().filter(|c| shift && c.0 == n) {
@@ -1761,7 +1858,7 @@ impl NotecraftApp {
     /// A click on a control of block `n`: the caret goes to the block, then the control acts. The
     /// focus goes to the text, which stays on screen.
     fn use_control(&mut self, ui: &mut Ui, page: &str, n: usize, control: Control) {
-        if matches!(control, Control::Handle) && !self.editable_at(n) {
+        if matches!(control, Control::Handle) && !self.can_edit() {
             self.status = tr("Drag the handle to move this block.").to_owned();
             return;
         }
@@ -1806,7 +1903,7 @@ impl NotecraftApp {
             }
             Some(b) => match b.kind {
                 BlockType::Heading(level) => (Role::Heading, Some(level), tr("Empty heading")),
-                BlockType::Raw => (Role::Code, None, tr("Raw block")),
+                BlockType::Raw => (Role::Code, None, kind_word(b.kind)),
                 BlockType::Quote => (Role::Blockquote, None, tr("Empty quote")),
                 BlockType::Callout => (Role::Note, None, tr("Empty callout")),
                 BlockType::Code => (Role::Code, None, tr("Empty code")),
@@ -1823,6 +1920,11 @@ impl NotecraftApp {
             Some(b) if b.kind == BlockType::Numbered => format!("{}. {name}", b.number),
             Some(b) if b.kind == BlockType::Callout => format!("{}: {name}", kind_name(&b.info)),
             Some(b) if b.kind == BlockType::Code => format!("{}: {}, {name}", tr("Language"), language_name(&b.info)),
+            // What it is, and its first line: the whole source is its value.
+            Some(b) if b.kind == BlockType::Raw => {
+                let line = b.text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+                format!("{}: {}", kind_word(b.kind), line.chars().take(SAID_MAX).collect::<String>())
+            }
             _ => name.to_owned(),
         };
         let name = name.as_str();
@@ -1874,12 +1976,16 @@ impl NotecraftApp {
             } else {
                 node.set_read_only();
                 let divider = block.is_some_and(|b| b.kind == BlockType::Divider);
-                node.set_description(if raw {
-                    why
-                } else if divider {
-                    tr("Divider. Backspace at the start of the next block removes it.")
+                let keys = if mac {
+                    tr("Enter adds a paragraph after it, Delete removes it, Command+Shift+Up or Down moves it.")
                 } else {
-                    tr("Read-only text")
+                    tr("Enter adds a paragraph after it, Delete removes it, Control+Shift+Up or Down moves it.")
+                };
+                node.set_description(match (raw, divider, self.can_edit()) {
+                    (true, _, true) => format!("{why} {keys}"),
+                    (true, _, false) => why.to_owned(),
+                    (_, true, true) => keys.to_owned(),
+                    _ => tr("Read-only text").to_owned(),
                 });
             }
         });

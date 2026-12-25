@@ -343,9 +343,10 @@ fn a_raw_block_is_shown_read_only_says_why_and_is_not_edited() {
     p.click(1);
     p.type_text("x");
     assert_eq!(p.body(), "text\n\n<div>\n");
-    // The arrows step over it, and a line after it can still be written.
+    // The arrows go past it, and a line after it can still be written.
     p.click(0);
     p.key(Key::End);
+    p.key(Key::ArrowRight);
     p.key(Key::ArrowRight);
     p.type_text("after");
     assert_eq!(p.body(), "text\n\n<div>\n\nafter\n");

@@ -312,8 +312,8 @@ fn a_divider_is_taken_away_from_the_line_around_it() {
     p.key(Key::Backspace);
     assert_eq!(p.body(), "a\n");
     let mut p = Page::new("rule2", "a\n\n---\n\nb\n");
-    walk(&mut p, 1);
-    assert_eq!(focused(&p), "b", "the arrows step over a divider");
+    walk(&mut p, 2);
+    assert_eq!(focused(&p), "b", "the arrows stop on the divider, then on the text");
     press(&mut p.h, MOD, Key::Home);
     p.key(Key::Backspace);
     assert_eq!(p.body(), "a\n\nb\n");

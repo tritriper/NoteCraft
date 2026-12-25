@@ -398,6 +398,8 @@ fn the_window_command_works_on_the_new_paragraph_line() {
         let mut p = Page::new(&format!("slash-new-{tag}"), body);
         p.click(0);
         if !body.is_empty() {
+            // Onto the divider, then under it.
+            p.key(Key::ArrowDown);
             p.key(Key::ArrowDown);
         }
         p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).unwrap();
