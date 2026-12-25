@@ -47,11 +47,11 @@ impl Entry {
     }
 
     /// The text of the entry: the label, then the shortcut or the reason it is disabled.
-    pub fn text(&self) -> String {
+    pub fn text(&self, platform: craft_keymap::Platform) -> String {
         match &self.invocation {
             Invocation::Disabled(why) => format!("{} \u{2014} {}", tr(self.label), tr(why)),
             _ => match self.shortcut {
-                Some(s) => format!("{}  ({s})", tr(self.label)),
+                Some(s) => format!("{}  ({})", tr(self.label), crate::keymap::written_text(s, platform)),
                 None => tr(self.label).to_owned(),
             },
         }

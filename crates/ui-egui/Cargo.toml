@@ -16,6 +16,7 @@ notecraft-engine = { workspace = true }
 notecraft-md = { workspace = true }
 notecraft-model = { workspace = true }
 craft-theme = { workspace = true }
+craft-keymap = { workspace = true, features = ["egui"] }
 craft-png = { workspace = true }
 craft-control = { workspace = true }
 # The black and white emoji font in the suite's egui (owner's choice, spec D-63); never `system_fonts`,

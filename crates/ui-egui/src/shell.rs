@@ -13,11 +13,11 @@ use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
 use crate::app::{Body, Confirm, Focus, NotecraftApp, PAGE_CUT, View, tr};
-use crate::commands::{UI_BLOCK_MENU, UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
+use crate::commands::{UI_CONFLICTS, UI_OPEN_PAGE, UI_SIDEBAR, UI_SOURCE_MODE};
+use crate::keymap::{self, Does, Place};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
-use crate::shortcut;
 use crate::source;
-use crate::tree::{Key as TreeKey, Row, Step};
+use crate::tree::{Row, Step};
 
 /// Where the regions of the last frame stand, for tests and automation.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,7 +69,7 @@ const NO_EMOJI_FONT: &str = "the app's font does not have this emoji";
 
 /// Whether the icon can be drawn without a replacement box. On the web the browser draws what the
 /// installed fonts lack, and egui's check does not count it.
-fn drawable(ctx: &egui::Context, icon: &str) -> bool {
+pub(crate) fn drawable(ctx: &egui::Context, icon: &str) -> bool {
     // A variation selector has no glyph of its own in a font: the shaper takes it with its base.
     let font = egui::FontId::proportional(1.0);
     cfg!(target_arch = "wasm32") || ctx.fonts_mut(|f| icon.chars().all(|c| c == '\u{FE0F}' || f.has_glyph(&font, c)))
@@ -115,67 +115,48 @@ impl NotecraftApp {
         self.focus_pass(ui.ctx());
     }
 
-    /// Runs the registry's shortcuts: a command that needs nothing more than what the window has.
-    fn handle_shortcuts(&mut self, ui: &mut Ui) {
-        if self.palette.is_some() {
+    /// Runs the shortcuts of the keymap that are the window's: commands that need nothing more than
+    /// what the window has.
+    pub(crate) fn handle_shortcuts(&mut self, ui: &mut Ui) {
+        if self.palette.is_some() || self.shortcuts.is_some() {
+            return;
+        }
+        let keys: Vec<(Key, Modifiers)> = ui.input(|i| {
+            let press = |e: &Event| match e {
+                Event::Key { key, pressed: true, modifiers, .. } => Some((*key, *modifiers)),
+                _ => None,
+            };
+            i.events.iter().filter_map(press).collect()
+        });
+        if keys.is_empty() {
             return;
         }
         let page = self.tree.cursor.clone();
-        // `Mod+Shift+P` is the registry's shortcut of `ui.palette` and opens commands mode; `Mod+P`
-        // opens pages mode (SPEC "Quick open"): the one command, two modes.
-        let mut bound: Vec<(&'static str, Modifiers, Key, Value)> = self
-            .registry
-            .list()
-            .into_iter()
-            .flat_map(|c| {
-                // A command may have a key for each way.
-                c.shortcut.map(shortcut::parse_list).unwrap_or_default().into_iter().map(move |(mods, key)| {
-                    let params = if c.id == UI_PALETTE { json!({ "mode": "commands" }) } else { json!({}) };
-                    (c.id, mods, key, params)
-                })
-            })
-            .collect();
-        if self.command_enabled(UI_PALETTE) {
-            bound.push((UI_PALETTE, Modifiers::COMMAND, Key::P, json!({ "mode": "pages" })));
-        }
-        // The other keys of the block menu (SPEC §5.1.4).
-        if self.command_enabled(UI_BLOCK_MENU) {
-            bound.push((UI_BLOCK_MENU, Modifiers::SHIFT, Key::F10, json!({})));
-            bound.push((UI_BLOCK_MENU, Modifiers::NONE, Key::Menu, json!({})));
-        }
-        // The more specific shortcut first: `Shift+F6` before `F6`.
-        bound.sort_by_key(|(_, mods, _, _)| std::cmp::Reverse([mods.shift, mods.alt, mods.command, mods.ctrl].iter().filter(|b| **b).count()));
         // While the source text has focus, keys such as Enter or `Mod+Z` are the editor's.
         let focused = ui.ctx().memory(|m| m.focused());
         let typing =
             focused == Some(source::editor_id()) || focused == Some(crate::editor::link_field_id()) || focused == Some(crate::links::picker_id());
-        // egui matches `Mod+Z` when Shift is down too: a pressed shortcut whose command is not
-        // available must not run a less specific one (redo with nothing to redo would undo).
-        let mut taken: Option<(Modifiers, Key)> = None;
-        for (id, mods, key, params) in bound {
+        let platform = craft_keymap::egui::platform(ui.ctx());
+        for (chord, id, mode) in keymap::window(&self.registry, platform) {
             // The text commands' keys (Enter) belong to the focused block, not to the window.
             if id.starts_with("text.") || (typing && !id.starts_with("ui.")) {
                 continue;
             }
-            let ready = self
-                .registry
-                .get(id)
-                .is_some_and(|s| matches!(palette::invocation(s, &self.session, page.as_deref(), self.command_enabled(id)), Invocation::Ready(_)));
-            if taken.is_some_and(|(m, k)| k == key && m != mods) {
-                continue;
-            }
-            if ready && ui.input_mut(|i| i.consume_key(mods, key)) {
-                let _ = self.run_command(id, &params);
+            let Some(&(key, mods)) = keys.iter().find(|(key, mods)| keymap::pressed(&chord, *key, *mods, platform)) else { continue };
+            if self.workspace.is_some()
+                && let Some(why) = keymap::not_yet(id)
+            {
+                self.status = tr(why).to_owned();
                 return;
             }
-            if !ready
-                && ui.input(|i| {
-                    i.events
-                        .iter()
-                        .any(|e| matches!(e, Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && m.matches_logically(mods)))
-                })
-            {
-                taken = Some((mods, key));
+            let state = self.registry.get(id).map(|s| palette::invocation(s, &self.session, page.as_deref(), self.command_enabled(id)));
+            if matches!(state, Some(Invocation::Ready(_))) {
+                ui.input_mut(|i| {
+                    i.events.retain(|e| !matches!(e, Event::Key { key: k, pressed: true, modifiers: m, .. } if (*k, *m) == (key, mods)));
+                });
+                let params = mode.map_or_else(|| json!({}), |mode| json!({ "mode": mode }));
+                let _ = self.run_command(id, &params);
+                return;
             }
         }
     }
@@ -253,26 +234,12 @@ impl NotecraftApp {
                     let glyph_end = rect.min.x + (row.depth as f32 + 1.0) * m.indent;
                     acts.push(Act::Click { page: row.id.clone(), disclosure: row.has_children && x < glyph_end });
                 }
-                if resp.has_focus() && is_cursor {
-                    let keys = [
-                        (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowUp, TreeKey::ReorderUp),
-                        (Modifiers::ALT | Modifiers::SHIFT, Key::ArrowDown, TreeKey::ReorderDown),
-                        (Modifiers::NONE, Key::ArrowUp, TreeKey::Up),
-                        (Modifiers::NONE, Key::ArrowDown, TreeKey::Down),
-                        (Modifiers::NONE, Key::ArrowLeft, TreeKey::Left),
-                        (Modifiers::NONE, Key::ArrowRight, TreeKey::Right),
-                        (Modifiers::NONE, Key::Home, TreeKey::Home),
-                        (Modifiers::NONE, Key::End, TreeKey::End),
-                        (Modifiers::NONE, Key::Enter, TreeKey::Enter),
-                    ];
-                    for (mods, key, action) in keys {
-                        if ui.input_mut(|i| i.consume_key(mods, key)) {
-                            if let Some(step) = self.tree.step(&rows, row, action) {
-                                acts.push(Act::Step(step));
-                            }
-                            break;
-                        }
-                    }
+                if resp.has_focus()
+                    && is_cursor
+                    && let Some(Does::Tree(key)) = keymap::take(ui, Place::Tree)
+                    && let Some(step) = self.tree.step(&rows, row, key)
+                {
+                    acts.push(Act::Step(step));
                 }
                 self.paint_row(ui, row, rect, &resp, (open.as_deref() == Some(row.id.as_str()), dragging.as_deref()));
             }
@@ -709,6 +676,7 @@ impl NotecraftApp {
         let ctx = ui.ctx().clone();
         let width = m.palette_width.min((full.width() - 2.0 * m.pad).max(m.row_height));
         let at: Pos2 = pos2(full.center().x - width / 2.0, full.min.y + m.pad * 3.0);
+        let platform = craft_keymap::egui::platform(&ctx);
         let page = self.tree.cursor.clone();
         let entries = if pal.prompt.is_none() && pal.mode == Mode::Commands {
             palette::entries(&self.registry, &self.session, page.as_deref(), &|id| self.command_enabled(id), &pal.query)
@@ -764,15 +732,7 @@ impl NotecraftApp {
                     }
                     // `Mod+Shift+P` and `Mod+P` switch the open palette to commands and pages mode.
                     if pal.prompt.is_none() {
-                        let to_commands = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::P));
-                        let to_pages = !to_commands && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::P));
-                        let to = if to_commands {
-                            Some(Mode::Commands)
-                        } else if to_pages {
-                            Some(Mode::Pages)
-                        } else {
-                            None
-                        };
+                        let to = keymap::take_mode(ui, &self.registry).map(|m| if m == "commands" { Mode::Commands } else { Mode::Pages });
                         if let Some(mode) = to.filter(|m| *m != pal.mode) {
                             pal.mode = mode;
                             pal.query.clear();
@@ -819,8 +779,11 @@ impl NotecraftApp {
                             }
                         }
                         for (i, e) in entries.iter().enumerate() {
-                            let text =
-                                if i == pal.selected && e.enabled() { egui::RichText::new(e.text()).strong() } else { egui::RichText::new(e.text()) };
+                            let text = if i == pal.selected && e.enabled() {
+                                egui::RichText::new(e.text(platform)).strong()
+                            } else {
+                                egui::RichText::new(e.text(platform))
+                            };
                             let button = ui.add_enabled(
                                 e.enabled(),
                                 egui::Button::new(text).selected(i == pal.selected).min_size(vec2(ui.available_width(), m.row_height)),

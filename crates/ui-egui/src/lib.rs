@@ -19,6 +19,7 @@ mod editor;
 mod error;
 mod highlight;
 mod host;
+pub mod keymap;
 mod links;
 mod metrics;
 mod palette;
@@ -27,6 +28,7 @@ mod pictures;
 mod reorder;
 mod shell;
 mod shortcut;
+mod shortcuts;
 mod slash;
 mod source;
 mod structure;
@@ -40,7 +42,7 @@ pub use attachments::{Opener, Pick};
 pub use clipboard::RichClipboard;
 pub use commands::{
     UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
-    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SHORTCUTS, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
     register_commands,
 };
 pub use control::{ControlConfig, ControlServer, default_token_dir};

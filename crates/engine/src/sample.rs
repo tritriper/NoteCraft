@@ -49,7 +49,7 @@ const PAGES: [Page; 5] = [
         title: "Start here",
         icon: "👋",
         parent: None,
-        markdown: "This workspace holds the notes of a small film, *Marée basse*. Everything in it is yours to change: it is a folder of Markdown files on your computer, and nothing else.\n\n## Try it\n\n- [ ] Type `/` on an empty line to see every kind of block\n- [ ] Tick this line with a click\n- [ ] Drag a block by the dots on its left, or move it with the keys\n- [ ] Type `@` and the first letters of a page to link to it\n- [ ] Undo all of it\n\n## The film\n\nThe story is in [Script]({0}), the places are in [Locations]({1}), and the two days are in [Shooting plan]({2}).\n\n> [!TIP]\n> When you are ready for your own, open the command palette (Ctrl+Shift+P, or Command+Shift+P on a Mac) and choose **Create a workspace**. This one stays where it is.\n",
+        markdown: "This workspace holds the notes of a small film, *Marée basse*. Everything in it is yours to change: it is a folder of Markdown files on your computer, and nothing else.\n\n## Try it\n\n- [ ] Type `/` on an empty line to see every kind of block\n- [ ] Tick this line with a click\n- [ ] Drag a block by the dots on its left, or move it with the keys\n- [ ] Type `@` and the first letters of a page to link to it\n- [ ] Undo all of it\n- [ ] Press F1 to see every key\n\n## The film\n\nThe story is in [Script]({0}), the places are in [Locations]({1}), and the two days are in [Shooting plan]({2}).\n\n> [!TIP]\n> When you are ready for your own, open the command palette (Ctrl+Shift+P, or Command+Shift+P on a Mac) and choose **Create a workspace**. This one stays where it is.\n",
     },
 ];
 
