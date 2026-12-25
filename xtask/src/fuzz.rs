@@ -28,7 +28,8 @@ const MAX_INPUT: usize = 32 * 1024;
 const MAX_BLOCK: usize = 2 * 1024;
 
 /// The time bound of one input: generous for a slow machine and a build without optimisation, and
-/// proportional to the size, which quadratic code leaves far behind.
+/// proportional to the size, which quadratic code leaves far behind. Over it, the time is compared
+/// with that of half the input before it counts as a failure.
 const BASE_TIME: Duration = Duration::from_millis(1000);
 const TIME_PER_BYTE: Duration = Duration::from_micros(20);
 
@@ -554,22 +555,27 @@ thread_local! {
 
 /// What `input` does wrong in `target`: a panic, a broken promise or too much time.
 fn failure(target: Target, input: &[u8]) -> Option<String> {
-    let once = || {
+    let once = |input: &[u8]| {
         let start = Instant::now();
         QUIET.set(true);
         let result = panic::catch_unwind(AssertUnwindSafe(|| (target.2)(input)));
         QUIET.set(false);
         (result, start.elapsed())
     };
-    let (result, taken) = once();
+    let (result, taken) = once(input);
     match result {
         Err(panic) => {
             let message = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned());
             Some(format!("panic: {}", message.unwrap_or_default()))
         }
         Ok(Err(broken)) => Some(broken),
-        // Measured twice: one slow run can be the machine's doing.
-        Ok(Ok(())) if taken > bound(input.len()) && once().1 > bound(input.len()) => {
+        // A slow machine takes twice as long for twice the text; code that is not linear takes more.
+        Ok(Ok(()))
+            if taken > bound(input.len()) && {
+                let half = once(input.get(..input.len() / 2).unwrap_or(input)).1;
+                once(input).1 > bound(input.len()).max(half.saturating_mul(3))
+            } =>
+        {
             Some(format!("too slow: {} ms for {} bytes (bound {} ms)", taken.as_millis(), input.len(), bound(input.len()).as_millis()))
         }
         Ok(Ok(())) => None,

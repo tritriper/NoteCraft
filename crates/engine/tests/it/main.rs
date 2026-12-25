@@ -20,6 +20,7 @@ mod links;
 mod lists;
 mod lock;
 mod merge3;
+mod move_blocks;
 mod order_keys;
 mod pages;
 mod pages_crash;
