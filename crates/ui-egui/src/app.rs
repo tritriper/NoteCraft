@@ -11,17 +11,19 @@ use egui::{Color32, Ui};
 use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, IndexStatus, Registry, Session};
 use serde_json::{Value, json};
 
+use crate::attachments::{FileHelp, Pick};
 use crate::b64;
 use crate::capture;
 use crate::commands::{
-    UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE, UI_OPEN_WORKSPACE,
-    UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
+    UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
 use crate::links::LinkView;
 use crate::metrics::Metrics;
 use crate::palette::{Mode as PaletteMode, Palette};
+use crate::pictures::Pictures;
 use crate::shell::ShellLayout;
 use crate::shortcut;
 use crate::source::Source;
@@ -145,6 +147,10 @@ pub struct NotecraftApp {
     /// The session's count of changes made outside, as of what the window shows.
     seen_outside: u64,
     pub(crate) links: LinkView,
+    /// The images in sight.
+    pub(crate) pictures: Pictures,
+    kept_pictures: Option<Pictures>,
+    pub(crate) file_help: FileHelp,
 }
 
 impl NotecraftApp {
@@ -188,6 +194,9 @@ impl NotecraftApp {
             window_focused: true,
             seen_outside: 0,
             links: LinkView::default(),
+            pictures: Pictures::default(),
+            kept_pictures: None,
+            file_help: FileHelp::default(),
         };
         app.resolve_theme();
         app
@@ -268,6 +277,7 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
+                UI_ADD_FILE => self.file_help.dialogs,
                 UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
                 | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
@@ -280,8 +290,14 @@ impl NotecraftApp {
         &self.status
     }
 
+    /// A capture draws in an egui context of its own: it has images of its own too, decoded at once.
     pub(crate) fn set_preview(&mut self, on: bool) {
         self.preview = on;
+        if on {
+            self.kept_pictures = Some(std::mem::replace(&mut self.pictures, Pictures::at_once()));
+        } else if let Some(kept) = self.kept_pictures.take() {
+            self.pictures = kept;
+        }
     }
 
     fn apply_theme(&self, ctx: &egui::Context) {
@@ -645,6 +661,17 @@ impl NotecraftApp {
                     }
                 }
             }
+            UI_ADD_FILE => {
+                self.need_workspace(id)?;
+                let pick = if params.get("kind").and_then(Value::as_str) == Some("image") { Pick::Image } else { Pick::File };
+                if !self.page_in_sight() {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("The page is not on screen.")).with_detail("reason", "not_shown"))
+                } else if self.ask_for_file(pick, self.caret().map(|c| c.0)) {
+                    Ok(json!({ "open": true }))
+                } else {
+                    Err(CmdError::new(ErrorCode::Disabled, tr("Files cannot be chosen from here.")).with_detail("reason", "no_dialog"))
+                }
+            }
             UI_SLASH_MENU => {
                 self.need_workspace(id)?;
                 if !self.page_in_sight() {
@@ -721,6 +748,7 @@ impl NotecraftApp {
         // What is open under a block belongs to its page, and so do the marks chosen at its caret.
         if self.page.as_ref().is_none_or(|p| p.id != id) {
             self.editor.close_panels();
+            self.pictures.clear();
             self.editor.pending = None;
             self.session.disarm();
         }

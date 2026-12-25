@@ -25,6 +25,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
+use crate::attachments::OpenAsk;
 use crate::conflicts::Conflicted;
 use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
 use crate::reorder::{Drag, Row, kind_word};
@@ -51,6 +52,10 @@ pub(crate) enum BlockType {
     Toggle,
     /// Its cells are the block's `table`; its text is the caret's cell.
     Table,
+    /// Its alternative text is the block's text, its caption the `info`.
+    Image,
+    /// A file of the workspace, its name the block's text.
+    File,
     /// Kept as it is written; shown as source and never changed.
     Raw,
 }
@@ -68,6 +73,8 @@ pub(crate) struct Block {
     pub info: String,
     /// The emoji of a callout.
     pub icon: Option<String>,
+    /// The file of an image or a file, from the workspace folder.
+    pub path: Option<String>,
     /// The quotes and callouts it stands in, itself included: (depth, whether a callout).
     pub frames: Vec<(usize, bool)>,
     /// The cells of a table.
@@ -78,7 +85,7 @@ impl Block {
     /// A table cell's text, to be laid out as a block's is.
     pub(crate) fn cell(table: &str, text: &str) -> Block {
         let (id, text, info) = (table.to_owned(), text.to_owned(), String::new());
-        Block { id, kind: BlockType::Table, text, depth: 0, number: 0, info, icon: None, frames: Vec::new(), table: None }
+        Block { id, kind: BlockType::Table, text, depth: 0, number: 0, info, icon: None, path: None, frames: Vec::new(), table: None }
     }
 
     pub(crate) fn is_item(&self) -> bool {
@@ -106,6 +113,8 @@ impl Block {
                 Some("divider") => BlockType::Divider,
                 Some("toggle") => BlockType::Toggle,
                 Some("table") => BlockType::Table,
+                Some("image") => BlockType::Image,
+                Some("file") => BlockType::File,
                 _ => BlockType::Raw,
             };
             let id = text(b, "block");
@@ -115,10 +124,20 @@ impl Block {
             if matches!(kind, BlockType::Quote | BlockType::Callout) {
                 frames.push((depth, kind == BlockType::Callout));
             }
-            let info = text(b, if kind == BlockType::Code { "language" } else { "kind" });
+            let info = match kind {
+                BlockType::Code => text(b, "language"),
+                BlockType::Image => text(b, "caption"),
+                _ => text(b, "kind"),
+            };
+            let path = b.get("attachment").and_then(Value::as_str).map(str::to_owned);
+            let words = match kind {
+                BlockType::Image => text(b, "alt"),
+                BlockType::File => text(b, "name"),
+                _ => text(b, "markdown"),
+            };
             let icon = b.get("icon").and_then(Value::as_str).map(str::to_owned);
             let table = (kind == BlockType::Table).then(|| Arc::new(Cells::read(b)));
-            let mut block = Block { id, kind, text: text(b, "markdown"), depth, number: 0, info, icon, frames: frames.clone(), table };
+            let mut block = Block { id, kind, text: words, depth, number: 0, info, icon, path, frames: frames.clone(), table };
             if block.is_item() {
                 numbers.resize(depth + 1, 0);
                 if let Some(n) = numbers.get_mut(depth) {
@@ -178,6 +197,8 @@ pub(crate) struct EditorState {
     pub(crate) colours: RefCell<crate::highlight::Cache>,
     /// The question before an address opens.
     pub(crate) ask: Option<Ask>,
+    /// The question before a file that may be a program opens.
+    pub(crate) open_ask: Option<OpenAsk>,
     /// Marks chosen on the empty line, where there is no caret to arm them at yet.
     pub(crate) pending: Option<Pending>,
     /// The toggles that are closed: a view state, not saved.
@@ -206,7 +227,7 @@ impl EditorState {
     /// Closes what is open under a block.
     pub(crate) fn close_panels(&mut self) {
         (self.link, self.menu, self.picker, self.ask) = (None, None, None, None);
-        (self.block_menu, self.slash) = (None, None);
+        (self.block_menu, self.slash, self.open_ask) = (None, None, None);
     }
 }
 
@@ -352,21 +373,21 @@ const DRAWN_WHOLE: usize = 200;
 const MEASURED_AT_ONCE: usize = 400;
 
 /// One frame of the page: what its blocks are drawn with, and what was done to them.
-struct Frame {
-    page: String,
+pub(crate) struct Frame {
+    pub(crate) page: String,
     /// The block that must be given the focus, and the one Tab comes to.
-    focus: Option<usize>,
-    roving: Option<usize>,
-    editable: bool,
+    pub(crate) focus: Option<usize>,
+    pub(crate) roving: Option<usize>,
+    pub(crate) editable: bool,
     /// The caret in the text with its signs, and as shown.
-    caret: Option<(usize, usize, usize)>,
+    pub(crate) caret: Option<(usize, usize, usize)>,
     seen: Option<(usize, usize, usize)>,
-    wrap: f32,
-    gutter: f32,
-    rows: Vec<Row>,
+    pub(crate) wrap: f32,
+    pub(crate) gutter: f32,
+    pub(crate) rows: Vec<Row>,
     /// The block whose handle was clicked.
-    handled: Option<usize>,
-    pointed: Option<(usize, Pointer)>,
+    pub(crate) handled: Option<usize>,
+    pub(crate) pointed: Option<(usize, Pointer)>,
     used: Option<(usize, Control)>,
     acts: Vec<LinkAct>,
 }
@@ -413,6 +434,7 @@ enum Input {
     Copy,
     Cut,
     Paste(String),
+    PasteImage(Arc<egui::ColorImage>),
     /// Something the editor does not do yet, and what to tell the person.
     NotYet(&'static str),
 }
@@ -480,6 +502,10 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
                 out.push(Input::Paste(t.trim_end_matches(['\r', '\n']).to_owned()));
                 false
             }
+            Event::PasteImage(image) => {
+                out.push(Input::PasteImage(Arc::clone(image)));
+                false
+            }
             Event::Text(t) | Event::Ime(ImeEvent::Commit(t)) => {
                 out.push(Input::Text(t.clone()));
                 false
@@ -503,7 +529,7 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
 }
 
 /// Where a block's own column starts, from the left of the page.
-fn indent(app: &NotecraftApp, block: Option<&Block>) -> f32 {
+pub(crate) fn indent(app: &NotecraftApp, block: Option<&Block>) -> f32 {
     block.map_or(0.0, |b| b.depth as f32 * app.metrics.indent)
 }
 
@@ -671,12 +697,12 @@ fn mark_name(mark: &str) -> &'static str {
 
 /// Whether the block holds no text to type in: it takes the focus as a whole.
 fn is_textless(block: &Block) -> bool {
-    matches!(block.kind, BlockType::Raw | BlockType::Divider)
+    matches!(block.kind, BlockType::Raw | BlockType::Divider | BlockType::Image | BlockType::File)
 }
 
 /// Whether what a block shows can differ from its text: not in code, nor in a block kept as written.
 pub(crate) fn has_view(block: &Block) -> bool {
-    !matches!(block.kind, BlockType::Raw | BlockType::Code | BlockType::Divider)
+    !matches!(block.kind, BlockType::Code) && !is_textless(block)
 }
 
 /// The size of the text of a table's cell as it is drawn.
@@ -765,7 +791,7 @@ impl NotecraftApp {
 
     /// Whether an empty line follows the last block, to start a paragraph on.
     pub(crate) fn new_line(&self) -> bool {
-        let ends = |l: &Block| matches!(l.kind, BlockType::Raw | BlockType::Divider | BlockType::Code | BlockType::Table);
+        let ends = |l: &Block| is_textless(l) || matches!(l.kind, BlockType::Code | BlockType::Table);
         self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(ends))
     }
 
@@ -1038,6 +1064,10 @@ impl NotecraftApp {
             }
             return true;
         }
+        if let Input::PasteImage(image) = &input {
+            self.paste_image(n, image);
+            return true;
+        }
         if self.textless(n) {
             return self.whole_key(n, input);
         }
@@ -1120,7 +1150,7 @@ impl NotecraftApp {
                     self.type_in(virtual_line, &text, false);
                 }
             }
-            Input::Key(Key::Space, _) | Input::NotYet(_) => {}
+            Input::Key(Key::Space, _) | Input::NotYet(_) | Input::PasteImage(_) => {}
             Input::Key(key, mods) => self.move_caret(ui, n, key, mods),
         }
         // The caret says where the focus is now, unless the focus is on the empty line.
@@ -1671,7 +1701,8 @@ impl NotecraftApp {
     }
 
     /// What is open under block `n`.
-    fn panels(&mut self, ui: &mut Ui, n: usize) {
+    pub(crate) fn panels(&mut self, ui: &mut Ui, n: usize) {
+        self.open_ask_ui(ui, n);
         self.link_field(ui, n);
         self.link_menu(ui, n);
         self.ask_ui(ui, n);
@@ -1688,6 +1719,7 @@ impl NotecraftApp {
         }
         let Some((page, blocks)) = self.shared_blocks() else { return };
         self.editor.colours.get_mut().next_frame();
+        self.pictures.next_frame(ui.ctx());
         let m = self.metrics;
         // A column on the left holds the handles.
         let gutter = m.indent;
@@ -1732,7 +1764,10 @@ impl NotecraftApp {
             }
             match block.filter(|b| is_table(b)) {
                 Some(b) => self.table_row(ui, &mut f, n, b),
-                None => self.block_row(ui, &mut f, n, block),
+                None => match block.filter(|b| matches!(b.kind, BlockType::Image | BlockType::File)) {
+                    Some(b) => self.media_row(ui, &mut f, n, b),
+                    None => self.block_row(ui, &mut f, n, block),
+                },
             }
         }
         self.after_blocks(ui, f);
@@ -1742,7 +1777,12 @@ impl NotecraftApp {
     fn always_drawn(&self, f: &Frame, n: usize, block: &Block) -> bool {
         let e = &self.editor;
         let open = [e.link.as_ref().and_then(|l| l.block.as_ref()), e.menu.as_ref().map(|m| &m.block), e.picker.as_ref().map(|p| &p.block)];
-        let more = [e.ask.as_ref().map(|a| &a.block), e.block_menu.as_ref().map(|m| &m.block), e.slash.as_ref().map(Slash::block)];
+        let more = [
+            e.ask.as_ref().map(|a| &a.block),
+            e.open_ask.as_ref().map(|a| &a.block),
+            e.block_menu.as_ref().map(|m| &m.block),
+            e.slash.as_ref().map(Slash::block),
+        ];
         f.focus == Some(n)
             || f.roving == Some(n)
             || f.caret.is_some_and(|c| c.0 == n)
@@ -1758,6 +1798,9 @@ impl NotecraftApp {
             return height;
         }
         let m = self.metrics;
+        if matches!(block.kind, BlockType::Image | BlockType::File) {
+            return m.row_height * 4.0;
+        }
         if let Some(cells) = &block.table {
             // Measured when it is drawn.
             return m.control_height + cells.rows.len() as f32 * m.row_height;
@@ -1772,6 +1815,12 @@ impl NotecraftApp {
         height
     }
 
+    /// Keeps the height block `b` was drawn at, for when it is out of sight.
+    pub(crate) fn remember_height(&self, ui: &Ui, b: &Block, wrap: f32, height: f32) {
+        let key = self.height_key(ui, b, wrap);
+        self.editor.styles.borrow_mut().heights.insert(key, (height, true));
+    }
+
     /// What the height of a block comes from.
     fn height_key(&self, ui: &Ui, block: &Block, wrap: f32) -> u64 {
         let m = self.metrics;
@@ -1779,7 +1828,7 @@ impl NotecraftApp {
         (std::mem::discriminant(&block.kind), matches!(block.kind, BlockType::Heading(1)), matches!(block.kind, BlockType::Heading(2))).hash(&mut h);
         match &block.table {
             Some(cells) => cells.rows.hash(&mut h),
-            None => block.text.hash(&mut h),
+            None => (&block.text, &block.path, &block.info).hash(&mut h),
         }
         for size in [text_width(self, Some(block), wrap), m.body_size, m.mono_size, m.row_height, m.gap, ui.ctx().pixels_per_point()] {
             size.to_bits().hash(&mut h);
@@ -1800,8 +1849,7 @@ impl NotecraftApp {
             f.used = Some((n, Control::Menu));
         }
         let row = Rect::from_x_y_ranges(across, top..=ui.min_rect().bottom().max(top));
-        let key = self.height_key(ui, b, f.wrap);
-        self.editor.styles.borrow_mut().heights.insert(key, (row.height(), true));
+        self.remember_height(ui, b, f.wrap, row.height());
         f.rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
         let focused = ui.memory(|mem| mem.has_focus(self.widget(&f.page, n)));
         if self.drag_handle(ui, block_widget(&f.page, n), b, row, focused) {
@@ -1918,6 +1966,9 @@ impl NotecraftApp {
         self.editor.seen = caret;
         self.editor.seen_cell = self.chosen_cell().map(|c| c.1);
         self.drag_blocks(ui, &rows);
+        if self.can_edit() {
+            self.drop_files(ui, &rows);
+        }
         if let Some(n) = handled {
             self.use_control(ui, &page, n, Control::Handle);
         }
@@ -2032,6 +2083,15 @@ impl NotecraftApp {
         ui.ctx().request_repaint();
     }
 
+    /// What the keys do on a block without text.
+    pub(crate) fn whole_keys(&self) -> &'static str {
+        if cfg!(target_os = "macos") {
+            tr("Enter adds a paragraph after it, Delete removes it, Command+Shift+Up or Down moves it.")
+        } else {
+            tr("Enter adds a paragraph after it, Delete removes it, Control+Shift+Up or Down moves it.")
+        }
+    }
+
     /// Role, name, text and whether the block can be edited (rule 21); raw blocks say why not.
     fn describe_block(&self, ui: &Ui, resp: &egui::Response, block: Option<&Block>, editable: bool) {
         let view = block.map(|b| self.view(b));
@@ -2045,6 +2105,8 @@ impl NotecraftApp {
             Some(b) => match b.kind {
                 BlockType::Heading(level) => (Role::Heading, Some(level), tr("Empty heading")),
                 BlockType::Raw => (Role::Code, None, kind_word(b.kind)),
+                // Drawn on their own (`media_row`).
+                BlockType::Image | BlockType::File => (Role::Image, None, kind_word(b.kind)),
                 BlockType::Quote => (Role::Blockquote, None, tr("Empty quote")),
                 BlockType::Callout => (Role::Note, None, tr("Empty callout")),
                 BlockType::Code => (Role::Code, None, tr("Empty code")),
@@ -2117,11 +2179,7 @@ impl NotecraftApp {
             } else {
                 node.set_read_only();
                 let divider = block.is_some_and(|b| b.kind == BlockType::Divider);
-                let keys = if mac {
-                    tr("Enter adds a paragraph after it, Delete removes it, Command+Shift+Up or Down moves it.")
-                } else {
-                    tr("Enter adds a paragraph after it, Delete removes it, Control+Shift+Up or Down moves it.")
-                };
+                let keys = self.whole_keys();
                 node.set_description(match (raw, divider, self.can_edit()) {
                     (true, _, true) => format!("{why} {keys}"),
                     (true, _, false) => why.to_owned(),

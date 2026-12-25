@@ -5,6 +5,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::app::NotecraftApp;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::app::tr;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::attachments::Pick;
 use crate::commands::register_commands;
 use crate::control::ControlConfig;
 use crate::error::UiError;
@@ -14,17 +18,67 @@ use notecraft_engine::{Registry, Session};
 /// How often a window with a control channel looks for requests when nothing else repaints it.
 const CONTROL_TICK: Duration = Duration::from_millis(50);
 
-struct Window(ControlHost);
+struct Window {
+    host: ControlHost,
+    #[cfg(not(target_arch = "wasm32"))]
+    dialogs: craft_dialogs::Dialogs<()>,
+}
 
 impl eframe::App for Window {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        if self.0.listening() {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.host.listening() {
             // Requests are answered on this thread, between frames (never from the server thread).
-            self.0.poll();
+            self.host.poll();
             ui.ctx().request_repaint_after(CONTROL_TICK);
         }
-        self.0.app_mut().ui(ui);
+        self.host.app_mut().ui(ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.file_dialogs(frame);
+        #[cfg(target_arch = "wasm32")]
+        let _ = frame;
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Window {
+    /// Shows the file dialog the app asks for, and gives it the answer on a later frame.
+    fn file_dialogs(&mut self, frame: &eframe::Frame) {
+        use craft_dialogs::{Answer, FileDialog};
+        for ((), answer) in self.dialogs.take_answers() {
+            self.host.app_mut().picked(match answer {
+                Answer::Paths(paths) => Ok(paths),
+                Answer::Saved { path, .. } => Ok(vec![path]),
+                Answer::Unavailable(why) => Err(why),
+                Answer::Cancelled | Answer::Message(_) => Ok(Vec::new()),
+            });
+        }
+        if let Some(pick) = self.host.app_mut().take_pick() {
+            let dialog = FileDialog::open_many();
+            let dialog = match pick {
+                Pick::Image => dialog.title(tr("Add images")).filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]),
+                Pick::File => dialog.title(tr("Add files")),
+            };
+            self.dialogs.ask(dialog, ());
+        }
+        self.dialogs.show_pending(Some(frame));
+    }
+}
+
+/// Opens a file with the program the system has for its kind.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_with_system(path: &std::path::Path) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    // The path is one argument: no shell reads it.
+    let mut child = std::process::Command::new(program).arg(path).spawn().map_err(|e| format!("{program}: {e}"))?;
+    // Waited for elsewhere, so that no ended process is left behind.
+    drop(std::thread::spawn(move || child.wait()));
+    Ok(())
 }
 
 /// What the window starts with.
@@ -48,7 +102,10 @@ pub fn run_desktop_with(options: DesktopOptions) -> Result<(), UiError> {
     register_commands(&mut registry).map_err(|e| UiError::new(e.to_string()))?;
     let mut app = NotecraftApp::new(registry.clone());
     #[cfg(not(target_arch = "wasm32"))]
-    app.set_folder_watcher(Box::new(crate::watch::disk_watcher));
+    {
+        app.set_folder_watcher(Box::new(crate::watch::disk_watcher));
+        app.set_file_help(true, Box::new(open_with_system));
+    }
     if let Some(root) = options.write_root {
         app = app.with_write_root(root);
     }
@@ -62,7 +119,21 @@ pub fn run_desktop_with(options: DesktopOptions) -> Result<(), UiError> {
     };
     // Starting can panic inside a graphics driver; that is reported as a start error too.
     let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        eframe::run_native("NoteCraft", native, Box::new(move |_cc| Ok(Box::new(Window(host)))))
+        eframe::run_native(
+            "NoteCraft",
+            native,
+            Box::new(move |cc| {
+                #[cfg(target_arch = "wasm32")]
+                let _ = cc;
+                #[cfg(not(target_arch = "wasm32"))]
+                let ctx = cc.egui_ctx.clone();
+                Ok(Box::new(Window {
+                    host,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    dialogs: craft_dialogs::Dialogs::new(craft_host::Wake::new(move || ctx.request_repaint())),
+                }))
+            }),
+        )
     }));
     match started {
         Ok(Ok(())) => Ok(()),

@@ -9,6 +9,7 @@ mod limits;
 mod links;
 mod lists;
 mod long;
+mod media;
 mod parity;
 mod rename_file;
 mod reorder;
