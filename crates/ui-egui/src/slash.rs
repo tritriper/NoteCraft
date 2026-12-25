@@ -100,6 +100,13 @@ pub(crate) struct Slash {
     drawn: Option<egui::Rect>,
 }
 
+impl Slash {
+    /// The block it is open in, by id.
+    pub(crate) fn block(&self) -> &String {
+        &self.block
+    }
+}
+
 impl NotecraftApp {
     /// The open menu's block (by position) and query, while the caret is at the end of it and the
     /// text is as it was typed.

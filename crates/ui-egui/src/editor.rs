@@ -21,6 +21,7 @@ use notecraft_md::{Definitions, Marks, Shown, excerpt, in_code, link_at_in, show
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
@@ -210,8 +211,8 @@ impl EditorState {
 }
 
 /// The shown form and the links of each block text, read once rather than at every frame. A text
-/// stays while it is drawn: what was not asked for since the last frame is forgotten, so it holds
-/// no more than the page does.
+/// stays while it is asked for: what was not since the page was last read is forgotten, so it holds
+/// no more than two readings of the page do.
 #[derive(Debug, Default)]
 struct Styles {
     /// The reference definitions of the open page, read once for each reading of the page.
@@ -219,6 +220,8 @@ struct Styles {
     /// The size each table cell's text is drawn at, for the sizes of fonts and pixels it holds for.
     sizes: HashMap<String, (egui::Vec2, bool)>,
     sized_for: [u32; 3],
+    /// The height of each block, by what it comes from.
+    heights: HashMap<u64, (f32, bool)>,
     /// For each text, its shown form and whether it was asked for in this frame.
     shown: HashMap<String, (Arc<Shown>, bool)>,
     /// The same for its links.
@@ -238,8 +241,15 @@ impl Styles {
         found
     }
 
-    /// Forgets what the last frame did not draw.
-    fn next_frame(&mut self) {
+    fn height(&mut self, key: u64) -> Option<f32> {
+        let (height, used) = self.heights.get_mut(&key)?;
+        *used = true;
+        Some(*height)
+    }
+
+    /// The page is read again: forgets what was not asked for since the last time.
+    fn next_reading(&mut self) {
+        self.heights.retain(|_, (_, used)| std::mem::take(used));
         self.shown.retain(|_, (_, used)| std::mem::take(used));
         self.sizes.retain(|_, (_, used)| std::mem::take(used));
         self.spans.retain(|_, (_, used)| std::mem::take(used));
@@ -333,6 +343,32 @@ fn word_at(chars: &[char], at: usize) -> (usize, usize) {
     let from = clusters.get(first).map_or(0, |c| c.0);
     let to = clusters.iter().skip(here).find(|c| c.1 != kind).map_or(chars.len(), |c| c.0);
     (from, to)
+}
+
+/// A page of more blocks than this is drawn only where it is in sight.
+const DRAWN_WHOLE: usize = 200;
+/// How many blocks out of sight are measured in one frame. The height of the others is a guess until a
+/// later frame, whatever it is drawn for, measures them.
+const MEASURED_AT_ONCE: usize = 400;
+
+/// One frame of the page: what its blocks are drawn with, and what was done to them.
+struct Frame {
+    page: String,
+    /// The block that must be given the focus, and the one Tab comes to.
+    focus: Option<usize>,
+    roving: Option<usize>,
+    editable: bool,
+    /// The caret in the text with its signs, and as shown.
+    caret: Option<(usize, usize, usize)>,
+    seen: Option<(usize, usize, usize)>,
+    wrap: f32,
+    gutter: f32,
+    rows: Vec<Row>,
+    /// The block whose handle was clicked.
+    handled: Option<usize>,
+    pointed: Option<(usize, Pointer)>,
+    used: Option<(usize, Control)>,
+    acts: Vec<LinkAct>,
 }
 
 /// Where a block is drawn.
@@ -689,6 +725,15 @@ impl NotecraftApp {
         let page = self.page.as_ref()?;
         match &page.body {
             Body::Blocks(b) | Body::Cut(b) => Some((page.id.as_str(), b.as_slice())),
+            Body::Missing(_) | Body::Conflicted(_) => None,
+        }
+    }
+
+    /// The same, to be kept while the page changes.
+    fn shared_blocks(&self) -> Option<(String, Arc<Vec<Block>>)> {
+        let page = self.page.as_ref()?;
+        match &page.body {
+            Body::Blocks(b) | Body::Cut(b) => Some((page.id.clone(), Arc::clone(b))),
             Body::Missing(_) | Body::Conflicted(_) => None,
         }
     }
@@ -1634,146 +1679,242 @@ impl NotecraftApp {
         self.block_menu(ui, n);
     }
 
-    /// The open page's blocks, one widget each. `focus` is the block that must have focus.
+    /// The open page's blocks, one widget each. `focus` is the block that must have focus. On a long
+    /// page only the blocks in sight are drawn, and those that hold the focus, the caret or an open
+    /// panel; the others take the room they need.
     pub(crate) fn blocks_ui(&mut self, ui: &mut Ui, focus: Option<usize>) {
         if let Some(c) = self.caret().filter(|c| Some(*c) != self.editor.seen) {
             self.reveal(c.0);
         }
-        let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b.to_vec())) else { return };
-        self.editor.styles.get_mut().next_frame();
+        let Some((page, blocks)) = self.shared_blocks() else { return };
         self.editor.colours.get_mut().next_frame();
         let m = self.metrics;
-        let editable = self.can_edit();
-        let caret = self.caret();
-        let seen = self.seen_caret();
-        let roving = focus.or(self.editor.focused).or_else(|| self.entry_block());
-        let extra = usize::from(self.new_line());
         // A column on the left holds the handles.
         let gutter = m.indent;
         let wrap = (ui.available_width() - 2.0 * m.gap - gutter).max(1.0);
         self.editor.wrap = wrap;
-        let mut rows: Vec<Row> = Vec::new();
-        let mut handled: Option<usize> = None;
-        let mut pointed: Option<(usize, Pointer)> = None;
         self.drop_lost_link_field();
-        let mut used: Option<(usize, Control)> = None;
-        let mut acts: Vec<LinkAct> = Vec::new();
+        let mut f = Frame {
+            page,
+            focus,
+            roving: focus.or(self.editor.focused).or_else(|| self.entry_block()),
+            editable: self.can_edit(),
+            caret: self.caret(),
+            seen: self.seen_caret(),
+            wrap,
+            gutter,
+            rows: Vec::new(),
+            handled: None,
+            pointed: None,
+            used: None,
+            acts: Vec::new(),
+        };
+        let extra = usize::from(self.new_line());
+        let long = blocks.len() > DRAWN_WHOLE;
+        let sight = ui.clip_rect().expand2(vec2(0.0, ui.clip_rect().height() / 2.0)).y_range();
+        let mut to_measure = MEASURED_AT_ONCE;
         for n in 0..blocks.len() + extra {
             if self.hidden(n) {
                 continue;
             }
             let block = blocks.get(n);
-            if let Some(b) = block.filter(|b| is_table(b)) {
-                let (top, across) = (ui.next_widget_position().y, ui.max_rect().x_range());
-                if self.table_ui(ui, (&page, n, b), focus, roving, seen, &mut pointed, &mut acts) {
-                    used = Some((n, Control::Menu));
+            if long
+                && let Some(b) = block
+                && !self.always_drawn(&f, n, b)
+            {
+                let height = self.known_height(ui, b, wrap, &mut to_measure);
+                let top = ui.next_widget_position().y;
+                if !sight.intersects(egui::Rangef::new(top, top + height)) {
+                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
+                    f.rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
+                    continue;
                 }
-                let row = Rect::from_x_y_ranges(across, top..=ui.min_rect().bottom().max(top));
-                rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
-                let focused = ui.memory(|mem| mem.has_focus(self.widget(&page, n)));
-                if self.drag_handle(ui, block_widget(&page, n), b, row, focused) {
-                    handled = Some(n);
-                }
-                self.panels(ui, n);
-                continue;
             }
-            let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
-            let divider = block.is_some_and(|b| b.kind == BlockType::Divider);
-            let code = block.is_some_and(|b| b.kind == BlockType::Code);
-            let title = block.and_then(header);
-            let above = if title.is_some() { m.control_height } else { 0.0 };
-            let galley = layout(self, ui, block, wrap);
-            let height = galley.size().y.max(m.row_height - m.gap) + m.gap + above;
-            let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
-            let rect = Rect::from_min_max(pos2((row.min.x + gutter + indent(self, block)).min(row.max.x), row.min.y), row.max);
-            rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
-            let id = block_widget(&page, n);
-            let writable = editable && !raw && !divider;
-            let mut sense = if editable && !writable {
-                Sense::CLICK
-            } else if writable {
-                Sense::CLICK | Sense::DRAG
-            } else {
-                Sense::hover()
-            };
-            // After Escape, Tab goes on past the text instead of straight back into it.
-            if roving == Some(n) && !self.editor.left {
-                sense |= Sense::FOCUSABLE;
+            match block.filter(|b| is_table(b)) {
+                Some(b) => self.table_row(ui, &mut f, n, b),
+                None => self.block_row(ui, &mut f, n, block),
             }
-            let resp = ui.interact(rect, id, sense);
-            let origin = rect.min + vec2(m.gap + mark_width(self, block), m.gap / 2.0 + above);
-            self.describe_block(ui, &resp, block, writable);
-            self.paint_frames(ui, row.with_min_x(row.min.x + gutter), block);
-            if focus == Some(n) {
-                ui.memory_mut(|mem| mem.request_focus(id));
-            }
-            let focused = ui.memory(|mem| mem.has_focus(id));
-            if focused {
-                // Arrows and Escape are the editor's, and Tab in the text of a list item or a
-                // paragraph; Escape and F6 leave from there.
-                let tab = editable && self.tab_stays(n);
-                let filter = EventFilter { tab, horizontal_arrows: true, vertical_arrows: true, escape: true };
-                ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
-            }
-            let cursor_at = |p: Pos2| galley.cursor_from_pos(p - origin);
-            let pointer = resp.interact_pointer_pos();
-            if block.is_some() && resp.triple_clicked() {
-                pointed = Some((n, Pointer::All));
-            } else if block.is_some() && resp.double_clicked() {
-                pointed = pointer.map(|p| (n, Pointer::Word(cursor_at(p).index.0)));
-            } else if resp.clicked() {
-                pointed = Some((n, Pointer::Click(block.and(pointer).map(cursor_at), ui.input(|i| i.modifiers.shift))));
-            } else if block.is_some() && resp.dragged() {
-                let press = ui.input(|i| i.pointer.press_origin());
-                pointed = press.zip(pointer).map(|(a, b)| (n, Pointer::Drag(cursor_at(a), cursor_at(b))));
-            }
-            // The selection stays in sight while the link field or the block's menu is open.
-            let linking = self.editor.link.as_ref().is_some_and(|f| block.map(|b| &b.id) == f.block.as_ref())
-                || self.editor.block_menu.as_ref().is_some_and(|m| block.is_some_and(|b| b.id == m.block));
-            let selection = seen.filter(|c| c.0 == n && (focused || linking) && !raw && !divider).map(|c| {
-                let (stays, head) = self.ends(c);
-                (next_row(stays), self.cursor(n, head))
-            });
-            if let Some(ends) = selection {
-                self.tell_selection(ui, id, block, ends, origin, &galley);
-            }
-            let bold = block
-                .filter(|b| !raw && !code && b.text.contains(['*', '_']))
-                .map(|b| ui.painter().layout_job(styled(self, b, &self.view(b), text_width(self, block, wrap), true)));
-            let moved = caret != self.editor.seen;
-            if moved && focused && (raw || divider) {
-                ui.scroll_to_rect(rect, None);
-            }
-            let text = block.filter(|_| !raw && !code && !divider);
-            let drawn = text.map(|_| galley.clone());
-            let galley = crate::highlight::coloured(self, ui, block, rect, galley);
-            let caret_galley = galley.clone();
-            self.paint_block(ui, Placed { rect, origin, galley }, block, Look { selection, focused, moved });
-            if let Some(bold) = bold {
-                ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
-            }
-            if let Some(b) = block
-                && (b.is_item() || b.kind == BlockType::Toggle)
-                && self.mark(ui, id, rect, b, editable)
-            {
-                used = Some((n, if b.kind == BlockType::Toggle { Control::Switch } else { Control::Tick }));
-            }
-            if let Some(title) = title
-                && self.header_button(ui, id, rect, &title, editable)
-            {
-                used = Some((n, Control::Menu));
-            }
-            if let Some((b, galley)) = text.zip(drawn) {
-                self.link_widgets(ui, n, id, &b.text, (&galley, origin, rect), &mut acts);
-            }
-            if let Some(b) = block
-                && self.drag_handle(ui, id, b, row, focused)
-            {
-                handled = Some(n);
-            }
-            self.panels(ui, n);
-            self.slash_ui(ui, n, &caret_galley, origin);
         }
+        self.after_blocks(ui, f);
+    }
+
+    /// Whether block `n` is drawn even out of sight.
+    fn always_drawn(&self, f: &Frame, n: usize, block: &Block) -> bool {
+        let e = &self.editor;
+        let open = [e.link.as_ref().and_then(|l| l.block.as_ref()), e.menu.as_ref().map(|m| &m.block), e.picker.as_ref().map(|p| &p.block)];
+        let more = [e.ask.as_ref().map(|a| &a.block), e.block_menu.as_ref().map(|m| &m.block), e.slash.as_ref().map(Slash::block)];
+        f.focus == Some(n)
+            || f.roving == Some(n)
+            || f.caret.is_some_and(|c| c.0 == n)
+            || open.into_iter().chain(more).flatten().any(|id| *id == block.id)
+            || self.is_dragged(&block.id)
+    }
+
+    /// The height of a block out of sight: as it was drawn or is measured now; past `to_measure`
+    /// blocks in one frame, a guess.
+    fn known_height(&self, ui: &Ui, block: &Block, wrap: f32, to_measure: &mut usize) -> f32 {
+        let key = self.height_key(ui, block, wrap);
+        if let Some(height) = self.editor.styles.borrow_mut().height(key) {
+            return height;
+        }
+        let m = self.metrics;
+        if let Some(cells) = &block.table {
+            // Measured when it is drawn.
+            return m.control_height + cells.rows.len() as f32 * m.row_height;
+        }
+        if *to_measure == 0 {
+            let letters = (wrap / (m.body_size * 0.5)).max(1.0);
+            return (block.text.len() as f32 / letters).ceil().max(1.0) * m.row_height;
+        }
+        *to_measure -= 1;
+        let height = self.row_height(Some(block), &layout(self, ui, Some(block), wrap));
+        self.editor.styles.borrow_mut().heights.insert(key, (height, true));
+        height
+    }
+
+    /// What the height of a block comes from.
+    fn height_key(&self, ui: &Ui, block: &Block, wrap: f32) -> u64 {
+        let m = self.metrics;
+        let mut h = std::hash::DefaultHasher::new();
+        (std::mem::discriminant(&block.kind), matches!(block.kind, BlockType::Heading(1)), matches!(block.kind, BlockType::Heading(2))).hash(&mut h);
+        match &block.table {
+            Some(cells) => cells.rows.hash(&mut h),
+            None => block.text.hash(&mut h),
+        }
+        for size in [text_width(self, Some(block), wrap), m.body_size, m.mono_size, m.row_height, m.gap, ui.ctx().pixels_per_point()] {
+            size.to_bits().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// The height of a block's row, its text laid out as `galley`.
+    fn row_height(&self, block: Option<&Block>, galley: &Galley) -> f32 {
+        let m = self.metrics;
+        let above = if block.is_some_and(|b| header(b).is_some()) { m.control_height } else { 0.0 };
+        galley.size().y.max(m.row_height - m.gap) + m.gap + above
+    }
+
+    fn table_row(&mut self, ui: &mut Ui, f: &mut Frame, n: usize, b: &Block) {
+        let (top, across) = (ui.next_widget_position().y, ui.max_rect().x_range());
+        if self.table_ui(ui, (&f.page, n, b), f.focus, f.roving, f.seen, &mut f.pointed, &mut f.acts) {
+            f.used = Some((n, Control::Menu));
+        }
+        let row = Rect::from_x_y_ranges(across, top..=ui.min_rect().bottom().max(top));
+        let key = self.height_key(ui, b, f.wrap);
+        self.editor.styles.borrow_mut().heights.insert(key, (row.height(), true));
+        f.rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
+        let focused = ui.memory(|mem| mem.has_focus(self.widget(&f.page, n)));
+        if self.drag_handle(ui, block_widget(&f.page, n), b, row, focused) {
+            f.handled = Some(n);
+        }
+        self.panels(ui, n);
+    }
+
+    fn block_row(&mut self, ui: &mut Ui, f: &mut Frame, n: usize, block: Option<&Block>) {
+        let m = self.metrics;
+        let Frame { focus, roving, editable, caret, seen, wrap, gutter, .. } = *f;
+        let page = f.page.clone();
+        let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
+        let divider = block.is_some_and(|b| b.kind == BlockType::Divider);
+        let code = block.is_some_and(|b| b.kind == BlockType::Code);
+        let title = block.and_then(header);
+        let above = if title.is_some() { m.control_height } else { 0.0 };
+        let galley = layout(self, ui, block, wrap);
+        let height = self.row_height(block, &galley);
+        let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
+        let rect = Rect::from_min_max(pos2((row.min.x + gutter + indent(self, block)).min(row.max.x), row.min.y), row.max);
+        f.rows.push(Row { n, top: row.min.y, bottom: row.max.y, left: row.min.x, right: row.max.x });
+        let id = block_widget(&page, n);
+        let writable = editable && !raw && !divider;
+        let mut sense = if editable && !writable {
+            Sense::CLICK
+        } else if writable {
+            Sense::CLICK | Sense::DRAG
+        } else {
+            Sense::hover()
+        };
+        // After Escape, Tab goes on past the text instead of straight back into it.
+        if roving == Some(n) && !self.editor.left {
+            sense |= Sense::FOCUSABLE;
+        }
+        let resp = ui.interact(rect, id, sense);
+        let origin = rect.min + vec2(m.gap + mark_width(self, block), m.gap / 2.0 + above);
+        self.describe_block(ui, &resp, block, writable);
+        self.paint_frames(ui, row.with_min_x(row.min.x + gutter), block);
+        if focus == Some(n) {
+            ui.memory_mut(|mem| mem.request_focus(id));
+        }
+        let focused = ui.memory(|mem| mem.has_focus(id));
+        if focused {
+            // Arrows and Escape are the editor's, and Tab in the text of a list item or a
+            // paragraph; Escape and F6 leave from there.
+            let tab = editable && self.tab_stays(n);
+            let filter = EventFilter { tab, horizontal_arrows: true, vertical_arrows: true, escape: true };
+            ui.memory_mut(|mem| mem.set_focus_lock_filter(id, filter));
+        }
+        let cursor_at = |p: Pos2| galley.cursor_from_pos(p - origin);
+        let pointer = resp.interact_pointer_pos();
+        if block.is_some() && resp.triple_clicked() {
+            f.pointed = Some((n, Pointer::All));
+        } else if block.is_some() && resp.double_clicked() {
+            f.pointed = pointer.map(|p| (n, Pointer::Word(cursor_at(p).index.0)));
+        } else if resp.clicked() {
+            f.pointed = Some((n, Pointer::Click(block.and(pointer).map(cursor_at), ui.input(|i| i.modifiers.shift))));
+        } else if block.is_some() && resp.dragged() {
+            let press = ui.input(|i| i.pointer.press_origin());
+            f.pointed = press.zip(pointer).map(|(a, b)| (n, Pointer::Drag(cursor_at(a), cursor_at(b))));
+        }
+        // The selection stays in sight while the link field or the block's menu is open.
+        let linking = self.editor.link.as_ref().is_some_and(|f| block.map(|b| &b.id) == f.block.as_ref())
+            || self.editor.block_menu.as_ref().is_some_and(|m| block.is_some_and(|b| b.id == m.block));
+        let selection = seen.filter(|c| c.0 == n && (focused || linking) && !raw && !divider).map(|c| {
+            let (stays, head) = self.ends(c);
+            (next_row(stays), self.cursor(n, head))
+        });
+        if let Some(ends) = selection {
+            self.tell_selection(ui, id, block, ends, origin, &galley);
+        }
+        let bold = block
+            .filter(|b| !raw && !code && b.text.contains(['*', '_']))
+            .map(|b| ui.painter().layout_job(styled(self, b, &self.view(b), text_width(self, block, wrap), true)));
+        let moved = caret != self.editor.seen;
+        if moved && focused && (raw || divider) {
+            ui.scroll_to_rect(rect, None);
+        }
+        let text = block.filter(|_| !raw && !code && !divider);
+        let drawn = text.map(|_| galley.clone());
+        let galley = crate::highlight::coloured(self, ui, block, rect, galley);
+        let caret_galley = galley.clone();
+        self.paint_block(ui, Placed { rect, origin, galley }, block, Look { selection, focused, moved });
+        if let Some(bold) = bold {
+            ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
+        }
+        if let Some(b) = block
+            && (b.is_item() || b.kind == BlockType::Toggle)
+            && self.mark(ui, id, rect, b, editable)
+        {
+            f.used = Some((n, if b.kind == BlockType::Toggle { Control::Switch } else { Control::Tick }));
+        }
+        if let Some(title) = title
+            && self.header_button(ui, id, rect, &title, editable)
+        {
+            f.used = Some((n, Control::Menu));
+        }
+        if let Some((b, galley)) = text.zip(drawn) {
+            self.link_widgets(ui, n, id, &b.text, (&galley, origin, rect), &mut f.acts);
+        }
+        if let Some(b) = block
+            && self.drag_handle(ui, id, b, row, focused)
+        {
+            f.handled = Some(n);
+        }
+        self.panels(ui, n);
+        self.slash_ui(ui, n, &caret_galley, origin);
+    }
+
+    /// What the pointer and the controls asked for, once the blocks are drawn.
+    fn after_blocks(&mut self, ui: &mut Ui, f: Frame) {
+        let Frame { page, caret, rows, handled, mut pointed, used, acts, .. } = f;
         self.editor.seen = caret;
         self.editor.seen_cell = self.chosen_cell().map(|c| c.1);
         self.drag_blocks(ui, &rows);
@@ -2181,10 +2322,11 @@ impl NotecraftApp {
                     blocks.iter().filter(|b| b.kind == BlockType::Raw && b.text.trim_start().starts_with('[')).map(|b| b.text.as_str()).collect();
                 let defs = Definitions::of(&raw.join("\n\n"));
                 let styles = self.editor.styles.get_mut();
+                styles.next_reading();
                 if styles.defs != defs {
                     *styles = Styles { defs, ..Styles::default() };
                 }
-                if v.get("truncated") == Some(&json!(true)) { Body::Cut(blocks) } else { Body::Blocks(blocks) }
+                if v.get("truncated") == Some(&json!(true)) { Body::Cut(Arc::new(blocks)) } else { Body::Blocks(Arc::new(blocks)) }
             }
             Err(e) => match e.details.get("reason").and_then(Value::as_str) {
                 Some("duplicate_id") => Body::Conflicted(Conflicted::duplicate(&e.details)),

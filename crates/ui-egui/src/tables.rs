@@ -110,7 +110,7 @@ impl NotecraftApp {
         if let Some(page) = self.page.as_mut()
             && let crate::app::Body::Blocks(blocks) = &mut page.body
         {
-            follow_cells(blocks, chosen);
+            follow_cells(Arc::<Vec<Block>>::make_mut(blocks), chosen);
         }
     }
 
