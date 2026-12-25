@@ -250,7 +250,9 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
         }
         if taken.is_some_and(|(command, after)| self.table_action(n, command, after)) {
-            self.editor.refocus = Some(n);
+            // A deleted table leaves the focus to what follows it.
+            let count = self.blocks().map_or(0, |(_, b)| b.len());
+            self.editor.refocus = (n..=count).find(|i| self.editable_at(*i)).or(Some(n));
             ui.ctx().request_repaint();
         } else {
             self.editor.block_menu = Some(menu);

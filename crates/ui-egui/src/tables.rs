@@ -6,7 +6,7 @@
 use egui::accesskit::Role;
 use egui::emath::TSTransform;
 use egui::text_selection::CCursorRange;
-use egui::{Align, EventFilter, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use egui::{Align, EventFilter, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::app::{NotecraftApp, tr};
@@ -82,11 +82,12 @@ pub(crate) fn cell_width(app: &NotecraftApp) -> f32 {
 }
 
 /// What the table menu offers, and the command and place each stands for.
-pub(crate) const ACTIONS: [(&str, &str, usize); 4] = [
+pub(crate) const ACTIONS: [(&str, &str, usize); 5] = [
     ("Insert row below", "table.insertRow", 1),
     ("Insert column to the right", "table.insertColumn", 1),
     ("Delete row", "table.deleteRow", 0),
     ("Delete column", "table.deleteColumn", 0),
+    ("Delete table", "block.delete", 0),
 ];
 
 impl NotecraftApp {
@@ -186,6 +187,9 @@ impl NotecraftApp {
 
     /// Runs one of [`ACTIONS`] at the caret's cell of table `n`.
     pub(crate) fn table_action(&mut self, n: usize, command: &str, after: usize) -> bool {
+        if command == "block.delete" {
+            return self.block_command(command, n, json!({}));
+        }
         let Some((row, column)) = self.cells(n).map(|c| c.at) else { return false };
         let at = if command.ends_with("Row") { row } else { column };
         self.block_command(command, n, json!({ "index": at + after }))
@@ -216,13 +220,7 @@ impl NotecraftApp {
         let menu = self.header_button(ui, block_widget(page, n), head, tr("Table"), editable);
 
         // Each cell laid out as a block of its own.
-        let as_block = |row: usize, column: usize| Block {
-            text: cells.cell((row, column)).unwrap_or("").to_owned(),
-            table: None,
-            depth: 0,
-            frames: Vec::new(),
-            ..block.clone()
-        };
+        let as_block = |row: usize, column: usize| Block::cell(&block.id, cells.cell((row, column)).unwrap_or(""));
         let mut widths = vec![m.indent * 3.0; columns];
         let mut heights = vec![m.row_height; cells.rows.len()];
         let mut laid = Vec::with_capacity(cells.rows.len());
@@ -246,8 +244,10 @@ impl NotecraftApp {
         egui::ScrollArea::horizontal().id_salt(table_id).auto_shrink([false, true]).show(ui, |ui| {
             let (_, area) = ui.allocate_space(vec2(indent + size.x, size.y));
             self.paint_frames(ui, area, Some(block));
-            ui.ctx().register_accesskit_parent(table_id, ui.unique_id());
-            ui.ctx().accesskit_node_builder(table_id, |node| {
+            // The table and each row are `Ui`s of their own, so that assistive technology finds the
+            // cells in them: the focused cell's node is made as the widget is.
+            let mut table = ui.new_child(UiBuilder::new().id_salt("table").max_rect(area));
+            ui.ctx().accesskit_node_builder(table.unique_id(), |node| {
                 node.set_role(Role::Table);
                 node.set_label(tr("Table"));
                 node.set_row_count(cells.rows.len());
@@ -255,9 +255,10 @@ impl NotecraftApp {
             });
             let mut top = area.min.y;
             for (r, (line, height)) in laid.into_iter().zip(&heights).enumerate() {
-                let row_id = table_id.with(("row", r));
-                ui.ctx().register_accesskit_parent(row_id, table_id);
-                ui.ctx().accesskit_node_builder(row_id, |node| {
+                let within = Rect::from_min_size(pos2(area.min.x, top), vec2(area.width(), *height));
+                let mut row = table.new_child(UiBuilder::new().id_salt(("row", r)).max_rect(within));
+                let ui = &mut row;
+                ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
                     node.set_role(Role::Row);
                     node.set_row_index(r);
                 });
@@ -279,7 +280,6 @@ impl NotecraftApp {
                         sense |= Sense::FOCUSABLE;
                     }
                     let resp = ui.interact(rect, id, sense);
-                    ui.ctx().register_accesskit_parent(id, row_id);
                     let column = cells.cell((0, c)).filter(|h| !h.is_empty()).map_or_else(|| (c + 1).to_string(), str::to_owned);
                     describe_cell(ui, &resp, at, &cell.text, &column, editable);
                     if focus == Some(n) && at == cells.at {
@@ -311,7 +311,7 @@ impl NotecraftApp {
                     }
                     let fill = if r == 0 { craft_theme::ColorToken::SurfaceSunken } else { craft_theme::ColorToken::SurfacePage };
                     ui.painter().rect_filled(rect, 0.0, self.colour(fill, self.background()));
-                    let line = self.colour(craft_theme::ColorToken::LineBorder, ui.visuals().text_color());
+                    let line = self.colour(craft_theme::ColorToken::TextMuted, ui.visuals().text_color());
                     ui.painter().rect_stroke(rect, 0.0, Stroke::new(m.stroke_thin, line), StrokeKind::Inside);
                     let selection = caret.filter(|_| here == Some(at) && (focused || linking)).map(|c| {
                         let (stays, head) = self.ends(c);

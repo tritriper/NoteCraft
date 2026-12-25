@@ -125,10 +125,11 @@ fn at_l1_15_b_the_table_menu_inserts_and_deletes_rows_and_columns_by_keyboard() 
         ("Insert column to the right", "| Shot |  | Lens |\n| --- | --- | --- |\n| one |  |  |\n"),
         ("Delete row", "| one |  |\n| --- | --- |\n"),
         ("Delete column", "| Lens |\n| --- |\n|  |\n"),
+        ("Delete table", ""),
     ] {
         press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
         assert!(p.h.query_by_label(action).is_some(), "{action}");
-        for _ in 0..4 {
+        for _ in 0..5 {
             if p.h.query_all_by_label(action).any(|n| n.is_focused()) {
                 break;
             }
@@ -136,7 +137,7 @@ fn at_l1_15_b_the_table_menu_inserts_and_deletes_rows_and_columns_by_keyboard() 
         }
         p.key(Key::Enter);
         assert_eq!(p.body(), body, "{action}");
-        assert!(focused(&p).is_some(), "the focus is back in a cell after {action}");
+        assert_eq!(focused(&p).is_some(), !body.is_empty(), "the focus is back in a cell after {action}");
         p.undo();
         assert_eq!(p.body(), TABLE, "{action}: one undo step");
     }
@@ -186,5 +187,19 @@ fn slash_table_makes_a_table_in_an_empty_block_or_after_it_and_one_undo_takes_it
         p.undo();
         p.undo();
         assert!(p.body().contains("/table"), "{:?}", p.body());
+    }
+}
+
+#[test]
+fn every_cell_the_focused_one_too_is_in_a_row_of_its_table() {
+    let mut p = Page::new("tree", TABLE);
+    click_cell(&mut p, 2);
+    assert_eq!(focused(&p), Some(2));
+    for role in [Role::ColumnHeader, Role::Cell] {
+        for cell in p.h.query_all_by_role(role) {
+            let row = cell.accesskit_node().parent().expect("a parent");
+            assert_eq!(row.role(), Role::Row);
+            assert_eq!(row.parent().map(|t| t.role()), Some(Role::Table));
+        }
     }
 }

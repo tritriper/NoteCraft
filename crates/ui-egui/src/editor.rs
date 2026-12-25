@@ -68,6 +68,12 @@ pub(crate) struct Block {
 }
 
 impl Block {
+    /// A table cell's text, to be laid out as a block's is.
+    pub(crate) fn cell(table: &str, text: &str) -> Block {
+        let (id, text, info) = (table.to_owned(), text.to_owned(), String::new());
+        Block { id, kind: BlockType::Table, text, depth: 0, number: 0, info, icon: None, frames: Vec::new(), table: None }
+    }
+
     pub(crate) fn is_item(&self) -> bool {
         matches!(self.kind, BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_))
     }
@@ -654,7 +660,7 @@ impl NotecraftApp {
         self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(ends))
     }
 
-    fn editable_at(&self, n: usize) -> bool {
+    pub(crate) fn editable_at(&self, n: usize) -> bool {
         let Some((_, blocks)) = self.blocks() else { return false };
         match blocks.get(n) {
             Some(b) => !matches!(b.kind, BlockType::Raw | BlockType::Divider) && !self.hidden(n),

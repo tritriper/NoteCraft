@@ -1326,6 +1326,18 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             set_selection(ctx, page, c.block, 0, 0);
             return drop_block(ctx, &mut c, prev_i);
         }
+        // Nor into a table: an empty paragraph after one goes, and the caret to its last cell.
+        if let Content::Table(table) = &prev.content
+            && own.is_empty()
+            && c.open.subtree_end(c.i) == c.i + 1
+        {
+            let cell = (table.rows() - 1, table.columns().saturating_sub(1));
+            let at = table.cell(cell.0, cell.1).map_or(0, |t| count(&t));
+            let sel = Selection { page, block: prev.id, from: at, to: at, cell: Some(cell) };
+            ctx.session().edit_state().borrow_mut().selection = Some(sel);
+            let i = c.i;
+            return drop_block(ctx, &mut c, i);
+        }
         let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(&c) };
         let childless = c.open.subtree_end(prev_i) == c.i;
         if prev_text.is_empty() && childless {

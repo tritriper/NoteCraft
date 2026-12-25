@@ -224,6 +224,13 @@ fn a_cell_takes_the_inline_editor_and_enter_moves_down_then_out() {
     w.ok("text.splitBlock", json!({}));
     w.ok("text.insert", json!({ "text": "out" }));
     assert!(w.body().ends_with("| **one**2 |\n\nout\n"), "{:?}", w.body());
+    // Back in an empty line after the table, Backspace takes the line and goes to the last cell.
+    for _ in 0..4 {
+        w.ok("text.delete", json!({ "direction": "backward" }));
+    }
+    assert!(w.body().ends_with("| **one**2 |\n"), "{:?}", w.body());
+    w.ok("text.insert", json!({ "text": "!" }));
+    assert!(w.body().ends_with("| **one**2! |\n"), "{:?}", w.body());
 }
 
 #[test]
