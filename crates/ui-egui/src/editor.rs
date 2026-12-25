@@ -1041,8 +1041,7 @@ impl NotecraftApp {
         let spans = self.spans_of(&block.text);
         let run = |at: usize| view.runs().iter().find(|r| r.range.contains(&at)).map(|r| r.marks);
         let mut marks: Vec<(&'static str, bool)> = Vec::new();
-        let link;
-        if from < to {
+        let link = if from < to {
             // Space takes no mark, so it has no say.
             let letters: Vec<usize> =
                 view.text().chars().enumerate().skip(from).take(to - from).filter(|(_, c)| !c.is_whitespace()).map(|(i, _)| i).collect();
@@ -1053,7 +1052,7 @@ impl NotecraftApp {
                 .map(|r| r.marks)
                 .collect();
             marks.extend(MARKS.iter().map(|(name, mark)| (*name, !over.is_empty() && over.iter().all(|m| m.has(*mark)))));
-            link = spans.iter().any(|s| s.seen.start <= from && to <= s.seen.end);
+            spans.iter().any(|s| s.seen.start <= from && to <= s.seen.end)
         } else {
             let (before, after) = (from.checked_sub(1).and_then(run), run(from));
             // Text typed at the edge of code or of a link is outside it.
@@ -1065,8 +1064,8 @@ impl NotecraftApp {
                     m.1 = on;
                 }
             }
-            link = spans.iter().any(|s| s.seen.start < from && from < s.seen.end);
-        }
+            spans.iter().any(|s| s.seen.start < from && from < s.seen.end)
+        };
         (marks.into_iter().filter(|m| m.1).map(|m| m.0).collect(), link)
     }
 
