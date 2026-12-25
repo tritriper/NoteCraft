@@ -56,6 +56,11 @@ pub struct Shown {
 }
 
 impl Shown {
+    /// A text shown as it is written: code, which has no signs.
+    pub fn as_written(text: &str) -> Shown {
+        as_written(text, false)
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

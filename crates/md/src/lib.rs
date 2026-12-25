@@ -22,8 +22,8 @@ pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_containe
 pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
 pub use inline::{
     Changed, Definitions, INLINE_MAX, Link, Marks, Piece, Run, Shown, ShownRun, Side, Typed, Unrepresentable, autolinks_in, block_holds, close_signs,
-    erase, excerpt, in_code, join, link_at, link_at_in, links_in as inline_links, pieces, reference_definitions, runs, runs_in, set_link,
-    set_link_in, shown, split, toggle_mark, toggle_mark_in, type_text, write,
+    cuts_a_pair, erase, excerpt, in_code, join, link_at, link_at_in, links_in as inline_links, pieces, reference_definitions, runs, runs_in,
+    set_link, set_link_in, shown, split, toggle_mark, toggle_mark_in, type_text, write,
 };
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};

@@ -284,6 +284,22 @@ pub fn type_text(text: &str, defs: &str, from: usize, to: usize, typed: &str, ar
     Some(Typed { text: done.text, from: a, to: b, waiting })
 }
 
+/// Whether the source characters `[from, to)` hold the sign that opens a format without the one
+/// that closes it, or the other way round.
+pub fn cuts_a_pair(text: &str, defs: &str, from: usize, to: usize) -> bool {
+    let Some(scan_) = read(text, defs) else { return false };
+    let (from, to) = (byte_of(text, from), byte_of(text, to));
+    let atoms = &scan_.model.atoms;
+    scan_.elements.iter().any(|e| {
+        let inside = atoms_in(atoms, e);
+        let first = atoms.get(inside.clone()).and_then(<[Atom]>::first);
+        let last = atoms.get(inside).and_then(<[Atom]>::last);
+        let (Some(first), Some(last)) = (first, last) else { return false };
+        let meets = |a: usize, b: usize| a < b && a < to && from < b;
+        meets(e.start, first.at.start) != meets(last.at.end, e.end)
+    })
+}
+
 /// Removes what meets the source characters `[from, to)`, with the signs left around nothing. The
 /// caret is where text typed there would go.
 pub fn erase(text: &str, defs: &str, from: usize, to: usize) -> Option<Typed> {

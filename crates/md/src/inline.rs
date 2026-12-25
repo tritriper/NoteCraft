@@ -25,7 +25,7 @@ mod shown;
 mod typed;
 
 pub use shown::{INLINE_MAX, Shown, ShownRun, Side, shown};
-pub use typed::{Typed, close_signs, erase, excerpt, join, split, type_text};
+pub use typed::{Typed, close_signs, cuts_a_pair, erase, excerpt, join, split, type_text};
 
 /// A set of marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
