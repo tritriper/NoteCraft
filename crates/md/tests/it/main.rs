@@ -8,6 +8,7 @@ mod inline;
 mod limits;
 mod links;
 mod lists;
+mod media;
 mod reader;
 mod roundtrip;
 mod shown;

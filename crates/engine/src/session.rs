@@ -271,6 +271,22 @@ impl Session {
         self.workspace.as_ref().map(|w| w.dir())
     }
 
+    /// The size of the workspace file at `path` and a text that changes when the file does; `None`
+    /// when no such file is there. For an app that shows an image or a file of a page.
+    pub fn file_state(&self, path: &str) -> Result<Option<(u64, String)>, CmdError> {
+        let Some(files) = self.files() else { return Ok(None) };
+        let Some(size) = files.size(path)? else { return Ok(None) };
+        Ok(Some((size, files.stamp(path)?.unwrap_or_default())))
+    }
+
+    /// The bytes of the workspace file at `path`, unless it is over `max` bytes or not there.
+    pub fn file_bytes(&self, path: &str, max: u64) -> Result<Option<Vec<u8>>, CmdError> {
+        match self.file_state(path)? {
+            Some((size, _)) if size <= max => Ok(self.files().map(|f| f.read(path)).transpose()?.flatten()),
+            _ => Ok(None),
+        }
+    }
+
     /// What `workspace.rescan` has to look at for `paths` (page files or folders under `pages/`)
     /// that something happened to: nothing where the disk holds what the session last knew, as
     /// after its own writes; else the path, or its parent folder when a rescan of the path alone

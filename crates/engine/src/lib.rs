@@ -10,6 +10,7 @@
 
 mod address;
 mod adopted;
+mod b64;
 mod blocks;
 pub mod catalog;
 mod commands;
@@ -24,6 +25,7 @@ mod linkpath;
 mod lock;
 mod mentions;
 mod pages;
+mod picture;
 mod registry;
 mod rescan;
 mod roots;
@@ -46,6 +48,7 @@ pub use lock::{LOCK_WAIT, Process};
 pub use notecraft_search::fold;
 pub use notecraft_store::{ACTOR_NAME_MAX, Actor, ActorKind};
 pub use pages::front_matter_problem;
+pub use picture::{Picture, Unreadable, is_picture, read_picture};
 pub use registry::{CommandInfo, CommandSpec, Handler, Lifecycle, Registry};
 pub use roots::Roots;
 pub use schema::{Field, Kind, ParamsSchema};

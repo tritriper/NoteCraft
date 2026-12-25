@@ -28,6 +28,8 @@ pub const UI_TOGGLE_BLOCK: &str = "ui.toggleBlock";
 pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 /// Opens the slash insertion menu at the caret.
 pub const UI_SLASH_MENU: &str = "ui.slashMenu";
+/// Asks for an image or a file to add after the block at the caret.
+pub const UI_ADD_FILE: &str = "ui.addFile";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
 /// Shows the conflicted files.
@@ -58,6 +60,9 @@ static TOGGLE_FIELDS: [Field; 2] = [
     Field { name: "block", kind: Kind::Id, required: false, description: "the toggle; default the one with the caret" },
     Field { name: "open", kind: Kind::Bool, required: false, description: "true opens, false closes; absent switches" },
 ];
+
+static ADD_FILE_FIELDS: [Field; 1] =
+    [Field { name: "kind", kind: Kind::Enum(&["image", "file"]), required: false, description: "which files the dialog offers first; default file" }];
 
 static TRASH_FIELDS: [Field; 1] =
     [Field { name: "show", kind: Kind::Bool, required: false, description: "false closes the trash view; default true" }];
@@ -93,7 +98,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 16] {
+fn specs() -> [CommandSpec; 17] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -117,6 +122,7 @@ fn specs() -> [CommandSpec; 16] {
         spec(UI_TOGGLE_BLOCK, "Open or close a toggle", ParamsSchema(&TOGGLE_FIELDS)),
         CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
         spec(UI_SLASH_MENU, "Insert a block", ParamsSchema::NONE),
+        spec(UI_ADD_FILE, "Add an image or a file…", ParamsSchema(&ADD_FILE_FIELDS)),
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         spec(UI_CONFLICTS, "Show conflicts", ParamsSchema(&CONFLICTS_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },

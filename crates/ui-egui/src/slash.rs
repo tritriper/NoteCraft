@@ -15,6 +15,7 @@ use notecraft_md::Side;
 use serde_json::{Value, json};
 
 use crate::app::{NotecraftApp, tr};
+use crate::attachments::Pick;
 use crate::editor::{BlockType, block_widget};
 
 /// What an entry makes.
@@ -24,6 +25,8 @@ enum Make {
     Block(&'static str, Option<u8>),
     /// A link to a page, chosen in the page picker.
     PageLink,
+    /// An image or a file, chosen in the system's dialog.
+    File(Pick),
 }
 
 struct Entry {
@@ -38,7 +41,7 @@ const fn entry(name: &'static str, aliases: &'static str, make: Make) -> Entry {
 }
 
 /// Every entry, in the order shown: a new block type adds a line here.
-const ENTRIES: [Entry; 14] = [
+const ENTRIES: [Entry; 16] = [
     entry("Text", "paragraph, plain", Make::Block("paragraph", None)),
     entry("Heading 1", "h1, title", Make::Block("heading", Some(1))),
     entry("Heading 2", "h2, title, subtitle", Make::Block("heading", Some(2))),
@@ -52,6 +55,8 @@ const ENTRIES: [Entry; 14] = [
     entry("Divider", "separator, line, rule, hr", Make::Block("divider", None)),
     entry("Toggle", "collapsible, fold, details", Make::Block("toggle", None)),
     entry("Table", "grid, cells, columns", Make::Block("table", None)),
+    entry("Image…", "picture, photo", Make::File(Pick::Image)),
+    entry("File…", "attachment, pdf, document", Make::File(Pick::File)),
     entry("Link to page", "mention, page link", Make::PageLink),
 ];
 
@@ -268,6 +273,16 @@ impl NotecraftApp {
         true
     }
 
+    /// Takes the typed `/…` out, the source characters `typed`, and asks for the file.
+    fn choose_file(&mut self, pick: Pick, n: usize, typed: &(usize, usize), written: bool) {
+        if written && self.select(n, typed.0, typed.1) {
+            let _ = self.run_command("text.delete", &json!({ "direction": "backward" }));
+        }
+        if !self.ask_for_file(pick, Some(n)) {
+            self.status = tr("Files cannot be chosen from here: drop one on the page instead.").to_owned();
+        }
+    }
+
     /// Makes what `e` stands for in place of the typed `/…`.
     fn choose_entry(&mut self, e: &Entry) {
         let Some((n, query)) = self.slash_query() else { return };
@@ -283,6 +298,7 @@ impl NotecraftApp {
         let (ty, level) = match e.make {
             Make::Block(ty, level) => (ty, level),
             Make::PageLink => return self.open_mention_picker(n, menu.at, end - menu.at, source),
+            Make::File(pick) => return self.choose_file(pick, n, &view.selection(menu.at, end), end > menu.at),
         };
         let Some((page, child, holder)) = self.blocks().and_then(|(p, b)| {
             let block = b.get(n)?;

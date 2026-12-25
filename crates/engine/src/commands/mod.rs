@@ -1,5 +1,6 @@
 //! The engine's built-in commands.
 
+pub(crate) mod attachment;
 pub(crate) mod block;
 pub(crate) mod conflict;
 pub(crate) mod duplicate;

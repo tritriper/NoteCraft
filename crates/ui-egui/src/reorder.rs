@@ -346,6 +346,8 @@ pub(crate) fn kind_word(kind: BlockType) -> &'static str {
         BlockType::Heading(_) => tr("Empty heading"),
         BlockType::Bulleted | BlockType::Numbered => tr("Empty list item"),
         BlockType::Todo(_) => tr("Empty to-do"),
+        BlockType::Image => tr("Image"),
+        BlockType::File => tr("File"),
         BlockType::Raw => tr("Block shown as source"),
         BlockType::Paragraph => tr("Empty paragraph"),
     }

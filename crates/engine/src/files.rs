@@ -55,6 +55,10 @@ pub trait Files {
     fn stamp(&self, _path: &str) -> Result<Option<String>, FileError> {
         Ok(None)
     }
+    /// The size of a file in bytes, or `None` when it does not exist. The default reads it.
+    fn size(&self, path: &str) -> Result<Option<u64>, FileError> {
+        Ok(self.read(path)?.map(|b| b.len() as u64))
+    }
     /// The entries of a folder, in name order; an absent folder is empty. The default has none,
     /// so a port that cannot list shows an empty tree.
     fn list(&self, _folder: &str) -> Result<Vec<DirEntry>, FileError> {
@@ -166,6 +170,16 @@ impl Files for DiskFiles {
 
     fn marked(&self, path: &str) -> Result<bool, FileError> {
         self.0.has_conflict_markers(&rel(path)?).map_err(|e| file_error(path, &e))
+    }
+
+    fn size(&self, path: &str) -> Result<Option<u64>, FileError> {
+        let target = rel(path)?;
+        match std::fs::symlink_metadata(self.0.dir().join(target.as_str())) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Ok(None),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+            Err(e) => Err(FileError { path: clipped(path), message: e.to_string() }),
+        }
     }
 
     fn stamp(&self, path: &str) -> Result<Option<String>, FileError> {

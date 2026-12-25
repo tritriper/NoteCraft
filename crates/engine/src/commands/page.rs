@@ -9,6 +9,7 @@ use notecraft_model::{Id, order, short_id, slug};
 use notecraft_store::{JOURNAL_MAX_OPS, digest, format_created};
 use serde_json::{Map, Value, json};
 
+use super::attachment::remove_unnamed;
 use super::tree::OPS_MAX;
 use crate::conflicts;
 use crate::ctx::Ctx;
@@ -635,7 +636,7 @@ fn files_below(ctx: &Ctx<'_>, known: &HashSet<&str>, folder: &str, out: &mut Vec
 }
 
 /// Stages the removal of each page and of what lies below it; returns the ids removed.
-fn remove_subtrees(ctx: &mut Ctx<'_>, tree: &Tree, roots: &[&Page]) -> Result<Vec<String>, CmdError> {
+fn remove_subtrees(ctx: &mut Ctx<'_>, tree: &Tree, roots: &[&Page]) -> Result<(Vec<String>, Vec<String>), CmdError> {
     let known: HashSet<&str> = tree.pages.iter().map(|p| p.path.as_str()).collect();
     let mut files: Vec<String> = Vec::new();
     let mut ids: Vec<String> = Vec::new();
@@ -656,7 +657,8 @@ fn remove_subtrees(ctx: &mut Ctx<'_>, tree: &Tree, roots: &[&Page]) -> Result<Ve
     for f in &files {
         ctx.remove(f);
     }
-    Ok(ids)
+    let attachments = remove_unnamed(ctx, &files)?;
+    Ok((ids, attachments))
 }
 
 fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
@@ -691,17 +693,16 @@ fn delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
             page
         }
     };
-    let deleted = remove_subtrees(ctx, &tree, &[page])?;
-    // No attachments exist until US-L1-06.
-    Ok(json!({ "deleted": deleted, "removedAttachments": [] }))
+    let (deleted, attachments) = remove_subtrees(ctx, &tree, &[page])?;
+    Ok(json!({ "deleted": deleted, "removedAttachments": attachments }))
 }
 
 fn empty_trash(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
     let tree = scan(ctx)?;
     // The outermost trashed pages: what lies below them goes with them.
     let roots: Vec<&Page> = tree.pages.iter().filter(|pg| pg.is_trashed() && !tree.ancestors(pg).iter().any(|a| a.is_trashed())).collect();
-    let deleted = remove_subtrees(ctx, &tree, &roots)?;
-    Ok(json!({ "deleted": deleted }))
+    let (deleted, attachments) = remove_subtrees(ctx, &tree, &roots)?;
+    Ok(json!({ "deleted": deleted, "removedAttachments": attachments }))
 }
 
 pub(crate) fn specs() -> [CommandSpec; 8] {

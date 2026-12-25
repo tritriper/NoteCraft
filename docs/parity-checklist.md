@@ -8,7 +8,7 @@ A feature that names only `ui.*` commands is marked UI. The rising floor of cove
 pinned in `crates/ui-egui/tests/it/parity.rs`; the story that adds coverage raises it in the
 same change.
 
-Covered: 42 of 144.
+Covered: 44 of 144.
 
 ## L0 — Foundations (6 of 18 covered)
 
@@ -31,7 +31,7 @@ Covered: 42 of 144.
 - [ ] F-CMD-13 — Surface parity test (all)
 - [ ] F-CMD-14 — Markdown parser prototype and round-trip corpus (P)
 
-## L1 — Pages (36 of 48 covered)
+## L1 — Pages (38 of 48 covered)
 
 - [x] F-PG-01 — Create a page (empty or from Markdown) (P)
 - [x] F-PG-02 — Rename a page (title only; the file name stays) (P)
@@ -49,8 +49,8 @@ Covered: 42 of 144.
 - [x] F-BL-07 — Code block with language and highlighting (P)
 - [x] F-BL-08 — Divider (P)
 - [x] F-BL-09 — Toggle (collapsible block with children) (P)
-- [ ] F-BL-10 — Image (copied into the workspace) (P)
-- [ ] F-BL-11 — File attachment (P)
+- [x] F-BL-10 — Image (copied into the workspace) (P)
+- [x] F-BL-11 — File attachment (P)
 - [x] F-BL-12 — Simple table (P)
 - [x] F-BL-13 — Slash menu for block insertion (P)
 - [x] F-BL-14 — Markdown shortcuts at line start (P)

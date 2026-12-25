@@ -15,6 +15,7 @@ mod headings;
 mod inline;
 pub mod links;
 mod list;
+mod media;
 mod patch;
 mod table;
 mod text;
@@ -27,6 +28,7 @@ pub use inline::{
     set_link, set_link_in, shown, split, toggle_mark, toggle_mark_in, type_text, write,
 };
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
+pub use media::{Media, read_media, write_media};
 pub use patch::{Origin, rewrite_list};
 pub use table::{Align, MAX_MODEL_CELLS, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, Table, read_table, write_table};
 pub use text::{TextBlock, TextError, TextKind, render_text};

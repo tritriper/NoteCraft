@@ -38,7 +38,7 @@ pub(crate) const LANGUAGES: [(&str, &str); 15] = [
 pub(crate) struct BlockMenu {
     /// Its block.
     pub block: String,
-    /// The emoji field of a callout.
+    /// The emoji field of a callout, or the caption field of an image.
     pub icon: String,
     /// It has not been given the focus yet.
     pub new: bool,
@@ -155,7 +155,9 @@ impl NotecraftApp {
             return false;
         }
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)) else { return false };
-        let menu = BlockMenu { block: block.id.clone(), icon: block.icon.clone().unwrap_or_default(), new: true };
+        // An image has its caption there.
+        let icon = if block.kind == BlockType::Image { block.info.clone() } else { block.icon.clone().unwrap_or_default() };
+        let menu = BlockMenu { block: block.id.clone(), icon, new: true };
         self.editor.close_panels();
         self.editor.block_menu = Some(menu);
         true
@@ -245,8 +247,10 @@ impl NotecraftApp {
     /// The menu of a block without text: what can be done with it as a whole.
     fn whole_menu(&mut self, ui: &mut Ui, n: usize, mut menu: BlockMenu) {
         let mut taken = None;
+        let kind = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| b.kind);
         ui.horizontal_wrapped(|ui| {
-            for (i, name) in ["Move up", "Move down", "Add a paragraph after", "Delete block"].into_iter().enumerate() {
+            let own = matches!(kind, Some(BlockType::Image | BlockType::File)).then_some("Open file");
+            for (i, name) in ["Move up", "Move down", "Add a paragraph after", "Delete block"].into_iter().chain(own).enumerate() {
                 let resp = ui.button(tr(name));
                 if menu.new && i == 0 {
                     resp.request_focus();
@@ -257,6 +261,17 @@ impl NotecraftApp {
                 }
             }
         });
+        if kind == Some(BlockType::Image) {
+            let label = ui.label(tr("Caption (empty for none)"));
+            let had = ui.memory(|m| m.has_focus(icon_field_id()));
+            let enter = had && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
+            ui.add(egui::TextEdit::singleline(&mut menu.icon).id(icon_field_id()).desired_width(f32::INFINITY)).labelled_by(label.id);
+            if enter && self.set_props(n, json!({ "caption": menu.icon.trim() })) {
+                self.editor.refocus = Some(n);
+                ui.ctx().request_repaint();
+                return;
+            }
+        }
         menu.new = false;
         let Some(taken) = taken else {
             self.editor.block_menu = Some(menu);
@@ -268,8 +283,14 @@ impl NotecraftApp {
             2 => {
                 self.paragraph_after(n);
             }
-            _ => {
+            3 => {
                 self.delete_whole(n, true);
+            }
+            _ => {
+                self.editor.refocus = Some(n);
+                self.open_attachment(n);
+                ui.ctx().request_repaint();
+                return;
             }
         }
         // The block chosen moved with the selection; elsewhere the caret says where the focus goes.
