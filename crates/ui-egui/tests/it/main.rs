@@ -17,6 +17,7 @@ mod shell_page;
 mod shell_review;
 mod shell_search;
 mod shell_shortcuts;
+mod slash;
 mod source;
 mod tables;
 mod watch;

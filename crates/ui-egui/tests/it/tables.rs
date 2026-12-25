@@ -166,3 +166,25 @@ fn a_wide_table_scrolls_in_itself_and_the_caret_stays_in_sight() {
     let last = p.h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a focused cell").rect();
     assert!(last.min.x >= 0.0 && last.max.x <= 1000.0, "{last:?}");
 }
+
+#[test]
+fn slash_table_makes_a_table_in_an_empty_block_or_after_it_and_one_undo_takes_it_back() {
+    let table = "|  |  |\n| --- | --- |\n|  |  |\n";
+    for (tag, start, expected) in [("slash-empty", "&nbsp;\n", table.to_owned()), ("slash-after", "word\n", format!("word \n\n{table}"))] {
+        let mut p = Page::new(tag, start);
+        p.click(0);
+        press(&mut p.h, MOD, Key::End);
+        if start == "word\n" {
+            p.type_text(" ");
+        }
+        typed(&mut p, "/table");
+        p.key(Key::Enter);
+        assert_eq!(p.body(), expected);
+        assert_eq!(focused(&p), Some(0), "the caret is in the first cell: {:?}", cells(&p));
+        typed(&mut p, "h");
+        assert!(p.body().contains("| h |  |"), "{:?}", p.body());
+        p.undo();
+        p.undo();
+        assert!(p.body().contains("/table"), "{:?}", p.body());
+    }
+}
