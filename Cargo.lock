@@ -2666,6 +2666,7 @@ dependencies = [
 name = "notecraft-ui-egui"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "craft-control",
  "craft-dialogs",
  "craft-host",

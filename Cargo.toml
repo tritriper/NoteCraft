@@ -55,6 +55,8 @@ egui_kittest = "0.37"
 notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
 
 # external (md: Markdown block spans)
+# The HTML of the system's clipboard; the version and features egui-winit already uses.
+arboard = { version = "3.6", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 
 # external (model: ids, file-name slugs)

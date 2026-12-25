@@ -173,16 +173,33 @@ fn paste(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let text = |name: &str| p.get(name).and_then(Value::as_str);
     let mut open = open_param(ctx, p, true)?;
     let unix = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
-    let (field, markdown) = match (text("markdown"), text("html"), text("text")) {
-        (Some(m), None, None) => ("markdown", rebased(ctx, unix(m), linkpath::folder_of(&open.page.path))),
-        (None, Some(h), None) => ("html", from_html(h, &|a| refused_scheme(a).is_some())),
-        (None, None, Some(t)) => ("text", literal_markdown(&unix(t)).join("\n\n")),
+    // Blocks of Markdown, or paragraphs that show the text as it is.
+    let markdown_blocks = |m: &str| contents(&Document::parse_fragment(m));
+    let paragraphs = |t: &str| -> Vec<Node> {
+        let parts = literal_markdown(t).into_iter().filter(|p| !p.is_empty());
+        parts.map(|p| Node::new(Id::from_bytes([0; 16]), 0, Content::paragraph(p))).collect()
+    };
+    let (field, given, read) = match (text("markdown"), text("html"), text("text")) {
+        (Some(m), None, None) => {
+            let m = rebased(ctx, unix(m), linkpath::folder_of(&open.page.path));
+            let read = markdown_blocks(&m);
+            ("markdown", m, read)
+        }
+        (None, Some(h), None) => {
+            let m = from_html(h, &|a| refused_scheme(a).is_some());
+            let read = markdown_blocks(&m);
+            ("html", m, read)
+        }
+        (None, None, Some(t)) => {
+            let t = unix(t);
+            let read = paragraphs(&t);
+            ("text", t, read)
+        }
         _ => return Err(invalid("markdown", "give markdown, html or text, one of them")),
     };
-    if conflicts::marked(markdown.as_bytes()) {
+    if conflicts::marked(given.as_bytes()) {
         return Err(invalid(field, "the text holds conflict markers").with_detail("reason", "conflictMarkers"));
     }
-    let read = contents(&Document::parse_fragment(&markdown));
     if read.is_empty() || read.iter().all(|n| n.content == Content::paragraph(String::new())) {
         return Err(invalid(field, "there is nothing to paste").with_detail("reason", "empty"));
     }

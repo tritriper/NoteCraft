@@ -89,7 +89,7 @@ fn at_l1_08_d_the_focused_block_is_moved_and_deleted_each_as_one_undo_step() {
 fn at_l1_08_d_enter_adds_a_paragraph_after_it_and_a_letter_says_what_to_do() {
     let mut p = Page::new("wh-enter", BODY);
     walk(&mut p, 1);
-    for input in [Event::Text("x".to_owned()), Event::Paste("y".to_owned()), Event::Cut] {
+    for input in [Event::Text("x".to_owned()), Event::Text("é".to_owned())] {
         p.h.event(input.clone());
         p.h.run();
         assert_eq!(p.body(), BODY, "{input:?}");
