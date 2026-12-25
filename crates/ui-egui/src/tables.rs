@@ -4,13 +4,14 @@
 //! `table.*` commands only (rule 14).
 
 use egui::accesskit::Role;
-use egui::emath::TSTransform;
+use egui::emath::{GuiRounding, TSTransform};
 use egui::text_selection::CCursorRange;
 use egui::{Align, EventFilter, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2};
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 use crate::app::{NotecraftApp, tr};
-use crate::editor::{Block, BlockType, Placed, Pointer, Shown, block_widget, layout, next_row, styled, text_width};
+use crate::editor::{Block, BlockType, Look, Placed, Pointer, block_widget, cell_size, layout, next_row, styled, text_width};
 use crate::links::LinkAct;
 
 /// The cells of a table block as the window holds them.
@@ -63,7 +64,7 @@ impl Cells {
 /// Gives each table block the text of its cell: the selection's, else the one it had.
 pub(crate) fn follow_cells(blocks: &mut [Block], selection: Option<(String, (usize, usize))>) {
     for block in blocks {
-        let Some(cells) = &mut block.table else { continue };
+        let Some(cells) = block.table.as_mut().map(Arc::make_mut) else { continue };
         if let Some((_, at)) = selection.as_ref().filter(|(id, _)| *id == block.id) {
             cells.at = *at;
         }
@@ -75,6 +76,9 @@ pub(crate) fn follow_cells(blocks: &mut [Block], selection: Option<(String, (usi
 fn cell_widget(page: &str, n: usize, (row, column): (usize, usize)) -> Id {
     block_widget(page, n).with(("cell", row, column))
 }
+
+/// A table with more cells than this is drawn only where it is in sight.
+const DRAWN_WHOLE: usize = 400;
 
 /// The widest a cell's text gets before it wraps.
 pub(crate) fn cell_width(app: &NotecraftApp) -> f32 {
@@ -140,8 +144,8 @@ impl NotecraftApp {
 
     /// The caret goes to the end of cell `at`, or with `start` to its start.
     fn go_to_cell(&mut self, n: usize, at: (usize, usize), start: bool) -> bool {
-        let len = self.cells(n).and_then(|c| c.cell(at)).map_or(0, |t| t.chars().count());
-        let caret = if start { 0 } else { len };
+        let Some(view) = self.cells(n).and_then(|c| c.cell(at)).map(|t| self.view(&Block::cell("", t))) else { return false };
+        let caret = view.typing(if start { 0 } else { view.len() });
         self.select_cell(n, at, caret, caret)
     }
 
@@ -214,36 +218,35 @@ impl NotecraftApp {
         let editable = self.can_edit();
         let columns = cells.columns();
 
+        // A column on the left holds the block's handle.
+        let gutter = m.indent;
+        let indent = gutter + block.depth as f32 * m.indent;
+
         // The button that opens the table's menu.
         let (_, head) = ui.allocate_space(vec2(ui.available_width(), m.control_height));
-        let head = Rect::from_min_max(pos2((head.min.x + block.depth as f32 * m.indent).min(head.max.x), head.min.y), head.max);
+        let head = Rect::from_min_max(pos2((head.min.x + indent).min(head.max.x), head.min.y), head.max);
         let menu = self.header_button(ui, block_widget(page, n), head, tr("Table"), editable);
 
-        // Each cell laid out as a block of its own.
-        let as_block = |row: usize, column: usize| Block::cell(&block.id, cells.cell((row, column)).unwrap_or(""));
+        // Every cell is measured, for the widths of the columns.
         let mut widths = vec![m.indent * 3.0; columns];
         let mut heights = vec![m.row_height; cells.rows.len()];
-        let mut laid = Vec::with_capacity(cells.rows.len());
         for (r, height) in heights.iter_mut().enumerate() {
-            let mut line = Vec::with_capacity(columns);
             for (c, width) in widths.iter_mut().enumerate() {
-                let cell = as_block(r, c);
-                let galley = layout(self, ui, Some(&cell), cell_width(self));
-                *width = width.max(galley.size().x + 2.0 * m.gap);
-                *height = height.max(galley.size().y + m.gap);
-                line.push((cell, galley));
+                let size = cell_size(self, ui, &block.id, cells.cell((r, c)).unwrap_or(""));
+                *width = width.max(size.x + 2.0 * m.gap);
+                *height = height.max(size.y + m.gap);
             }
-            laid.push(line);
         }
+        // A large table is drawn where it is in sight, with the caret's cell.
+        let large = columns * cells.rows.len() > DRAWN_WHOLE;
         let size = vec2(widths.iter().sum(), heights.iter().sum());
 
-        let indent = block.depth as f32 * m.indent;
         let table_id = block_widget(page, n).with("table");
         let here = caret.filter(|c| c.0 == n).map(|_| cells.at);
         let linking = self.editor.link_of(&block.id);
         egui::ScrollArea::horizontal().id_salt(table_id).auto_shrink([false, true]).show(ui, |ui| {
             let (_, area) = ui.allocate_space(vec2(indent + size.x, size.y));
-            self.paint_frames(ui, area, Some(block));
+            self.paint_frames(ui, area.with_min_x(area.min.x + gutter), Some(block));
             // The table and each row are `Ui`s of their own, so that assistive technology finds the
             // cells in them: the focused cell's node is made as the widget is.
             let mut table = ui.new_child(UiBuilder::new().id_salt("table").max_rect(area));
@@ -254,8 +257,12 @@ impl NotecraftApp {
                 node.set_column_count(columns);
             });
             let mut top = area.min.y;
-            for (r, (line, height)) in laid.into_iter().zip(&heights).enumerate() {
+            for (r, height) in heights.iter().enumerate() {
                 let within = Rect::from_min_size(pos2(area.min.x, top), vec2(area.width(), *height));
+                top += height;
+                if large && r != cells.at.0 && !ui.is_rect_visible(within) {
+                    continue;
+                }
                 let mut row = table.new_child(UiBuilder::new().id_salt(("row", r)).max_rect(within));
                 let ui = &mut row;
                 ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
@@ -263,25 +270,35 @@ impl NotecraftApp {
                     node.set_row_index(r);
                 });
                 let mut left = area.min.x + indent;
-                for (c, ((cell, galley), width)) in line.into_iter().zip(&widths).enumerate() {
+                for (c, width) in widths.iter().enumerate() {
                     let at = (r, c);
-                    let rect = Rect::from_min_size(pos2(left, top), vec2(*width, *height));
+                    let rect = Rect::from_min_size(pos2(left, within.min.y), vec2(*width, *height));
                     left += width;
+                    if large && at != cells.at && !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    let cell = Block::cell(&block.id, cells.cell(at).unwrap_or(""));
+                    let view = self.view(&cell);
+                    let galley = layout(self, ui, Some(&cell), cell_width(self));
                     let free = width - 2.0 * m.gap - galley.size().x;
                     let shift = match cells.align.get(c) {
                         Some(Align::Center) => free / 2.0,
                         Some(Align::Max) => free,
                         _ => 0.0,
                     };
-                    let origin = rect.min + vec2(m.gap + shift.max(0.0), m.gap / 2.0);
+                    // On whole pixels, or the second painting of bold text would fall on the first.
+                    let origin = (rect.min + vec2(m.gap + shift.max(0.0), m.gap / 2.0)).round_to_pixels(ui.pixels_per_point());
                     let id = cell_widget(page, n, at);
                     let mut sense = if editable { Sense::CLICK | Sense::DRAG } else { Sense::hover() };
                     if roving == Some(n) && at == cells.at && !self.editor.left {
                         sense |= Sense::FOCUSABLE;
                     }
                     let resp = ui.interact(rect, id, sense);
-                    let column = cells.cell((0, c)).filter(|h| !h.is_empty()).map_or_else(|| (c + 1).to_string(), str::to_owned);
-                    describe_cell(ui, &resp, at, &cell.text, &column, editable);
+                    let column = cells
+                        .cell((0, c))
+                        .filter(|h| !h.is_empty())
+                        .map_or_else(|| (c + 1).to_string(), |h| self.view(&Block::cell(&block.id, h)).text().to_owned());
+                    describe_cell(ui, &resp, at, view.text(), &column, editable);
                     if focus == Some(n) && at == cells.at {
                         ui.memory_mut(|mem| mem.request_focus(id));
                     }
@@ -321,16 +338,22 @@ impl NotecraftApp {
                         let range = CCursorRange::two(stays, head);
                         let place = TSTransform::from_translation(origin.to_vec2());
                         egui::text_selection::accesskit_text::update_accesskit_for_text_widget(ui.ctx(), id, Some(range), place, &galley);
+                        if let Some(said) = self.format_said() {
+                            ui.ctx().accesskit_node_builder(id, |node| {
+                                let about = node.description().unwrap_or_default().to_owned();
+                                node.set_description(format!("{about} {said}"));
+                            });
+                        }
                     }
                     // The header is bold, as marked text is.
                     let bold = (r == 0 || cell.text.contains(['*', '_'])).then(|| {
-                        let mut job = styled(self, &cell, text_width(self, Some(&cell), cell_width(self)), r != 0);
+                        let mut job = styled(self, &cell, &view, text_width(self, Some(&cell), cell_width(self)), r != 0);
                         if r == 0 {
                             job.sections.iter_mut().for_each(|s| s.format.background = egui::Color32::TRANSPARENT);
                         }
                         ui.painter().layout_job(job)
                     });
-                    let moved = caret != self.editor.seen || here != self.editor.seen_cell;
+                    let moved = self.caret() != self.editor.seen || here != self.editor.seen_cell;
                     if cell.text.contains(['[', '<', ':']) {
                         let mut found = Vec::new();
                         self.link_widgets(ui, n, id, &cell.text, (&galley, origin, rect), &mut found);
@@ -338,8 +361,8 @@ impl NotecraftApp {
                             acts.append(&mut found);
                         }
                     }
-                    let shown = Shown { selection, focused, moved };
-                    self.paint_text(ui, Placed { rect, origin, galley }, shown);
+                    let look = Look { selection, focused, moved };
+                    self.paint_text(ui, Placed { rect, origin, galley }, look);
                     // The whole of the caret's cell, not only the caret.
                     if moved && focused && here == Some(at) {
                         ui.scroll_to_rect(rect, None);
@@ -348,7 +371,6 @@ impl NotecraftApp {
                         ui.painter().galley(origin + vec2(m.stroke_thin / 2.0, 0.0), bold, egui::Color32::TRANSPARENT);
                     }
                 }
-                top += height;
             }
         });
         menu

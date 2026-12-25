@@ -1,10 +1,11 @@
 //! An open workspace folder: create, open, confined file access and the item count.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use notecraft_md::frontmatter::Markers;
 use notecraft_model::Workspace as Model;
 
 use crate::count::{self, Counts};
@@ -246,6 +247,45 @@ impl Workspace {
             Ok(_) => Err(StoreError::Io { path: path.as_str().to_string(), message: "not a regular file".to_string() }),
             Err(e) if is_absent(&e) => Ok(None),
             Err(e) => Err(io_error(&full, &e)),
+        }
+    }
+
+    /// Whether a regular file holds Git conflict markers (file-format §11), read in pieces, so
+    /// that a file too big for [`Workspace::read`] is still told apart.
+    pub fn has_conflict_markers(&self, path: &RelPath) -> Result<bool, StoreError> {
+        let full = self.confined(path)?;
+        self.refuse_links(path)?;
+        match fs::metadata(&full) {
+            Ok(m) if m.is_file() => {}
+            Ok(_) => return Ok(false),
+            Err(e) if is_absent(&e) => return Ok(false),
+            Err(e) => return Err(io_error(&full, &e)),
+        }
+        let file = fs::File::open(&full).map_err(|e| io_error(&full, &e))?;
+        let mut reader = io::BufReader::new(file);
+        let mut markers = Markers::default();
+        // The start of the line being read, a byte order mark included: no more is needed.
+        let mut start = Vec::with_capacity(16);
+        let mut first = true;
+        loop {
+            let chunk = reader.fill_buf().map_err(|e| io_error(&full, &e))?;
+            let end = chunk.iter().position(|b| *b == b'\n');
+            let take = end.map_or(chunk.len(), |i| i + 1);
+            let room = 10usize.saturating_sub(start.len());
+            start.extend(chunk.iter().take(take.min(room)));
+            let done = take == 0;
+            reader.consume(take);
+            if end.is_some() || done {
+                let line = if first { start.strip_prefix("\u{FEFF}".as_bytes()).unwrap_or(&start) } else { &start };
+                if markers.line(line) {
+                    return Ok(true);
+                }
+                first = false;
+                start.clear();
+            }
+            if done {
+                return Ok(false);
+            }
         }
     }
 

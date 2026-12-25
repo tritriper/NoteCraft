@@ -21,6 +21,7 @@ mod links;
 mod metrics;
 mod palette;
 mod parity;
+mod reorder;
 mod shell;
 mod shortcut;
 mod slash;

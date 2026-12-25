@@ -21,7 +21,7 @@ pub(crate) struct Page {
     _scratch: Scratch,
     project: PathBuf,
     id: String,
-    file: PathBuf,
+    pub(crate) file: PathBuf,
     head: String,
     pub(crate) h: H,
 }
@@ -94,7 +94,7 @@ impl Page {
     }
 
     /// Types one character at a time, as a keyboard does.
-    fn type_keys(&mut self, text: &str) {
+    pub(crate) fn type_keys(&mut self, text: &str) {
         for c in text.chars() {
             self.type_text(&c.to_string());
         }
@@ -541,7 +541,8 @@ fn a_click_at_a_soft_wrap_puts_the_caret_on_the_clicked_row() {
     assert_eq!(p.mark(1), 0);
 }
 
-/// Rule 15: arrows with Mod say they are not available and move nothing.
+/// Rule 15: arrows with Mod say they are not available and move nothing. `Mod+Shift+Up/Down`
+/// move the block since US-L1-08 and are tested in `reorder`.
 #[test]
 fn mod_arrows_say_they_are_not_available_and_do_not_move() {
     let mut p = Page::new("modarrows", "one two\n\nthree\n");
@@ -550,6 +551,9 @@ fn mod_arrows_say_they_are_not_available_and_do_not_move() {
     p.key(Key::ArrowRight);
     for mods in [Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::SHIFT] {
         for key in [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown] {
+            if mods.shift && matches!(key, Key::ArrowUp | Key::ArrowDown) {
+                continue;
+            }
             // Something else in the status line first, so that the message is this key's.
             p.h.state_mut().run_command("workspace.info", &json!({})).unwrap();
             press(&mut p.h, mods, key);

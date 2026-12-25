@@ -226,3 +226,14 @@ fn hostile_paths_are_ignored() {
     let _ = ws.settle(1 << 60);
     let _ = ws.poll(0);
 }
+
+// US-L1-21: a file that is not opened because of its name is still noticed.
+#[test]
+fn a_file_with_a_name_that_is_not_opened_leads_to_a_rescan_that_names_it() {
+    let mut ws = Ws::new("odd-name");
+    ws.write("pages/CON.md", "x\n");
+    ws.event(&["pages/CON.md"]);
+    let params = ws.settle(100_000).expect("a rescan");
+    let found = ws.run("workspace.rescan", params);
+    assert_eq!(found["notices"][0]["code"], json!("file_skipped"), "{found}");
+}

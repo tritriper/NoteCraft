@@ -12,3 +12,5 @@ pub(crate) mod section;
 pub(crate) mod table;
 pub(crate) mod tree;
 pub(crate) mod workspace;
+
+pub(crate) use page::{PAGE_FILE_MAX, TITLE_MAX};

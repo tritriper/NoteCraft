@@ -9,7 +9,7 @@ use egui::{Id, Key, Modifiers, Ui};
 use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode};
 use serde_json::{Value, json};
 
-use crate::app::{Focus, NotecraftApp, View, tr};
+use crate::app::{Focus, NotecraftApp, PAGE_CUT, View, tr};
 use crate::commands::UI_SOURCE_MODE;
 
 const BOM: char = '\u{FEFF}';
@@ -30,6 +30,8 @@ pub(crate) struct Source {
     text: String,
     crlf: bool,
     bom: bool,
+    /// Only the first part of a page over the size limit: never saved.
+    cut: bool,
     /// The number of the load that brought this text in (`NotecraftApp::source_loads`).
     load: u64,
 }
@@ -41,7 +43,7 @@ impl Source {
         let without = raw.replace("\r\n", "");
         let crlf = raw.contains("\r\n") && !without.contains(['\r', '\n']);
         let text = if crlf { raw.replace("\r\n", "\n") } else { raw.to_owned() };
-        Source { page, rev, loaded: text.clone(), text, crlf, bom, load: 0 }
+        Source { page, rev, loaded: text.clone(), text, crlf, bom, cut: false, load: 0 }
     }
 
     /// The text as the file is to hold it.
@@ -97,6 +99,7 @@ impl NotecraftApp {
         let mut src = Source::new(page.to_owned(), text, rev.to_owned());
         self.source_loads += 1;
         src.load = self.source_loads;
+        src.cut = found.get("truncated") == Some(&json!(true));
         Ok(src)
     }
 
@@ -200,7 +203,8 @@ impl NotecraftApp {
     pub(crate) fn source_ui(&mut self, ui: &mut Ui) {
         let Some(mut src) = self.source.take() else { return };
         let m = self.metrics;
-        let read_only = self.workspace.as_ref().is_some_and(|w| w.read_only);
+        let fixed_workspace = self.workspace.as_ref().is_some_and(|w| w.read_only);
+        let read_only = fixed_workspace || src.cut;
         let title = self.page.as_ref().filter(|p| p.id == src.page).map(|p| p.title.clone()).unwrap_or_default();
         let save_key = ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::S));
         ui.heading(&title);
@@ -214,8 +218,11 @@ impl NotecraftApp {
             discard = ui.add_enabled(src.dirty(), egui::Button::new(tr("Discard changes"))).clicked();
         });
         ui.label(tr("Markdown source"));
-        if read_only {
+        if fixed_workspace {
             ui.label(tr("The workspace is read-only."));
+        }
+        if src.cut {
+            ui.label(tr(PAGE_CUT));
         }
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             forget_older_text(ui.ctx(), src.load);

@@ -117,6 +117,22 @@ fn shape(lines: &[Line<'_>]) -> Shape {
     }
 }
 
+/// Whether the lines of an unclosed block read like a mapping in the bytes before `limit`
+/// (file-format §4.0). The line that runs past it may be cut anywhere by whoever read only the
+/// start of the file, so its looks count only when the lines before it say nothing.
+fn reads_as_mapping(lines: &[Line<'_>], starts: &[usize], limit: usize) -> bool {
+    let whole = lines.iter().zip(starts).take_while(|(l, at)| *at + l.text.len() + l.eol.len() <= limit).count();
+    let (before, rest) = lines.split_at(whole);
+    let says_something = |l: &Line<'_>| {
+        let body = l.text.trim();
+        !body.is_empty() && !body.starts_with('#')
+    };
+    if before.iter().any(says_something) {
+        return shape(before) == Shape::Mapping;
+    }
+    rest.first().is_none_or(|l| !says_something(l) || key_of(l.text).is_some())
+}
+
 fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
     let bom = if text.starts_with('\u{FEFF}') { '\u{FEFF}'.len_utf8() } else { 0 };
     let rest = text.get(bom..).unwrap_or("");
@@ -133,7 +149,8 @@ fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
         let Some(tail) = tail.filter(|_| at - bom <= MAX_BYTES) else {
             // No closing line in the first 64 KiB: not front matter, unless those 64 KiB read
             // like a mapping, which makes it an oversized one.
-            let oversized = tail_is_beyond(text, at, bom) && shape(&lines) == Shape::Mapping;
+            // Also when nothing follows: what was read may be only the start of the file.
+            let oversized = at - bom > MAX_BYTES && reads_as_mapping(&lines, &starts, bom + MAX_BYTES);
             return Err(if oversized { FrontMatterError::TooLarge } else { FrontMatterError::Missing });
         };
         let (line, line_eol) = split_line(tail);
@@ -148,11 +165,6 @@ fn parse(text: &str) -> Result<Parsed<'_>, FrontMatterError> {
         lines.push(Line { text: line, eol: line_eol });
         at += line.len() + line_eol.len();
     }
-}
-
-/// Whether the scan stopped because it passed 64 KiB, not because the text ended.
-fn tail_is_beyond(text: &str, at: usize, bom: usize) -> bool {
-    at - bom > MAX_BYTES && text.get(at..).is_some_and(|t| !t.is_empty())
 }
 
 /// The line of `text` (1-based) to point at when its front matter cannot be used: the first line
@@ -502,17 +514,30 @@ pub fn read_meta(text: &str) -> Result<Meta, FrontMatterError> {
 /// Whether the file holds Git conflict markers: lines starting `<<<<<<<`, `=======` and
 /// `>>>>>>>`, in that order, wherever they are (file-format §11).
 pub fn has_conflict_markers(text: &str) -> bool {
-    let (mut open, mut split) = (false, false);
-    for line in text.strip_prefix('\u{FEFF}').unwrap_or(text).lines() {
-        if line.starts_with("<<<<<<<") {
-            open = true;
-        } else if open && line.starts_with("=======") {
-            split = true;
-        } else if split && line.starts_with(">>>>>>>") {
+    let mut markers = Markers::default();
+    text.strip_prefix('\u{FEFF}').unwrap_or(text).lines().any(|line| markers.line(line.as_bytes()))
+}
+
+/// [`has_conflict_markers`] line by line, for a file too big to hold.
+#[derive(Debug, Default)]
+pub struct Markers {
+    open: bool,
+    split: bool,
+}
+
+impl Markers {
+    /// The next line, of which the first seven bytes are enough; `true` once the file has shown
+    /// all three markers.
+    pub fn line(&mut self, line: &[u8]) -> bool {
+        if line.starts_with(b"<<<<<<<") {
+            self.open = true;
+        } else if self.open && line.starts_with(b"=======") {
+            self.split = true;
+        } else if self.split && line.starts_with(b">>>>>>>") {
             return true;
         }
+        false
     }
-    false
 }
 
 /// The two versions a text with conflict markers holds: this copy's and the incoming one, each
@@ -658,6 +683,10 @@ pub fn set_key(text: &str, key: &str, value: Option<&str>) -> Result<String, Set
         return Err(FrontMatterError::TooLarge);
     }
     parse(&out)?;
+    // A key added to a block that holds the most keys would make it one that cannot be read.
+    if value.is_some() {
+        read_entries(&out)?;
+    }
     Ok(out)
 }
 

@@ -113,7 +113,7 @@ fn cells_have_marks_and_are_heard_with_their_column_and_row() {
     press(&mut p.h, MOD, Key::A);
     press(&mut p.h, MOD, Key::B);
     assert!(p.body().contains("| **one** |"), "{:?}", p.body());
-    assert_eq!(values(&p)[2], "**one**");
+    assert_eq!(values(&p)[2], "one", "the signs are not shown");
 }
 
 #[test]
@@ -202,4 +202,63 @@ fn every_cell_the_focused_one_too_is_in_a_row_of_its_table() {
             assert_eq!(row.parent().map(|t| t.role()), Some(Role::Table));
         }
     }
+}
+
+#[test]
+fn a_cell_shows_no_sign_and_what_is_typed_in_it_is_what_is_shown() {
+    let mut p = Page::new("cell-signs", "| **S** | [L](https://example.org) |\n| --- | --- |\n| a **b** | `c` |\n");
+    assert_eq!(values(&p), ["S", "L", "a b", "c"]);
+    let names: Vec<String> = cells(&p).into_iter().map(|c| c.0).collect();
+    assert!(names[2].contains("column S,"), "{names:?}");
+    click_cell(&mut p, 2);
+    press(&mut p.h, MOD, Key::Home);
+    p.key(Key::ArrowRight);
+    p.key(Key::ArrowRight);
+    p.key(Key::ArrowRight);
+    p.key(Key::Backspace);
+    assert_eq!(values(&p)[2], "a ");
+    assert!(!p.body().contains("a **"), "{}", p.body());
+    // Closed signs apply; a pipe, a dash and a lone star are what they look like.
+    for text in ["- 1 | 2 * 3 * 4", "# x", "a\\b", "**w**"] {
+        press(&mut p.h, MOD, Key::A);
+        p.key(Key::Backspace);
+        typed(&mut p, text);
+        assert_eq!(values(&p)[2], text.trim_matches('*'), "{:?}", p.body());
+        assert_eq!(values(&p).len(), 4, "the table stays one: {:?}", p.body());
+    }
+    assert!(p.body().ends_with("| **w** | `c` |\n"), "{:?}", p.body());
+    p.undo();
+    assert_eq!(values(&p)[2], "**w**", "one undo gives the typed signs back");
+}
+
+#[test]
+fn a_table_moves_by_keyboard_and_has_a_handle_and_the_marks_in_its_menu() {
+    let mut p = Page::new("table-move", &format!("above\n\n{TABLE}"));
+    click_cell(&mut p, 2);
+    assert!(p.h.query_by_label("Move block: Table").is_some());
+    press(&mut p.h, MOD | Modifiers::SHIFT, Key::ArrowUp);
+    assert_eq!(p.body(), format!("{TABLE}\nabove\n"));
+    assert_eq!(focused(&p), Some(2), "the caret stays in its cell");
+    press(&mut p.h, MOD, Key::A);
+    press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
+    p.h.get_by_label("Bold").click();
+    p.h.run();
+    assert!(p.body().contains("| **one** |"), "{}", p.body());
+}
+
+#[test]
+fn a_large_table_draws_the_cells_in_sight_and_the_keys_reach_the_others() {
+    let mut body = format!("|{}\n|{}\n", " h |".repeat(10), " --- |".repeat(10));
+    for r in 1..90 {
+        body.push_str(&format!("| r{r} |{}\n", " x |".repeat(9)));
+    }
+    let mut p = Page::new("table-large", &body);
+    let drawn = cells(&p).len();
+    assert!(drawn > 50 && drawn < 900, "{drawn}");
+    click_cell(&mut p, 0);
+    for _ in 1..90 {
+        p.key(Key::ArrowDown);
+    }
+    let at = cells(&p).into_iter().find(|c| c.2).expect("a focused cell");
+    assert_eq!(at.1, "r89");
 }

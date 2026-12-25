@@ -11,7 +11,7 @@ use egui::accesskit::Role;
 use egui::text::CCursor;
 use egui::{Galley, Id, Key, Modifiers, OpenUrl, Pos2, Rect, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 use notecraft_engine::{Actor, Address, IndexStatus, LinkTarget, address};
-use notecraft_md::{autolinks_in, in_code, inline_links, runs_in};
+use notecraft_md::{Shown, Side, autolinks_in, in_code, inline_links, runs_in};
 use serde_json::{Value, json};
 
 use crate::app::{Body, NotecraftApp, View, tr};
@@ -48,19 +48,22 @@ impl LinkView {
     }
 }
 
-/// A link of a block's text: its words, as characters of the text, and where it goes.
+/// A link of a block's text: its words and where it goes.
 #[derive(Debug, Clone)]
 pub(crate) struct Span {
+    /// Its words, in characters of the text with its signs.
     words: Range<usize>,
-    /// The whole link, in characters.
+    /// The same, in characters of the text as it is shown.
+    pub(crate) seen: Range<usize>,
+    /// The whole link, in characters of the text with its signs.
     pub(crate) whole: Range<usize>,
-    /// The words as they are written.
+    /// The words as they are shown.
     said: String,
     pub(crate) dest: String,
 }
 
 /// The links of a block's text, in order, read in one pass however many there are.
-pub(crate) fn spans(text: &str, defs: &str) -> Vec<Span> {
+pub(crate) fn spans(text: &str, defs: &str, shown: &Shown) -> Vec<Span> {
     if !text.contains([']', '<']) {
         return Vec::new();
     }
@@ -92,22 +95,11 @@ pub(crate) fn spans(text: &str, defs: &str) -> Vec<Span> {
         let from = chars_to(found.start);
         let to = chars_to(found.end);
         let end = chars_to(whole.end);
-        let said = text.get(found).unwrap_or("").to_owned();
-        out.push(Span { words: from..to, whole: start..end, said, dest });
+        let seen = shown.to_shown(from)..shown.end_to_shown(to);
+        let said = shown.text().chars().skip(seen.start).take(seen.len()).collect();
+        out.push(Span { words: from..to, seen, whole: start..end, said, dest });
     }
     out
-}
-
-impl Span {
-    /// Whether character `at` is one of its words.
-    pub(crate) fn holds(&self, at: usize) -> bool {
-        self.words.contains(&at)
-    }
-
-    /// Where its words end.
-    pub(crate) fn words_end(&self) -> usize {
-        self.words.end
-    }
 }
 
 /// Where the words of each of `spans` are drawn, one rectangle per row, in one pass over the text.
@@ -117,10 +109,10 @@ fn rects(galley: &Galley, spans: &[Span]) -> Vec<Vec<Rect>> {
     for row in &galley.rows {
         let mut found: Option<(usize, Rect)> = None;
         for glyph in &row.glyphs {
-            while spans.get(next).is_some_and(|s| s.words.end <= at) {
+            while spans.get(next).is_some_and(|s| s.seen.end <= at) {
                 next += 1;
             }
-            if spans.get(next).is_some_and(|s| s.words.contains(&at)) {
+            if spans.get(next).is_some_and(|s| s.seen.contains(&at)) {
                 let rect = glyph.logical_rect().translate(row.pos.to_vec2());
                 found = match found {
                     Some((k, r)) if k == next => Some((k, r.union(rect))),
@@ -315,7 +307,7 @@ impl NotecraftApp {
         }
         let id = page.id.clone();
         let mut dests: Vec<String> = Vec::new();
-        if let Body::Blocks(blocks) = &page.body {
+        if let Body::Blocks(blocks) | Body::Cut(blocks) = &page.body {
             for b in blocks.iter().filter(|b| !matches!(b.kind, BlockType::Raw | BlockType::Code)) {
                 dests.extend(self.spans_of(&b.text).iter().map(|s| s.dest.clone()));
             }
@@ -595,7 +587,7 @@ impl NotecraftApp {
             menu.new = false;
             ui.ctx().request_repaint();
         }
-        let span = Span { words: menu.at..menu.at, whole: menu.at..menu.at, said: String::new(), dest: menu.dest.clone() };
+        let span = Span { words: menu.at..menu.at, seen: 0..0, whole: menu.at..menu.at, said: String::new(), dest: menu.dest.clone() };
         if open {
             self.follow(ui.ctx(), n, &span);
         } else if edit {
@@ -626,26 +618,31 @@ impl NotecraftApp {
     /// Opens the picker when what was just typed asks for it: `@` at the start of a word, or `[[`
     /// (SPEC §5.1.5).
     pub(crate) fn picker_trigger(&mut self, typed: &str) {
-        let Some((n, from, to)) = self.caret().filter(|c| c.1 == c.2) else { return };
-        let Some(text) = self.block_text(n) else { return };
-        let before: Vec<char> = text.chars().take(from).collect();
+        let Some((n, from, to)) = self.seen_caret().filter(|c| c.1 == c.2) else { return };
+        let Some((view, text)) = self.view_at(n).zip(self.block_text(n)) else { return };
+        let before: Vec<char> = view.text().chars().take(from).collect();
         let mut back = before.iter().rev();
         let len = match (typed.chars().last(), back.next(), back.next()) {
             (Some('@'), Some('@'), b) if b.is_none_or(|c| c.is_whitespace() || *c == '(') => 1,
             (Some('['), Some('['), Some('[')) => 2,
             _ => return,
         };
-        // Judged on the text without what was typed, which may itself have broken a link.
         let at = from - len;
-        let without: String = text.chars().take(at).chain(text.chars().skip(to)).collect();
-        let inside = self.spans_of(&without).iter().any(|s| s.whole.start < at && at < s.whole.end);
-        if inside || in_code(&text, at, to) {
+        if self.holds_no_menu(&text, view.start_of(at), view.to_source(to, Side::Before)) {
             return;
         }
         self.open_mention_picker(n, at, len, text);
     }
 
-    /// The page picker whose page takes the place of the `len` characters from `at` of block `n`.
+    /// Whether the source characters `[from, to)` of `text`, typed to open a menu, stand in code or
+    /// in a link. A link is judged on the text without them: they may have broken it.
+    pub(crate) fn holds_no_menu(&self, text: &str, from: usize, to: usize) -> bool {
+        let without: String = text.chars().take(from).chain(text.chars().skip(to)).collect();
+        self.spans_of(&without).iter().any(|s| s.whole.start < from && from < s.whole.end) || in_code(text, from, to)
+    }
+
+    /// The page picker whose page takes the place of the `len` shown characters from `at` of block
+    /// `n`.
     pub(crate) fn open_mention_picker(&mut self, n: usize, at: usize, len: usize, text: String) {
         if self.registry.get("text.setLink").is_none() {
             return;
@@ -735,14 +732,16 @@ impl NotecraftApp {
         ui.ctx().request_repaint();
     }
 
-    /// Puts a mention of `page` where the `len` characters from `at` of `was` opened the picker,
+    /// Puts a mention of `page` where the `len` shown characters from `at` of `was` opened the picker,
     /// as one undo step. Those characters and nothing else are replaced, or nothing is.
     fn mention(&mut self, n: usize, at: usize, len: usize, was: &str, page: &str) {
         let Some((open, block)) = self.page.as_ref().map(|p| p.id.clone()).zip(self.block_id(n)) else { return };
+        let Some(view) = self.view_at(n) else { return };
+        let (from, to) = (view.start_of(at), view.to_source(at + len, Side::Before));
         // The link goes in before what was typed, which is then taken out: taking it out first
         // could leave a space at the end of the block, which the file would keep as a reference.
         let mut commands = vec![
-            ("select.set".to_owned(), json!({ "page": open, "block": block, "from": at, "to": at })),
+            ("select.set".to_owned(), json!({ "page": open, "block": block, "from": from, "to": from })),
             ("text.setLink".to_owned(), json!({ "page": page })),
         ];
         commands.extend((0..len).map(|_| ("text.delete".to_owned(), json!({ "direction": "forward", "unit": "char" }))));
@@ -751,7 +750,7 @@ impl NotecraftApp {
         match done {
             Ok(_) => {
                 self.status.clear();
-                if !self.block_text(n).is_some_and(|now| self.only_a_link_replaced(was, &now, at, len)) {
+                if !self.block_text(n).is_some_and(|now| self.only_a_link_replaced(was, &now, from, to)) {
                     // Taken back, not undone: redo must not bring back what was refused.
                     let taken = self.session.take_back(&Actor::app());
                     self.reload_page();
@@ -766,10 +765,10 @@ impl NotecraftApp {
         self.refresh_source();
     }
 
-    /// Whether `now` is `was` with one link in place of its `len` characters from `at`.
-    fn only_a_link_replaced(&self, was: &str, now: &str, at: usize, len: usize) -> bool {
-        let before: String = was.chars().take(at).collect();
-        let after: String = was.chars().skip(at + len).collect();
+    /// Whether `now` is `was` with one link in place of its characters `[from, to)`.
+    fn only_a_link_replaced(&self, was: &str, now: &str, from: usize, to: usize) -> bool {
+        let before: String = was.chars().take(from).collect();
+        let after: String = was.chars().skip(to).collect();
         let Some(middle) = now.strip_prefix(&before).and_then(|rest| rest.strip_suffix(&after)) else { return false };
         matches!(self.spans_of(middle).as_ref(), [link] if link.whole == (0..middle.chars().count()))
     }

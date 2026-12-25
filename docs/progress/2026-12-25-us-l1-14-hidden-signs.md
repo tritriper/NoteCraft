@@ -1,0 +1,3 @@
+# 2026-12-25 — US-L1-14: the editor never shows Markdown signs
+
+Every block shows its text without the signs that write its format; source mode shows them. The caret, the selection, clicks, links and assistive technology count in the characters shown (`notecraft_md::Shown`); commands and the file keep the text with its signs. `**word**`, `*word*`, `~~word~~`, `` `word` `` and `[text](address)` typed apply their format as an undo step of their own (`text.insert` with `typed`), any other sign typed stays a character, and the last letter of a format takes its signs with it. The format at the caret is in the status line, in the block's description and in the block's menu, which every block of text now has.

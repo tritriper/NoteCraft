@@ -11,7 +11,7 @@ use notecraft_md::{Heading, headings, marks};
 use serde_json::{Map, Value, json};
 
 use super::block::{final_text, open_param};
-use super::page::{invalid, rev_of};
+use super::page::{PAGE_FILE_MAX, PAGE_MAX, invalid, rev_of};
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::registry::{CommandSpec, Handler};
@@ -20,7 +20,6 @@ use crate::session::Session;
 
 /// A page after the replacement, in bytes (the page file limit, file-format §10), front matter
 /// included.
-const PAGE_MAX: usize = 10 << 20;
 /// Most candidates an ambiguous heading lists.
 const CANDIDATES_MAX: usize = 50;
 /// A heading text parameter, in characters.
@@ -221,10 +220,11 @@ fn splice(text: &str, list: &[Section], i: usize, markdown: &str) -> Result<(Str
         out.push_str(extra);
         let shift = out.len();
         out.push_str(text.get(range.end..).unwrap_or(""));
-        if out.len() > PAGE_MAX {
+        if out.len() > PAGE_FILE_MAX {
             return Err(invalid("markdown", "the page would be larger than 10 MiB")
+                .with_detail("reason", "pageTooLarge")
                 .with_detail("param", "markdown")
-                .with_detail("limit", PAGE_MAX as u64));
+                .with_detail("limit", PAGE_FILE_MAX as u64));
         }
         if keeps(&marks(&out), &old, own, whole.then_some(at), s.limit, shift + (s.limit - range.end.min(s.limit))) {
             return Ok((out, range));

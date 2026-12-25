@@ -8,6 +8,9 @@ use crate::blocks::Selection;
 
 /// The most steps kept; the oldest are dropped first.
 pub const UNDO_LIMIT: usize = 1000;
+/// The most bytes of file contents the history holds (SPEC 5.0.2); the newest step is kept
+/// whatever its size.
+pub(crate) const UNDO_BYTES_MAX: usize = 256 << 20;
 
 /// One file changed by a step: its bytes before and after (`None` = absent).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,13 @@ pub(crate) struct Step {
     pub copies: Vec<String>,
 }
 
+impl Step {
+    fn bytes(&self) -> usize {
+        let len = |b: &Option<Vec<u8>>| b.as_ref().map_or(0, Vec::len);
+        self.changes.iter().fold(0, |n, c| n.saturating_add(c.path.len()).saturating_add(len(&c.before)).saturating_add(len(&c.after)))
+    }
+}
+
 /// What `Session::history` shows of an undo step: its command and who made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
@@ -41,6 +51,9 @@ pub struct HistoryEntry {
 pub(crate) struct History {
     pub undo: VecDeque<Step>,
     pub redo: VecDeque<Step>,
+    /// Steps were dropped to stay within the bounds; `told` once it was said.
+    trimmed: bool,
+    told: bool,
 }
 
 fn bounded_push(stack: &mut VecDeque<Step>, step: Step) {
@@ -57,7 +70,25 @@ impl History {
             return;
         }
         self.redo.clear();
-        bounded_push(&mut self.undo, step);
+        self.undo.push_back(step);
+        self.trim();
+    }
+
+    /// Drops the oldest undo steps until the history is within its bounds.
+    fn trim(&mut self) {
+        let mut bytes = self.undo.iter().fold(0usize, |n, s| n.saturating_add(s.bytes()));
+        while self.undo.len() > UNDO_LIMIT || (self.undo.len() > 1 && bytes > UNDO_BYTES_MAX) {
+            let Some(old) = self.undo.pop_front() else { break };
+            bytes = bytes.saturating_sub(old.bytes());
+            self.trimmed = true;
+        }
+    }
+
+    /// Whether to say now that old steps were dropped: true once, the first time.
+    pub fn take_trim_notice(&mut self) -> bool {
+        let now = self.trimmed && !self.told;
+        self.told |= now;
+        now
     }
 
     /// Joins `step` to the newest undo step: the files keep the older step's bytes before and take
@@ -76,6 +107,7 @@ impl History {
                 None => last.changes.push(c),
             }
         }
+        self.trim();
     }
 
     /// Drops the steps that touch one of `paths`, and those that share a file with a dropped
@@ -149,5 +181,27 @@ mod tests {
         }
         assert_eq!(h.undo.len(), UNDO_LIMIT);
         assert_eq!(h.undo.front().and_then(|s| s.changes.first()).map(|c| c.path.as_str()), Some("3"));
+    }
+
+    /// A step holding `n` bytes, its one-byte path included.
+    fn sized(n: usize) -> Step {
+        let mut s = step(0);
+        if let Some(c) = s.changes.first_mut() {
+            // Zeroed memory that is never touched costs no real memory.
+            c.after = Some(vec![0; n - 1]);
+        }
+        s
+    }
+
+    #[test]
+    fn bounded_to_256_mib_and_the_last_step_is_always_kept() {
+        let mut h = History::default();
+        h.push(sized(UNDO_BYTES_MAX / 2));
+        h.push(sized(UNDO_BYTES_MAX / 2));
+        assert_eq!((h.undo.len(), h.take_trim_notice()), (2, false));
+        h.push(sized(2));
+        assert_eq!((h.undo.len(), h.take_trim_notice(), h.take_trim_notice()), (2, true, false));
+        h.push(sized(UNDO_BYTES_MAX + 1));
+        assert_eq!(h.undo.len(), 1);
     }
 }

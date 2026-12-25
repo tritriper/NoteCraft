@@ -4,7 +4,9 @@
 //! that changed change. Whatever the model cannot hold exactly is not read (it stays a raw block).
 
 use notecraft_model::emoji::is_single_emoji;
+use std::collections::{HashMap, VecDeque};
 
+use crate::text::has_long_line;
 use crate::{BlockKind, Document, TextError};
 
 /// The five callout kinds.
@@ -113,6 +115,11 @@ fn splice<'a>(outer: &[&'a str], old: &[&str], new: &[&str], eol: &'a str, prefi
     let same_count = old.len() == new.len();
     let kept = |i: usize| outer.get(i).map(|l| split_end(l)).map(|(t, e)| (t.to_string(), e));
     let mut out = Vec::with_capacity(new.len());
+    // A line that only changed place keeps what stood before its text there.
+    let mut elsewhere: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (j, text) in old.iter().enumerate().take(old.len() - tail).skip(head).filter(|l| !l.1.is_empty()) {
+        elsewhere.entry(text).or_default().push_back(j);
+    }
     for (i, text) in new.iter().enumerate() {
         let from = if i < head {
             Some(i)
@@ -123,6 +130,11 @@ fn splice<'a>(outer: &[&'a str], old: &[&str], new: &[&str], eol: &'a str, prefi
         };
         if let Some(line) = from.and_then(kept) {
             out.push(line);
+            continue;
+        }
+        if let Some((line, _)) = elsewhere.get_mut(text).and_then(VecDeque::pop_front).and_then(kept) {
+            let end = if same_count { outer.get(i).map_or(eol, |l| split_end(l).1) } else { eol };
+            out.push((line, end));
             continue;
         }
         let indented = text.starts_with([' ', '\t']);
@@ -401,7 +413,7 @@ fn write_toggle(title: &str, inner: &str, old: Option<&str>) -> String {
 /// hold it: lazy continuation lines, a tab after a quote mark, a lone CR, a `<details>` with other
 /// attributes or with anything on the summary's line.
 pub fn read_container(src: &str) -> Option<Container> {
-    if lone_cr(src) {
+    if lone_cr(src) || has_long_line(src) {
         return None;
     }
     if src.starts_with('<') { read_toggle(src) } else { read_quote(src) }
@@ -412,6 +424,9 @@ pub fn read_container(src: &str) -> Option<Container> {
 pub fn write_container(wrap: &Wrap, inner: &str, old: Option<&str>) -> Result<String, TextError> {
     if lone_cr(inner) {
         return Err(TextError::Unrepresentable);
+    }
+    if has_long_line(inner) {
+        return Err(TextError::LineTooLong);
     }
     let out = match wrap {
         Wrap::Toggle { title } => {
@@ -461,7 +476,7 @@ fn unindent(line: &str, n: usize) -> &str {
 /// The code block that `src` is: fenced with its closing fence, or indented by four spaces. `None`
 /// for a fence left open, tab indentation or a lone CR.
 pub fn read_code(src: &str) -> Option<Code> {
-    if lone_cr(src) {
+    if lone_cr(src) || has_long_line(src) {
         return None;
     }
     let texts: Vec<&str> = lines(src).iter().map(|l| split_end(l).0).collect();
@@ -490,6 +505,9 @@ pub fn write_code(code: &Code, old: Option<&str>) -> Result<String, TextError> {
     let Code { language, code } = code;
     if code.contains('\r') || language.contains(|c: char| c.is_control()) || language.trim() != language {
         return Err(TextError::Unrepresentable);
+    }
+    if has_long_line(code) {
+        return Err(TextError::LineTooLong);
     }
     let was = old.and_then(|o| {
         let all = lines(o);

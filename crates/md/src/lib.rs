@@ -22,8 +22,9 @@ mod text;
 pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
 pub use headings::{Heading, Stretch, code_and_headings, headings, marks};
 pub use inline::{
-    Changed, Definitions, Link, Marks, Piece, Run, Unrepresentable, autolinks_in, block_holds, in_code, link_at, link_at_in,
-    links_in as inline_links, pieces, reference_definitions, runs, runs_in, set_link, set_link_in, toggle_mark, toggle_mark_in, write,
+    Changed, Definitions, INLINE_MAX, Link, Marks, Piece, Run, Shown, ShownRun, Side, Typed, Unrepresentable, autolinks_in, block_holds, close_signs,
+    cuts_a_pair, erase, excerpt, in_code, join, link_at, link_at_in, links_in as inline_links, pieces, reference_definitions, runs, runs_in,
+    set_link, set_link_in, shown, split, toggle_mark, toggle_mark_in, type_text, write,
 };
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};
@@ -33,6 +34,10 @@ pub use text::{TextBlock, TextError, TextKind, render_text};
 use std::ops::Range;
 
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
+
+/// The longest line that is read as text (file-format §10): a block with a longer one is kept as
+/// raw text.
+pub const MAX_LINE_BYTES: usize = 1 << 20;
 
 /// What a top-level block is, in the terms of file-format.md §4.5. Anything NoteCraft does not
 /// map is `Other` and stays verbatim (a raw block).

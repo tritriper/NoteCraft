@@ -232,8 +232,8 @@ fn at_and_two_brackets_open_the_picker_and_escape_leaves_what_was_typed() {
         }
         key(&mut h, Key::Escape);
         type_text(&mut h, "x");
-        let want = format!("see [Harbour]({})! {trigger}x", b.dest);
-        assert_eq!(texts(&h), [want], "{trigger}");
+        assert_eq!(texts(&h), [format!("see Harbour! {trigger}x")], "{trigger}");
+        assert_eq!(a.body(), format!("see [Harbour]({})! {trigger}x\n", b.dest));
     }
 }
 
@@ -282,7 +282,7 @@ fn hostile_links_on_a_page_are_drawn_and_followed_without_failing() {
 
 #[test]
 fn no_picker_opens_inside_a_link_or_inline_code_and_the_link_stays() {
-    for (body, rights) in [("[meet here](https://example.org)\n", 6), ("`a b` end\n", 3)] {
+    for (body, rights) in [("[meet here](https://example.org)\n", 5), ("`a b` end\n", 2)] {
         for trigger in ["@", "[["] {
             let mut ws = Ws::new(&format!("inside-{rights}-{}", trigger.len()));
             ws.page("Harbour", "about\n");
@@ -298,7 +298,8 @@ fn no_picker_opens_inside_a_link_or_inline_code_and_the_link_stays() {
             }
             assert!(h.query_by_role(Role::TextInput).is_none(), "{body} {trigger}");
             let mut want = body.to_owned();
-            want.insert_str(rights, trigger);
+            // Brackets in the words of a link are escaped, or they would read as its own.
+            want.insert_str(rights + 1, if body.starts_with('[') && trigger == "[[" { "\\[\\[" } else { trigger });
             assert_eq!(a.body(), want, "nothing but the typed characters changed");
         }
     }
