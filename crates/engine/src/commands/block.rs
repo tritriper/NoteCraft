@@ -1237,7 +1237,7 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let given = p.contains_key("row") || p.contains_key("column");
     if let Content::Table(table) = &node.content {
         if !(p.contains_key("row") && p.contains_key("column")) {
-            return Err(invalid("row", "in a table, give the row and the column of a cell").with_detail("reason", "no_cell"));
+            return Err(invalid("row", "in a table, give the row and the column of a cell").with_detail("reason", "noCell"));
         }
         let (row, column) = (offset(p, "row")?, offset(p, "column")?);
         if table.cell(row, column).is_none() {
@@ -1246,7 +1246,7 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         }
         node.cell = Some((row, column));
     } else if given {
-        return Err(invalid("row", "only a table has rows and columns").with_detail("reason", "not_a_table"));
+        return Err(invalid("row", "only a table has rows and columns").with_detail("reason", "notATable"));
     }
     // A block without text is chosen as a whole, by a caret at 0: the text commands find no caret
     // there, and `block.*` commands act on it by its id.

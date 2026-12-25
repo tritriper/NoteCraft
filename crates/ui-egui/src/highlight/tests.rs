@@ -184,7 +184,7 @@ macro_rules! sweeps {
 sweeps! {
     a_mebibyte_of_rust: "rust", ["//", "/*", "\"", "'", "'\\", "r#", "r\"", "br#\"", "1.", "0x"];
     a_mebibyte_of_python: "python", ["#", "\"\"\"", "'''", "\"", "'", "rb", "rb'", "1."];
-    a_mebibyte_of_javascript: "js", ["//", "/*", "\"", "'", "`", "/", "= /[", "(/[", "return /[", "</", "/>", "\\/*", "$", "1."];
+    a_mebibyte_of_javascript: "js", ["//", "/*", "\"", "'", "`", "/", "= /[", "(/[", "return /[", "</", "/>", "\\/*", "$", "1.", "a/*", "(/>"];
     a_mebibyte_of_typescript: "ts", ["//", "/*", "\"", "'", "`", "(/[", "typeof /", "</a>", "$"];
     a_mebibyte_of_json: "json", ["\"", "\"a\"", "1e+", "{[", "true "];
     a_mebibyte_of_yaml: "yaml", ["- ", "- - ", "-\n", "\n- ", "k: ", ": ", "\"", "'", "\n'", "\"a\": ", "#", " #", "[", "{", ", ", "&a ", "!t "];
@@ -284,7 +284,7 @@ fn too_many_pieces_are_drawn_plain_and_a_galley_is_built_once() {
     let (plain, other) = (galleys.first().unwrap(), galleys.last().unwrap());
     let mut builds = 0;
     let mut draw = |plain: &Arc<Galley>, ink| {
-        cache.drawn(Language::Rust, plain, [ink; 7], |_| {
+        cache.drawn(Language::Rust, plain, [ink; 7], 0..1, |_| {
             builds += 1;
             Arc::clone(plain)
         });
@@ -330,4 +330,13 @@ fn every_kind_has_the_contrast_of_text_on_the_background_of_code_in_every_appear
             }
         }
     }
+}
+
+#[test]
+fn a_regular_expression_can_start_with_a_closing_angle_and_a_path_opens_no_comment() {
+    has("js", "s.replace(/>/g, '&gt;').replace(/</g, `</b>`);", Kind::Text, &["/>/g", "'&gt;'", "/</g", "`</b>`"]);
+    has("tsx", "<A x={1} /> <B/>", Kind::Text, &[]);
+    has("tsx", "<p>Edit src/*.ts</p>\nconst a = 1;", Kind::Comment, &[]);
+    has("tsx", "<p>Edit src/*.ts</p>\nconst a = 1;", Kind::Keyword, &["const"]);
+    has("js", "a/* b */ + c /* open", Kind::Comment, &["/* b */", "/* open"]);
 }

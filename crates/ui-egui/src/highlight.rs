@@ -10,8 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use craft_theme::{ColorToken, Contrast, Rgba, ensure_contrast, text_contrast_min};
-use egui::text::{ByteIndex, LayoutJob, LayoutSection};
-use egui::{Color32, Galley, Rect, Ui};
+use egui::{Color32, Galley, Pos2, Rect, Ui};
 
 use crate::app::NotecraftApp;
 use crate::editor::{Block, BlockType};
@@ -786,11 +785,25 @@ impl<'a> Scan<'a> {
         }
         if let Some((open, close)) = table.block
             && self.next_is(open)
+            && !self.in_a_path(from, open, close)
         {
             self.comment(open, close, table.nested);
             return true;
         }
         false
+    }
+
+    /// Whether the `/*` at `from` is part of a path in the text of a page (`src/*.ts`): it follows a
+    /// letter, and nothing closes it.
+    fn in_a_path(&mut self, from: usize, open: &str, close: &'a str) -> bool {
+        if open != "/*" || !self.code.get(..from).and_then(|s| s.chars().next_back()).is_some_and(char::is_alphanumeric) {
+            return false;
+        }
+        // Looked for once: what does not close here does not close further on.
+        if !self.unclosed.contains(&close) && !self.rest().contains(close) {
+            self.unclosed.push(close);
+        }
+        self.unclosed.contains(&close)
     }
 
     /// Walks the string or character that is next, if one is.
@@ -839,9 +852,12 @@ impl<'a> Scan<'a> {
         use Language as L;
         let from = self.at;
         match (language, c) {
-            // Not after `<` nor before `>`: those are the tags of JSX.
+            // Not after `<`, nor before `>` where a tag of JSX ends: after a value in braces or a
+            // name. After `(` or `,` a regular expression can start with `>`.
             (L::JavaScript | L::TypeScript, '/')
-                if from >= walk.no_regex && !self.next_is("/>") && walk.last.is_none_or(|p| "(,=:[!&|?{};+-*%>~^".contains(p)) =>
+                if from >= walk.no_regex
+                    && !(self.next_is("/>") && walk.last.is_none_or(|p| !"(,=:[!&|?".contains(p)))
+                    && walk.last.is_none_or(|p| "(,=:[!&|?{};+-*%>~^".contains(p)) =>
             {
                 if !self.regex() {
                     walk.no_regex = from + self.code.get(from..).map_or(0, |r| r.find('\n').unwrap_or(r.len()));
@@ -1341,6 +1357,8 @@ pub(crate) struct Cache {
 struct Drawn {
     plain: Arc<Galley>,
     inks: [Color32; 7],
+    /// The rows that have their colours: those in sight.
+    rows: Range<usize>,
     galley: Arc<Galley>,
     /// Held so that a change of width does not read the text again.
     _pieces: Pieces,
@@ -1370,16 +1388,17 @@ impl Cache {
         language: Language,
         plain: &Arc<Galley>,
         inks: [Color32; 7],
+        rows: Range<usize>,
         build: impl FnOnce(&[(Range<usize>, Kind)]) -> Arc<Galley>,
     ) -> Arc<Galley> {
         let key = (language, Arc::as_ptr(plain).addr());
-        if let Some(drawn) = self.drawn.get_mut(&key).filter(|d| d.inks == inks && Arc::ptr_eq(&d.plain, plain)) {
+        if let Some(drawn) = self.drawn.get_mut(&key).filter(|d| d.inks == inks && d.rows == rows && Arc::ptr_eq(&d.plain, plain)) {
             drawn.used = true;
             return Arc::clone(&drawn.galley);
         }
         let pieces = self.of(language, &plain.job.text);
         let galley = build(&pieces);
-        self.drawn.insert(key, Drawn { plain: Arc::clone(plain), inks, galley: Arc::clone(&galley), _pieces: pieces, used: true });
+        self.drawn.insert(key, Drawn { plain: Arc::clone(plain), inks, rows, galley: Arc::clone(&galley), _pieces: pieces, used: true });
         galley
     }
 
@@ -1391,7 +1410,7 @@ impl Cache {
     }
 }
 
-/// A longer block is drawn without colours: each of its pieces would be laid out again.
+/// A longer block is drawn without colours.
 const DRAWN_MAX: usize = 512 * 1024;
 const SPANS_MAX: usize = 50_000;
 
@@ -1414,9 +1433,9 @@ fn inks(token: impl Fn(ColorToken) -> Rgba, contrast: Contrast) -> [Color32; 7] 
 
 /// The block's galley with its colours: `plain` itself when there is nothing to colour or the
 /// block is out of sight. The geometry is that of `plain`: only the colours of its text differ.
-pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, rect: Rect, plain: Arc<Galley>) -> Arc<Galley> {
+pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, origin: Pos2, plain: Arc<Galley>) -> Arc<Galley> {
     let Some(block) = block.filter(|b| b.kind == BlockType::Code && b.text.len() <= DRAWN_MAX) else { return plain };
-    let Some(language) = Language::named(&block.info).filter(|_| ui.is_rect_visible(rect)) else { return plain };
+    let Some(language) = Language::named(&block.info).filter(|_| ui.is_rect_visible(Rect::from_min_size(origin, plain.size()))) else { return plain };
     if plain.job.text != block.text {
         return plain;
     }
@@ -1427,34 +1446,49 @@ pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, rect:
         },
         Contrast::Standard,
     );
-    app.editor.colours.borrow_mut().drawn(language, &plain, inks, |found| painted(ui, &plain, found, inks))
+    // Only the rows in sight get their colours, so that a key in a long block stays quick.
+    let top = origin.y;
+    let sight = ui.clip_rect().y_range();
+    let first = plain.rows.partition_point(|r| top + r.rect().max.y < sight.min);
+    let rows = first..plain.rows.partition_point(|r| top + r.rect().min.y <= sight.max).max(first);
+    app.editor.colours.borrow_mut().drawn(language, &plain, inks, rows.clone(), |found| painted(&plain, found, inks, rows))
 }
 
-/// `plain` laid out again with each piece in the colour of its kind.
-fn painted(ui: &Ui, plain: &Arc<Galley>, found: &[(Range<usize>, Kind)], inks: [Color32; 7]) -> Arc<Galley> {
-    let [whole] = plain.job.sections.as_slice() else { return Arc::clone(plain) };
-    if found.is_empty() {
+/// `plain` with each piece that meets `rows` in the colour of its kind. Nothing is laid out again:
+/// the glyphs are those of `plain`, painted in another colour.
+fn painted(plain: &Arc<Galley>, found: &[(Range<usize>, Kind)], inks: [Color32; 7], rows: Range<usize>) -> Arc<Galley> {
+    if found.is_empty() || rows.is_empty() {
         return Arc::clone(plain);
     }
-    let section = |range: Range<usize>, colour: Option<Color32>| {
-        let mut format = whole.format.clone();
-        format.color = colour.unwrap_or(format.color);
-        LayoutSection { leading_space: 0.0, byte_range: ByteIndex(range.start)..ByteIndex(range.end), format }
-    };
-    let mut sections = Vec::with_capacity(found.len() * 2 + 1);
-    let mut at = 0;
-    for (range, kind) in found {
-        if at < range.start {
-            sections.push(section(at..range.start, None));
+    let mut galley = (**plain).clone();
+    // Where the row starts in the text, in bytes.
+    let mut byte = 0;
+    for (n, placed) in galley.rows.iter_mut().enumerate().take(rows.end) {
+        let len = placed.glyphs.iter().map(|g| g.chr.len_utf8()).sum::<usize>() + usize::from(placed.ends_with_newline);
+        let start = byte;
+        byte += len;
+        if n < rows.start {
+            continue;
         }
-        let colour = KINDS.iter().zip(inks).find(|(k, _)| *k == kind).map(|(_, c)| c);
-        sections.push(section(range.clone(), colour));
-        at = range.end;
+        let mut pieces = found.get(found.partition_point(|f| f.0.end <= start)..).unwrap_or(&[]).iter().peekable();
+        if pieces.peek().is_none_or(|f| f.0.start >= byte) {
+            continue;
+        }
+        let row = Arc::make_mut(&mut placed.row);
+        let mut at = start;
+        for (i, glyph) in row.glyphs.iter().enumerate() {
+            while pieces.next_if(|f| f.0.end <= at).is_some() {}
+            let kind = pieces.peek().filter(|f| f.0.start <= at).map(|f| f.1);
+            at += glyph.chr.len_utf8();
+            let Some((_, ink)) = KINDS.iter().zip(inks).find(|(k, _)| Some(**k) == kind) else { continue };
+            let from = glyph.first_vertex as usize;
+            let to = row.glyphs.get(i + 1).map_or(row.visuals.glyph_vertex_range.end, |g| g.first_vertex as usize);
+            for vertex in row.visuals.mesh.vertices.get_mut(from..to).unwrap_or(&mut []) {
+                vertex.color = ink;
+            }
+        }
     }
-    if at < plain.job.text.len() {
-        sections.push(section(at..plain.job.text.len(), None));
-    }
-    ui.painter().layout_job(LayoutJob { sections, ..(*plain.job).clone() })
+    Arc::new(galley)
 }
 
 #[cfg(test)]

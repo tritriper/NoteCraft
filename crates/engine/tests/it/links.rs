@@ -604,3 +604,24 @@ fn search_outline_and_section_replace_see_the_text_in_each_kind_of_container() {
     assert_eq!(done["replacedBlocks"].as_u64(), Some(section.len() as u64), "{done}");
     assert_eq!(w.body(&a), "## Top\n\nnew\n\n## Last\n\nend [B](t.md)\n");
 }
+
+#[test]
+fn a_link_that_two_files_claim_is_listed_as_ambiguous_until_one_is_gone() {
+    let mut w = W::new();
+    let b = w.page("Harbour", "about\n");
+    let moved = to(&b).replacen("harbour", "old-name", 1);
+    let a = w.page("Script", "");
+    w.set_body(&a, &format!("see [it]({moved})\n"));
+    assert_eq!(listed(&mut w, json!({})).0[0]["state"], "ok", "a stale name still leads there");
+    // A copy made by a sync tool, under a third name: the link is at neither path.
+    let copy = w.ws.join("pages").join(to(&b).replacen("harbour", "copy", 1));
+    std::fs::copy(w.ws.join(&b.path), &copy).unwrap();
+    run(&mut w.s, "workspace.rescan", json!({}));
+    let (links, total, _) = listed(&mut w, json!({ "state": "ambiguous" }));
+    assert_eq!((total, links[0]["target"].as_str()), (1, Some(moved.as_str())), "{links:?}");
+    assert_eq!(w.target(&a, &moved), LinkTarget::Ambiguous);
+    assert_eq!(listed(&mut w, json!({ "state": "broken" })).1, 0);
+    std::fs::remove_file(copy).unwrap();
+    run(&mut w.s, "workspace.rescan", json!({}));
+    assert_eq!(listed(&mut w, json!({ "state": "ambiguous" })).1, 0);
+}

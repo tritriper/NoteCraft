@@ -94,6 +94,8 @@ pub(crate) struct Slash {
     /// The entry marked, and the query it was marked for.
     selected: usize,
     query: String,
+    /// The paragraph it is open in was made for it, on the empty line under the page.
+    made: bool,
     /// Scroll the marked entry into sight.
     scroll: bool,
     /// Where it was drawn last, so that a press on it does not close it.
@@ -170,7 +172,7 @@ impl NotecraftApp {
         let text = view.text().to_owned();
         self.editor.close_panels();
         let (typed, query) = (String::new(), String::new());
-        self.editor.slash = Some(Slash { block, at, slash, typed, text, selected: 0, query, scroll: true, drawn: None });
+        self.editor.slash = Some(Slash { block, at, slash, typed, text, selected: 0, query, made: false, scroll: true, drawn: None });
     }
 
     /// After `typed` went into the text: opens the menu on a `/` that starts an empty block or
@@ -209,7 +211,8 @@ impl NotecraftApp {
         }
         // On the line under the page the paragraph is made first, as typing `/` there does.
         let count = self.blocks().map_or(0, |(_, b)| b.len());
-        if self.editor.focused == Some(count) && self.new_line() && !self.start_paragraph() {
+        let made = self.editor.focused == Some(count) && self.new_line();
+        if made && !self.start_paragraph() {
             return false;
         }
         let Some((n, _, to)) = self.seen_caret() else { return false };
@@ -217,6 +220,9 @@ impl NotecraftApp {
             return false;
         }
         self.show_slash(n, to, 0);
+        if let Some(menu) = self.editor.slash.as_mut() {
+            menu.made = made;
+        }
         self.editor.focused = Some(n);
         self.editor.refocus = Some(n);
         true
@@ -232,7 +238,12 @@ impl NotecraftApp {
             return false;
         };
         if key == Key::Escape {
-            self.editor.slash = None;
+            // Given up with nothing typed, it leaves the page as it was.
+            let made = self.editor.slash.take().is_some_and(|m| m.made && m.text.is_empty());
+            if made && let Some((n, ..)) = self.caret() {
+                self.block_command("block.delete", n, json!({}));
+                self.editor.focused = Some(self.blocks().map_or(0, |(_, b)| b.len()));
+            }
             return true;
         }
         let found = matching(&query);
@@ -375,6 +386,11 @@ impl NotecraftApp {
         // a focus of its own and must not close it.
         let held = ui.input(|i| i.pointer.interact_pos().filter(|_| i.pointer.any_down() || i.pointer.any_released()));
         let pressed = held.is_some_and(|p| menu.drawn.is_some_and(|r| r.contains(p)));
+        // A press on its scroll bar or its edge is no choice: the text keeps the focus.
+        if pressed && !self.preview && !ui.memory(|m| m.has_focus(block)) {
+            self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
+        }
         if !self.preview && !pressed && self.editor.refocus.is_none() && !ui.memory(|m| m.has_focus(block)) {
             return;
         }
@@ -406,7 +422,7 @@ impl NotecraftApp {
             frame.show(ui, |ui| {
                 ui.set_width(m.indent * 8.0);
                 // A bar that stays, so that more entries than are shown can be seen to be there.
-                ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                ui.spacing_mut().scroll = egui::style::ScrollStyle { foreground_color: true, ..egui::style::ScrollStyle::solid() };
                 egui::ScrollArea::vertical().max_height(height).min_scrolled_height(height).show(ui, |ui| {
                     let list = ui.unique_id();
                     ui.ctx().accesskit_node_builder(list, |node| {

@@ -620,7 +620,7 @@ pub(crate) fn styled(app: &NotecraftApp, block: &Block, view: &Shown, wrap: f32,
             None
         };
         let broken = target == Some(&LinkTarget::Broken);
-        let gone = broken || matches!(target, Some(LinkTarget::Page { trashed: true, .. }));
+        let gone = broken || matches!(target, Some(LinkTarget::Ambiguous)) || matches!(target, Some(LinkTarget::Page { trashed: true, .. }));
         let colour = if gone {
             inks.muted
         } else if run.link {
@@ -1883,7 +1883,7 @@ impl NotecraftApp {
         }
         let text = block.filter(|_| !raw && !code && !divider);
         let drawn = text.map(|_| galley.clone());
-        let galley = crate::highlight::coloured(self, ui, block, rect, galley);
+        let galley = crate::highlight::coloured(self, ui, block, origin, galley);
         let caret_galley = galley.clone();
         self.paint_block(ui, Placed { rect, origin, galley }, block, Look { selection, focused, moved });
         if let Some(bold) = bold {

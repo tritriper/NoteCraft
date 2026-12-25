@@ -648,3 +648,22 @@ fn marks_chosen_or_armed_are_dropped_with_the_page_an_undo_or_another_clients_ed
     type_text(&mut h, "Z");
     assert_eq!(c.body(), "textZ\n");
 }
+
+#[test]
+fn a_link_that_two_files_claim_is_marked_and_says_so_and_can_be_pointed_elsewhere() {
+    let mut ws = Ws::new("ambiguous");
+    let b = ws.page("Harbour", "about\n");
+    let c = ws.page("Quay", "stone\n");
+    let a = ws.page("Script", &format!("see [it]({})\n", b.dest.replacen("harbour", "old-name", 1)));
+    std::fs::copy(&b.file, b.file.with_file_name(b.dest.replacen("harbour", "copy", 1))).unwrap();
+    let mut h = ws.window(&a);
+    assert!(described(&h, "it").contains("Several files claim this page"), "{}", described(&h, "it"));
+    click_link(&mut h, "it");
+    assert_eq!(title(&h), "Script", "it opens nothing");
+    assert!(h.query_by_label_contains("Several files claim this page").is_some());
+    h.get_by_role_and_label(Role::Button, "Link to another page…").click();
+    h.run();
+    type_text(&mut h, "qua");
+    key(&mut h, Key::Enter);
+    assert_eq!(a.body(), format!("see [it]({})\n", c.dest));
+}
