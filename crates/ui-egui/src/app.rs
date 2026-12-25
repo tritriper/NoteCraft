@@ -17,7 +17,7 @@ use crate::capture;
 use crate::clipboard::RichClipboard;
 use crate::commands::{
     UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
-    UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -152,6 +152,8 @@ pub struct NotecraftApp {
     pub(crate) pictures: Pictures,
     kept_pictures: Option<Pictures>,
     pub(crate) file_help: FileHelp,
+    /// A folder without a workspace that was to be opened: one can be made there.
+    pub(crate) offer: Option<PathBuf>,
     pub(crate) clipboard: Option<Box<dyn RichClipboard>>,
 }
 
@@ -199,6 +201,7 @@ impl NotecraftApp {
             pictures: Pictures::default(),
             kept_pictures: None,
             file_help: FileHelp::default(),
+            offer: None,
             clipboard: None,
         };
         app.resolve_theme();
@@ -280,7 +283,7 @@ impl NotecraftApp {
             && match id {
                 // The editor can show a page's text only when the engine can read it (rule 15).
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
-                UI_ADD_FILE => self.file_help.dialogs,
+                UI_ADD_FILE | UI_OPEN_WORKSPACE | UI_CREATE_WORKSPACE | UI_OPEN_SAMPLE => self.file_help.dialogs,
                 UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
                 | UI_CONFLICTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
@@ -369,33 +372,6 @@ impl NotecraftApp {
         }
     }
 
-    fn empty_state(&mut self, ui: &mut Ui) {
-        self.layout = ShellLayout::default();
-        let mut run: Option<&'static str> = None;
-        let gap = self.metrics.gap;
-        ui.vertical_centered(|ui| {
-            ui.add_space((ui.available_height() / 3.0).max(gap));
-            ui.heading(tr(EMPTY_STATE_TITLE));
-            ui.add_space(gap * 2.0);
-            if ui.button(tr("Open…")).clicked() {
-                run = Some(UI_OPEN_WORKSPACE);
-            }
-            if ui.button(tr("Create…")).clicked() {
-                run = Some(UI_CREATE_WORKSPACE);
-            }
-            if !self.status.is_empty() {
-                ui.add_space(gap * 2.0);
-                let said = ui.label(&self.status);
-                // A change of the message is announced without moving focus.
-                ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
-            }
-        });
-        if let Some(id) = run {
-            // The command says what happened in `status` (both actions are "not available yet").
-            let _ = self.run_command(id, &json!({}));
-        }
-    }
-
     /// Runs a command by id as the app: `ui.*` in the window, every other command in the session.
     pub fn run_command(&mut self, id: &str, params: &Value) -> CmdResult {
         self.run_as(id, params, &Actor::app())
@@ -440,7 +416,7 @@ impl NotecraftApp {
         let mutates = self.registry.get(id).is_some_and(|s| s.mutates) || id.starts_with("workspace.");
         let label = self.registry.get(id).map_or("", |s| s.label);
         // Another workspace would take the page, and with it a text that is not saved.
-        if self.source_dirty() && matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
+        if self.source_dirty() && matches!(id, "workspace.open" | "workspace.close" | "workspace.create" | "workspace.openSample") {
             let message = tr("Save or discard the text in source mode first.").to_owned();
             self.status.clone_from(&message);
             return Err(CmdError::new(ErrorCode::Disabled, message).with_detail("reason", "unsavedSource"));
@@ -455,7 +431,7 @@ impl NotecraftApp {
         match &result {
             Ok(value) => {
                 // Nothing read of one workspace's links is kept for another.
-                if matches!(id, "workspace.open" | "workspace.close" | "workspace.create") {
+                if matches!(id, "workspace.open" | "workspace.close" | "workspace.create" | "workspace.openSample") {
                     self.links = LinkView::default();
                     self.editor.close_panels();
                     // The same folder opened again is watched again.
@@ -588,12 +564,9 @@ impl NotecraftApp {
         spec.params.validate(params)?;
         self.last_command = Some(spec.id);
         let result = match spec.id {
-            UI_OPEN_WORKSPACE | UI_CREATE_WORKSPACE => {
-                // Folder pickers are out of scope for this story (ADR 0013); say so instead of pretending.
-                self.status = tr("Choosing a folder from the window is not available yet. Use `notecraft run workspace.open` or `workspace.create`.")
-                    .to_owned();
-                Err(CmdError::new(ErrorCode::Unsupported, self.status.clone()).with_detail("reason", "not_available_yet"))
-            }
+            UI_OPEN_WORKSPACE => self.ask_for_folder(Pick::OpenFolder),
+            UI_CREATE_WORKSPACE => self.ask_for_folder(Pick::NewFolder),
+            UI_OPEN_SAMPLE => self.ask_for_folder(Pick::SampleFolder),
             UI_SCREENSHOT => self.screenshot(params),
             UI_INSPECT => {
                 let int = |key: &str, default: u32| params.get(key).and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()).unwrap_or(default);
@@ -709,6 +682,7 @@ impl NotecraftApp {
         if let Err(e) = &result
             && spec.id != UI_OPEN_WORKSPACE
             && spec.id != UI_CREATE_WORKSPACE
+            && spec.id != UI_OPEN_SAMPLE
         {
             self.status = e.message.clone();
         }

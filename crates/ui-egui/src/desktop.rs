@@ -53,10 +53,12 @@ impl Window {
             });
         }
         if let Some(pick) = self.host.app_mut().take_pick() {
-            let dialog = FileDialog::open_many();
             let dialog = match pick {
-                Pick::Image => dialog.title(tr("Add images")).filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]),
-                Pick::File => dialog.title(tr("Add files")),
+                Pick::Image => FileDialog::open_many().title(tr("Add images")).filter(tr("Images"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"]),
+                Pick::File => FileDialog::open_many().title(tr("Add files")),
+                Pick::OpenFolder => FileDialog::folder().title(tr("Open the folder of a workspace")),
+                Pick::NewFolder => FileDialog::folder().title(tr("Choose a folder for the new workspace")),
+                Pick::SampleFolder => FileDialog::folder().title(tr("Choose where to put the sample workspace")),
             };
             self.dialogs.ask(dialog, ());
         }

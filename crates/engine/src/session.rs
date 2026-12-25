@@ -287,6 +287,11 @@ impl Session {
         }
     }
 
+    /// Drops the undo and redo steps: what was done so far is how the workspace starts.
+    pub(crate) fn forget_steps(&mut self) {
+        self.history = History::default();
+    }
+
     /// What `workspace.rescan` has to look at for `paths` (page files or folders under `pages/`)
     /// that something happened to: nothing where the disk holds what the session last knew, as
     /// after its own writes; else the path, or its parent folder when a rescan of the path alone

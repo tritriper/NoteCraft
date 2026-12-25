@@ -5,7 +5,7 @@ use notecraft_engine::catalog::{ROWS, covered};
 
 /// Covered catalog rows today. The story that makes more rows covered raises this number in the
 /// same change (SPEC §13); lowering it is never the fix for a failure.
-const COVERED_FLOOR: usize = 31;
+const COVERED_FLOOR: usize = 32;
 
 // AT-L0-13-c
 #[test]

@@ -30,6 +30,8 @@ pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 pub const UI_SLASH_MENU: &str = "ui.slashMenu";
 /// Asks for an image or a file to add after the block at the caret.
 pub const UI_ADD_FILE: &str = "ui.addFile";
+/// Makes the sample workspace in a folder the person picks, and opens it.
+pub const UI_OPEN_SAMPLE: &str = "ui.openSample";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
 /// Shows the conflicted files.
@@ -98,7 +100,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 17] {
+fn specs() -> [CommandSpec; 18] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -112,6 +114,7 @@ fn specs() -> [CommandSpec; 17] {
     [
         spec(UI_OPEN_WORKSPACE, "Open a workspace", ParamsSchema::NONE),
         spec(UI_CREATE_WORKSPACE, "Create a workspace", ParamsSchema::NONE),
+        spec(UI_OPEN_SAMPLE, "Try the sample workspace", ParamsSchema::NONE),
         spec(UI_SCREENSHOT, "Capture the window as a PNG", ParamsSchema(&SCREENSHOT_FIELDS)),
         spec(UI_INSPECT, "Read the window's accessibility tree", ParamsSchema(&INSPECT_FIELDS)),
         spec(UI_OPEN_PAGE, "Open page", ParamsSchema(&OPEN_PAGE_FIELDS)),

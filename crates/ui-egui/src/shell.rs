@@ -449,7 +449,7 @@ impl NotecraftApp {
             return;
         }
         let Some((id, name)) = self.page.as_ref().map(|p| (p.id.clone(), shown(&p.title))) else {
-            ui.label(tr("Select a page in the sidebar to read it."));
+            self.no_page_ui(ui);
             return;
         };
         let icon = self.tree.icon_of(&id);
@@ -782,6 +782,14 @@ impl NotecraftApp {
                     }
                     if pal.mode == Mode::Pages && self.session.index_status() == IndexStatus::Building {
                         let said = ui.label(tr("The text is being indexed; only titles are searched so far"));
+                        ctx.accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
+                    }
+                    if count == 0 && pal.prompt.is_none() {
+                        let said = ui.label(match (pal.mode, pal.query.trim().is_empty()) {
+                            (Mode::Pages, true) => tr("There are no pages yet. New page makes the first one, and it will be found here."),
+                            (Mode::Pages, false) => tr("No page has these words. Try fewer of them, or make the page with New page."),
+                            _ => tr("No command has this name. Leave it empty to see them all."),
+                        });
                         ctx.accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
                     }
                     let n = count;

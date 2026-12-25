@@ -24,6 +24,8 @@ pub enum Handler {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lifecycle {
     Create,
+    /// `workspace.openSample`.
+    Sample,
     Open,
     Close,
 }

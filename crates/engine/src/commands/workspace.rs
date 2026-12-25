@@ -25,6 +25,9 @@ static CREATE_FIELDS: [Field; 2] = [
     },
 ];
 
+static SAMPLE_FIELDS: [Field; 1] =
+    [Field { name: "path", kind: Kind::String { max_len: PATH_MAX_CHARS }, required: true, description: "an empty project folder" }];
+
 static OPEN_FIELDS: [Field; 2] = [
     Field {
         name: "path",
@@ -73,7 +76,7 @@ fn info(ctx: &mut Ctx<'_>, _params: &Map<String, Value>) -> CmdResult {
     Ok(out)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 5] {
+pub(crate) fn specs() -> [CommandSpec; 6] {
     [
         CommandSpec {
             id: "workspace.create",
@@ -85,6 +88,16 @@ pub(crate) fn specs() -> [CommandSpec; 5] {
             mutates: false,
             enabled: always,
             run: Handler::Lifecycle(Lifecycle::Create),
+        },
+        CommandSpec {
+            id: "workspace.openSample",
+            label: "Open the sample workspace",
+            location: "File › Sample workspace…",
+            shortcut: None,
+            params: ParamsSchema(&SAMPLE_FIELDS),
+            mutates: false,
+            enabled: always,
+            run: Handler::Lifecycle(Lifecycle::Sample),
         },
         CommandSpec {
             id: "workspace.open",
