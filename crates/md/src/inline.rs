@@ -21,6 +21,12 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
 
+mod shown;
+mod typed;
+
+pub use shown::{INLINE_MAX, Shown, ShownRun, Side, shown};
+pub use typed::{Typed, close_signs, erase, excerpt, join, split, type_text};
+
 /// A set of marks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Marks(u8);
@@ -144,6 +150,8 @@ struct Scan {
     markup: Vec<bool>,
     /// The bytes of every mark, code span and link.
     elements: Vec<Range<usize>>,
+    /// Those of code spans and links, which typed text at an edge falls outside of.
+    tight: Vec<Range<usize>>,
     /// The autolinks: the byte each starts at, and where it goes.
     autolinks: Vec<(usize, String)>,
 }
@@ -294,6 +302,7 @@ fn scan(text: &str, defs: &str) -> Option<Scan> {
     let mut wide: Vec<Option<(usize, Option<String>)>> = vec![None; len];
     let mut links: Vec<LinkInfo> = Vec::new();
     let mut elements: Vec<Range<usize>> = Vec::new();
+    let mut tight: Vec<Range<usize>> = Vec::new();
     let mut autolinks: Vec<(usize, String)> = Vec::new();
     let mut open: Option<OpenLink> = None;
     // Inside an image or an autolink, which is one atom: the nesting still to close.
@@ -370,6 +379,7 @@ fn scan(text: &str, defs: &str) -> Option<Scan> {
             Event::End(TagEnd::Strong | TagEnd::Emphasis | TagEnd::Strikethrough) => {}
             Event::Code(_) => {
                 elements.push(back(&span));
+                tight.push(back(&span));
                 cover(&mut depth, &span, 3);
                 let content = code_span(src).content;
                 mark(&mut markup, span.start..span.start + content.start);
@@ -409,6 +419,7 @@ fn scan(text: &str, defs: &str) -> Option<Scan> {
                 let close = text.get(back(&(l.text_end..l.end))).unwrap_or("").to_string();
                 let whole = back(&(l.start..l.end));
                 elements.push(whole.clone());
+                tight.push(whole.clone());
                 let text_part = back(&(l.start + 1..l.text_end));
                 for slot in link_of.get_mut(text_part).unwrap_or(&mut []) {
                     *slot = Some(links.len());
@@ -478,7 +489,7 @@ fn scan(text: &str, defs: &str) -> Option<Scan> {
         atoms.push(Atom { at: i..end, plain, md, raw, opaque, marks, link });
         i = end.max(i + 1);
     }
-    Some(Scan { model: Model { atoms, links }, markup, elements, autolinks })
+    Some(Scan { model: Model { atoms, links }, markup, elements, tight, autolinks })
 }
 
 /// The parts of `text` as they are drawn, in order and covering it. A text that cannot be read as
