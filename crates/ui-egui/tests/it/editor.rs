@@ -461,15 +461,9 @@ fn headings_are_on_the_digit_keys_of_each_platform_whatever_the_layout() {
 
 /// Rule 15: what the editor cannot do yet says so, in words, and writes nothing.
 #[test]
-fn copy_several_pasted_lines_and_shift_enter_say_they_are_not_available() {
+fn shift_enter_says_that_it_is_not_available() {
     let mut p = Page::new("notyet", "one\n");
     p.click(0);
-    for event in [Event::Copy, Event::Cut, Event::Paste("a\nb".to_owned())] {
-        p.h.event(event);
-        p.h.run();
-        let said = p.h.state().status().to_owned();
-        assert!(said.contains("not available yet"), "{said:?}");
-    }
     press(&mut p.h, Modifiers::SHIFT, Key::Enter);
     assert!(p.h.state().status().contains("not available yet"));
     assert_eq!(p.body(), "one\n");

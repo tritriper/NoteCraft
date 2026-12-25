@@ -64,6 +64,36 @@ impl Window {
     }
 }
 
+/// The system's clipboard, opened at its first use and kept: on some systems what was copied is
+/// gone with it.
+#[cfg(not(target_arch = "wasm32"))]
+struct SystemClipboard(Option<arboard::Clipboard>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SystemClipboard {
+    fn open(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.0.is_none() {
+            self.0 = arboard::Clipboard::new().ok();
+        }
+        self.0.as_mut()
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl crate::clipboard::RichClipboard for SystemClipboard {
+    fn html(&mut self) -> Option<String> {
+        self.open()?.get().html().ok()
+    }
+
+    fn text(&mut self) -> Option<String> {
+        self.open()?.get_text().ok()
+    }
+
+    fn put(&mut self, html: &str, text: &str) -> bool {
+        self.open().is_some_and(|c| c.set_html(html, Some(text)).is_ok())
+    }
+}
+
 /// Opens a file with the program the system has for its kind.
 #[cfg(not(target_arch = "wasm32"))]
 fn open_with_system(path: &std::path::Path) -> Result<(), String> {
@@ -105,6 +135,7 @@ pub fn run_desktop_with(options: DesktopOptions) -> Result<(), UiError> {
     {
         app.set_folder_watcher(Box::new(crate::watch::disk_watcher));
         app.set_file_help(true, Box::new(open_with_system));
+        app.set_clipboard(Box::new(SystemClipboard(None)));
     }
     if let Some(root) = options.write_root {
         app = app.with_write_root(root);

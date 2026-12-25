@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use crate::attachments::{FileHelp, Pick};
 use crate::b64;
 use crate::capture;
+use crate::clipboard::RichClipboard;
 use crate::commands::{
     UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
     UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
@@ -151,6 +152,7 @@ pub struct NotecraftApp {
     pub(crate) pictures: Pictures,
     kept_pictures: Option<Pictures>,
     pub(crate) file_help: FileHelp,
+    pub(crate) clipboard: Option<Box<dyn RichClipboard>>,
 }
 
 impl NotecraftApp {
@@ -197,6 +199,7 @@ impl NotecraftApp {
             pictures: Pictures::default(),
             kept_pictures: None,
             file_help: FileHelp::default(),
+            clipboard: None,
         };
         app.resolve_theme();
         app
@@ -749,6 +752,7 @@ impl NotecraftApp {
         if self.page.as_ref().is_none_or(|p| p.id != id) {
             self.editor.close_panels();
             self.pictures.clear();
+            self.editor.picked = None;
             self.editor.pending = None;
             self.session.disarm();
         }

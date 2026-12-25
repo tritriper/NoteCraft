@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use crate::app::{Body, NotecraftApp, tr};
 use crate::attachments::OpenAsk;
+use crate::clipboard::Picked;
 use crate::conflicts::Conflicted;
 use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
 use crate::reorder::{Drag, Row, kind_word};
@@ -211,6 +212,10 @@ pub(crate) struct EditorState {
     pub(crate) drag: Option<Drag>,
     /// The slash insertion menu.
     pub(crate) slash: Option<Slash>,
+    /// Several blocks chosen as a whole.
+    pub(crate) picked: Option<Picked>,
+    /// The end of what is chosen moved: scroll to it.
+    pub(crate) picked_moved: bool,
 }
 
 impl EditorState {
@@ -435,8 +440,8 @@ enum Input {
     Cut,
     Paste(String),
     PasteImage(Arc<egui::ColorImage>),
-    /// Something the editor does not do yet, and what to tell the person.
-    NotYet(&'static str),
+    /// The text of the clipboard as it is (SPEC §12.3).
+    PastePlain,
 }
 
 /// The heading a key press asks for (SPEC §5.1.4): `Cmd+Alt+1…3` on macOS, `Ctrl+Shift+1…3`
@@ -464,6 +469,7 @@ fn format_chord(key: Key, mods: Modifiers) -> Option<Input> {
         (Key::E, false) => Some(Input::Mark("code")),
         (Key::K, false) => Some(Input::Link),
         (Key::A, false) => Some(Input::SelectAll),
+        (Key::V, true) => Some(Input::PastePlain),
         _ => None,
     }
 }
@@ -494,12 +500,8 @@ fn take_input(ui: &Ui, tab: bool) -> Vec<Input> {
                 out.push(Input::Cut);
                 false
             }
-            Event::Paste(t) if t.trim_end_matches(['\r', '\n']).contains(['\r', '\n']) => {
-                out.push(Input::NotYet("Pasting several lines is not available yet."));
-                false
-            }
             Event::Paste(t) => {
-                out.push(Input::Paste(t.trim_end_matches(['\r', '\n']).to_owned()));
+                out.push(Input::Paste(t.clone()));
                 false
             }
             Event::PasteImage(image) => {
@@ -960,14 +962,23 @@ impl NotecraftApp {
         self.editor.left &= now == page_region;
         if now == page_region {
             self.editor.focused = None;
-            // From the page itself, Enter goes into the text.
+            if let Some(n) = self.picked_keys(ui, page_region) {
+                self.editor.left = false;
+                ui.ctx().request_repaint();
+                return Some(n);
+            }
+            // From the page itself, Enter goes into the text, or into the first block chosen.
             let enter = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-            let n = self.entry_block().filter(|_| enter)?;
+            let chosen = self.picked_range().map(|r| r.0);
+            let n = chosen.or_else(|| self.entry_block()).filter(|_| enter)?;
+            self.editor.picked = None;
             self.enter_block(n);
             self.editor.left = false;
             ui.ctx().request_repaint();
             return Some(n);
         }
+        // The focus went elsewhere: nothing stays chosen.
+        self.editor.picked = None;
         let known = before.filter(|n| self.widget(&page, *n) == now);
         let found = self.widget_block(now);
         // The focus was moved to another cell (a screen reader), and the caret was not: it follows.
@@ -1035,7 +1046,6 @@ impl NotecraftApp {
             _ => None,
         };
         let not_yet = match input {
-            Input::NotYet(why) => Some(why),
             Input::Key(Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, mods)
                 if moving.is_none() && (mods.command || mods.ctrl || mods.alt) =>
             {
@@ -1069,7 +1079,7 @@ impl NotecraftApp {
             return true;
         }
         if self.textless(n) {
-            return self.whole_key(n, input);
+            return self.whole_key(ui, n, input);
         }
         match input {
             Input::Text(text) => {
@@ -1129,12 +1139,13 @@ impl NotecraftApp {
                 let cut = matches!(input, Input::Cut);
                 match self.selected_text() {
                     Some(text) => {
-                        ui.ctx().copy_text(text);
+                        self.put_on_clipboard(ui.ctx(), text);
                         if cut {
                             let _ = self.run_command("text.delete", &json!({ "direction": "backward" }));
                         }
                     }
-                    None => self.status = tr("Copying and cutting blocks is not available yet.").to_owned(),
+                    // Nothing is selected: the block itself.
+                    None => self.copy_whole(ui.ctx(), n, cut),
                 }
             }
             Input::Paste(text) => {
@@ -1146,11 +1157,12 @@ impl NotecraftApp {
                 });
                 if url && !code && self.selected_text().is_some() {
                     self.format("text.setLink", &json!({ "url": text }));
-                } else if !text.is_empty() {
-                    self.type_in(virtual_line, &text, false);
+                } else {
+                    self.paste(n, &text, false);
                 }
             }
-            Input::Key(Key::Space, _) | Input::NotYet(_) | Input::PasteImage(_) => {}
+            Input::PastePlain => self.paste_plain(n),
+            Input::Key(Key::Space, _) | Input::PasteImage(_) => {}
             Input::Key(key, mods) => self.move_caret(ui, n, key, mods),
         }
         // The caret says where the focus is now, unless the focus is on the empty line.
@@ -1164,7 +1176,7 @@ impl NotecraftApp {
     }
 
     /// A key on block `n`, which holds no text (SPEC §5.1.7). `false` leaves the editor.
-    fn whole_key(&mut self, n: usize, input: Input) -> bool {
+    fn whole_key(&mut self, ui: &Ui, n: usize, input: Input) -> bool {
         match input {
             Input::Key(Key::Escape, _) => return false,
             Input::Key(Key::ArrowUp | Key::ArrowLeft, _) => self.step_to(n, false),
@@ -1177,9 +1189,21 @@ impl NotecraftApp {
             }
             // The space of a key press comes as text too, and Home and End have nowhere to go.
             Input::Key(..) => {}
+            Input::Copy => self.copy_whole(ui.ctx(), n, false),
+            Input::Cut => self.copy_whole(ui.ctx(), n, true),
+            Input::Paste(text) => self.paste(n, &text, false),
+            Input::PastePlain => self.paste_plain(n),
             _ => self.status = tr("This block holds no text to type in. Enter adds a paragraph after it.").to_owned(),
         }
         true
+    }
+
+    /// Copies block `n` and what it holds; `cut` deletes it then.
+    fn copy_whole(&mut self, ctx: &egui::Context, n: usize, cut: bool) {
+        let Some(id) = self.block_id(n) else { return };
+        if self.copy_blocks(ctx, &[id]) && cut {
+            self.delete_whole(n, true);
+        }
     }
 
     /// Adds an empty paragraph after block `n` and puts the caret in it.
@@ -1198,6 +1222,13 @@ impl NotecraftApp {
         if !self.block_command("block.delete", n, json!({})) {
             return false;
         }
+        self.go_to_text(n, forward);
+        true
+    }
+
+    /// The caret goes to the text nearest to the place `n`, `forward` looking from it on first, and
+    /// without any to the empty line, or to the block that is left.
+    pub(crate) fn go_to_text(&mut self, n: usize, forward: bool) {
         let count = self.blocks().map_or(0, |(_, b)| b.len());
         let after = (n..count).find(|i| self.editable_at(*i));
         let before = (0..n.min(count)).rev().find(|i| self.editable_at(*i));
@@ -1210,7 +1241,6 @@ impl NotecraftApp {
         } else if !self.enter_table(to, to >= n) {
             self.select_end(to);
         }
-        true
     }
 
     /// The marks chosen on the empty line, while the page and the caret are those they were
@@ -1235,7 +1265,7 @@ impl NotecraftApp {
     /// Puts `text` at the caret, on the empty line making the paragraph first and arming there the
     /// marks chosen on it. `keys`: it was typed, so it shows as it is; what is pasted is Markdown.
     /// Whether it went in.
-    fn type_in(&mut self, virtual_line: bool, text: &str, keys: bool) -> bool {
+    pub(crate) fn type_in(&mut self, virtual_line: bool, text: &str, keys: bool) -> bool {
         if virtual_line {
             let marks = self.pending_marks().to_vec();
             self.editor.pending = None;
@@ -1966,11 +1996,18 @@ impl NotecraftApp {
         self.editor.seen = caret;
         self.editor.seen_cell = self.chosen_cell().map(|c| c.1);
         self.drag_blocks(ui, &rows);
+        self.paint_picked(ui, &rows);
         if self.can_edit() {
             self.drop_files(ui, &rows);
         }
         if let Some(n) = handled {
-            self.use_control(ui, &page, n, Control::Handle);
+            // Shift and the handle choose the blocks up to it.
+            if self.picks(n, ui.input(|i| i.modifiers)) && self.pick_to(n) {
+                ui.memory_mut(|mem| mem.request_focus(crate::shell::page_id()));
+                ui.ctx().request_repaint();
+            } else {
+                self.use_control(ui, &page, n, Control::Handle);
+            }
         }
         for act in acts {
             match act {
@@ -1981,8 +2018,14 @@ impl NotecraftApp {
             }
             ui.ctx().request_repaint();
         }
+        let shift = ui.input(|i| i.modifiers);
         if let Some((n, control)) = used {
             self.use_control(ui, &page, n, control);
+        } else if let Some((n, _)) = pointed.as_ref().filter(|(n, w)| matches!(w, Pointer::Click(..)) && self.picks(*n, shift)) {
+            if self.pick_to(*n) {
+                ui.memory_mut(|mem| mem.request_focus(crate::shell::page_id()));
+                ui.ctx().request_repaint();
+            }
         } else if let Some((n, what)) = pointed {
             self.point(n, what);
             let widget = self.widget(&page, n);

@@ -4,6 +4,7 @@
 
 mod containers;
 mod headings;
+mod html;
 mod inline;
 mod limits;
 mod links;
