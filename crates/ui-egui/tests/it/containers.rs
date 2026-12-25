@@ -117,15 +117,17 @@ fn painted(p: &Page, code: &str) -> std::sync::Arc<egui::Galley> {
     p.h.output().shapes.iter().find_map(|s| find(&s.shape, code)).expect("the code is drawn").galley.clone()
 }
 
-/// The colour each character is painted in.
+/// The colour each character is painted in, transparent for one that paints nothing.
 fn colours(galley: &egui::Galley) -> Vec<egui::Color32> {
-    let sections = &galley.job.sections;
-    galley
-        .job
-        .text
-        .char_indices()
-        .map(|(i, _)| sections.iter().find(|s| s.byte_range.start.0 <= i && i < s.byte_range.end.0).expect("a section").format.color)
-        .collect()
+    let mut out = Vec::new();
+    for row in &galley.rows {
+        for glyph in &row.glyphs {
+            let drawn = row.visuals.mesh.vertices.get(glyph.first_vertex as usize).filter(|_| !glyph.uv_rect.is_nothing());
+            out.push(drawn.map_or(egui::Color32::TRANSPARENT, |v| v.color));
+        }
+        out.extend(row.ends_with_newline.then_some(egui::Color32::TRANSPARENT));
+    }
+    out
 }
 
 /// Where every row, glyph and caret place of a galley is.
@@ -142,7 +144,8 @@ fn at_l1_05_b_once_rust_is_picked_its_keywords_are_drawn_in_another_colour_than_
     let code = format!("let a = \"b\"; // c\nfn f() {{ {} }}", "let x = 1; ".repeat(20));
     let mut p = Page::new("colours", &format!("intro\n\n```\n{code}\n```\n"));
     let plain = painted(&p, &code);
-    assert!(colours(&plain).windows(2).all(|w| w[0] == w[1]), "plain text has one colour");
+    let inks: Vec<_> = colours(&plain).into_iter().filter(|c| *c != egui::Color32::TRANSPARENT).collect();
+    assert!(inks.iter().all(|c| *c == inks[0]), "plain text has one colour");
     assert!(plain.rows.len() > 2, "the long line wraps");
     walk(&mut p, 1);
     press(&mut p.h, MOD | Modifiers::SHIFT, Key::Enter);
@@ -347,4 +350,24 @@ fn what_looks_like_a_link_in_code_is_not_one() {
     press(&mut p.h, Modifiers::ALT, Key::Enter);
     assert!(p.h.query_by_label("Remove link").is_none());
     assert!(p.h.state().status().contains("no link"), "{:?}", p.h.state().status());
+}
+
+#[test]
+fn the_lines_of_a_long_code_block_have_their_colours_once_in_sight() {
+    let code: String = (0..300).map(|i| format!("let a{i} = \"é{i}\"; // c\n")).collect();
+    let mut p = Page::new("long-code", &format!("```rust\n{code}```\n"));
+    let line = |p: &Page, n: usize| {
+        let galley = painted(p, code.trim_end());
+        let from: usize = code.lines().take(n).map(|l| l.chars().count() + 1).sum();
+        let drawn = colours(&galley);
+        (drawn[from], drawn[from + 4])
+    };
+    let (keyword, name) = line(&p, 0);
+    assert_ne!(keyword, name);
+    assert_eq!(line(&p, 2), (keyword, name));
+    assert_eq!(line(&p, 298), (name, name), "out of sight, nothing is coloured yet");
+    let top = p.h.get_by_role(Role::Code).rect().left_top();
+    p.click_at(top + egui::vec2(40.0, 60.0));
+    press(&mut p.h, MOD, Key::End);
+    assert_eq!(line(&p, 298), (keyword, name));
 }

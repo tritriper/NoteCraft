@@ -209,6 +209,8 @@ pub enum LinkTarget {
     File,
     /// Nothing is there: a broken link (file-format §4.6).
     Broken,
+    /// Two files or more claim it: which page it leads to cannot be told.
+    Ambiguous,
 }
 
 /// The folders listed so far, so that many links into one folder list it once.
@@ -242,7 +244,7 @@ impl Listed {
 }
 
 /// What the link that names the workspace path `named` leads to: the one rule, for the window
-/// and `link.list`. Two pages that claim a link make it neither a page nor broken.
+/// and `link.list`.
 fn target_of(ctx: &Ctx<'_>, state: &SearchState, pages: &linkpath::Resolver<'_, &str>, listed: &mut Listed, named: &str) -> LinkTarget {
     if strip_md(named).is_none() {
         return if listed.exact(ctx, named).is_some() { LinkTarget::File } else { LinkTarget::Broken };
@@ -252,7 +254,7 @@ fn target_of(ctx: &Ctx<'_>, state: &SearchState, pages: &linkpath::Resolver<'_, 
             Some((id, title, trashed)) => LinkTarget::Page { id: id.to_string(), title: title.to_string(), trashed },
             None => LinkTarget::Broken,
         },
-        Named::Ambiguous => LinkTarget::Other,
+        Named::Ambiguous => LinkTarget::Ambiguous,
         Named::Unknown => unindexed(ctx, listed, named),
     }
 }
@@ -305,7 +307,7 @@ const LIST_MAX: i64 = 1_000;
 const CURSOR_MAX: usize = 32 << 10;
 /// The most pages named as not listed.
 const UNLISTED_MAX: usize = 20;
-const STATES: [&str; 3] = ["ok", "broken", "trashed"];
+const STATES: [&str; 4] = ["ok", "broken", "trashed", "ambiguous"];
 
 static LIST_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: false, description: "the links written in this page; absent: in the whole workspace" },
@@ -384,6 +386,7 @@ fn list(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
                     LinkTarget::Page { id, trashed, .. } => (if trashed { "trashed" } else { "ok" }, id),
                     LinkTarget::File => ("ok", link.dest.clone()),
                     LinkTarget::Broken => ("broken", link.dest.clone()),
+                    LinkTarget::Ambiguous => ("ambiguous", link.dest.clone()),
                     LinkTarget::Other => continue,
                 };
                 if wanted.is_none_or(|w| w == state_name) {

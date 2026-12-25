@@ -156,7 +156,7 @@ fn at_l1_15_b_what_would_leave_no_table_is_refused() {
         ("table.setCell", json!({ "row": 0, "column": 1, "markdown": "x" }), "outOfRange"),
         ("table.setCell", json!({ "row": 0, "column": 0, "markdown": "a\nb" }), "line_break"),
         ("select.set", json!({ "row": 3, "column": 0, "from": 0, "to": 0 }), "outOfRange"),
-        ("select.set", json!({ "from": 0, "to": 0 }), "no_cell"),
+        ("select.set", json!({ "from": 0, "to": 0 }), "noCell"),
         ("block.turnInto", json!({ "type": "heading", "level": 1 }), "incompatible"),
         ("block.turnInto", json!({ "type": "table" }), "incompatible"),
     ] {
@@ -171,7 +171,7 @@ fn at_l1_15_b_what_would_leave_no_table_is_refused() {
     let mut w = W::new("text\n");
     let text = w.id(0);
     for command in ["table.insertRow", "table.deleteColumn"] {
-        assert_eq!(w.err(command, json!({ "block": text, "index": 0 })).details["reason"], "not_a_table");
+        assert_eq!(w.err(command, json!({ "block": text, "index": 0 })).details["reason"], "notATable");
     }
     assert_eq!(w.err("block.turnInto", json!({ "block": text, "type": "table" })).details["reason"], "incompatible");
     assert_eq!(w.err("block.insert", json!({ "type": "table", "markdown": "x" })).code, ErrorCode::InvalidParams);

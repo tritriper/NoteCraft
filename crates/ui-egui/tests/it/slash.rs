@@ -503,3 +503,36 @@ fn an_empty_item_in_a_quote_is_turned_into_the_chosen_block() {
     let made: Vec<String> = kinds(&mut p).into_iter().map(|k| k.0).collect();
     assert_eq!(made, ["quote", "bulleted", "code"], "{:?}", p.body());
 }
+
+#[test]
+fn escape_from_a_menu_opened_on_the_empty_line_leaves_the_file_as_it_was() {
+    let body = "a\n\n---\n";
+    let mut p = Page::new("slash-given-up", body);
+    p.click(0);
+    p.key(Key::ArrowDown);
+    p.key(Key::ArrowDown);
+    p.h.state_mut().run_command(UI_SLASH_MENU, &json!({})).unwrap();
+    p.h.run();
+    p.key(Key::Escape);
+    assert!(names(&p).is_empty());
+    assert_eq!(p.body(), body);
+    p.type_text("z");
+    assert_eq!(p.body(), format!("{body}\nz\n"), "the empty line still has the focus");
+}
+
+#[test]
+fn a_press_on_the_bar_or_the_edge_of_the_menu_keeps_it_and_the_text_goes_on() {
+    let mut p = Page::new("slash-bar", "a \n");
+    p.click(0);
+    press(&mut p.h, egui::Modifiers::COMMAND, Key::End);
+    typed(&mut p, " /");
+    let area = p.h.ctx.memory(|m| m.area_rect(egui::Id::unique("nc-slash"))).unwrap();
+    let before = names(&p).len();
+    for at in [area.right_center() - egui::vec2(9.0, 0.0), area.left_top() + egui::vec2(2.0, 2.0)] {
+        p.click_at(at);
+        assert_eq!(names(&p).len(), before, "the menu stays open");
+    }
+    typed(&mut p, "h1");
+    assert!(texts(&p.h)[0].ends_with("/h1"), "{:?}", texts(&p.h));
+    assert!(names(&p).len() < before, "and the letters filter it");
+}

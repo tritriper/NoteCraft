@@ -150,6 +150,9 @@ pub(crate) enum LinkAct {
 
 const INVALID: &str = "This address cannot be opened: it is not a well-formed address.";
 
+/// What is said of a link that more than one file claims.
+const AMBIGUOUS: &str = "Several files claim this page: resolve the conflict, or link to another page.";
+
 /// Where following a link leads.
 #[derive(Debug, Clone)]
 enum Aim {
@@ -159,6 +162,8 @@ enum Aim {
     },
     Trashed,
     Broken,
+    /// Two files claim it.
+    Ambiguous,
     /// A file of the workspace that is not a page.
     File,
     /// An address that opens on a click.
@@ -281,6 +286,7 @@ impl NotecraftApp {
                 LinkTarget::Page { trashed: true, .. } => Some(Aim::Trashed),
                 LinkTarget::Page { id, title, .. } => Some(Aim::Page { id: id.clone(), title: title.clone() }),
                 LinkTarget::Broken => Some(Aim::Broken),
+                LinkTarget::Ambiguous => Some(Aim::Ambiguous),
                 LinkTarget::File => Some(Aim::File),
                 LinkTarget::Other => None,
             },
@@ -365,6 +371,7 @@ impl NotecraftApp {
                 Some(Aim::Page { title, .. }) => (format!("{}: {title}", tr("Opens the page")), None),
                 Some(Aim::Trashed) => (tr("In trash").to_owned(), Some(Gone::Trashed)),
                 Some(Aim::Broken) => (tr("Linked page not found").to_owned(), Some(Gone::Broken)),
+                Some(Aim::Ambiguous) => (tr(AMBIGUOUS).to_owned(), Some(Gone::Broken)),
                 Some(Aim::File) => (tr("A file of the workspace").to_owned(), None),
                 Some(Aim::Web(url)) => (format!("{}: {}", tr("Opens the address"), visible(&url)), None),
                 Some(Aim::Ask(url)) => (format!("{}: {}", tr("Asks before opening"), visible(&url)), None),
@@ -408,7 +415,7 @@ impl NotecraftApp {
         let m = self.metrics;
         let mark = |span: &Span| match self.links.target(&span.dest) {
             Some(LinkTarget::Page { trashed: true, .. }) => m.body_size * 1.6 + tr("In trash").chars().count() as f32 * m.caption_size * 0.6 + m.gap,
-            Some(LinkTarget::Broken) => m.body_size * 1.6 + m.gap,
+            Some(LinkTarget::Broken | LinkTarget::Ambiguous) => m.body_size * 1.6 + m.gap,
             _ => 0.0,
         };
         self.spans_of(text).iter().map(mark).fold(0.0, f32::max)
@@ -447,7 +454,7 @@ impl NotecraftApp {
             Some(Aim::Trashed) => {
                 let _ = self.run_command(UI_TRASH, &json!({}));
             }
-            Some(Aim::Broken) => self.open_menu(n, span),
+            Some(Aim::Broken | Aim::Ambiguous) => self.open_menu(n, span),
             Some(Aim::File) => self.status = tr("Opening a file from a link is not available yet.").to_owned(),
             Some(Aim::Web(url)) => self.hand_over(ctx, url),
             Some(Aim::Ask(url)) => {
@@ -553,6 +560,7 @@ impl NotecraftApp {
         let (mut open, mut edit, mut copy, mut repoint, mut remove) = (false, false, false, false, false);
         match aim {
             Some(Aim::Broken) => drop(ui.label(tr("Linked page not found"))),
+            Some(Aim::Ambiguous) => drop(ui.label(tr(AMBIGUOUS))),
             Some(Aim::Never) => drop(ui.label(tr("This address is never opened."))),
             Some(Aim::Invalid) => drop(ui.label(tr(INVALID))),
             _ => {}

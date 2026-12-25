@@ -69,7 +69,7 @@ fn open_table(ctx: &Ctx<'_>, p: &Map<String, Value>) -> Result<(Open, usize, Tab
             let table = table.clone();
             Ok((open, i, table))
         }
-        _ => Err(refused("block", "not_a_table", "this block is not a table")),
+        _ => Err(refused("block", "notATable", "this block is not a table")),
     }
 }
 
