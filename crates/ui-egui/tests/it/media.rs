@@ -228,7 +228,8 @@ fn dropped_files_go_after_the_block_they_are_dropped_on_in_their_order() {
     p.h.hover_at(at);
     p.h.step();
     p.h.input_mut().dropped_files = files.iter().map(|f| Arc::new(Dropped(f.clone())) as egui::DroppedFileHandle).collect();
-    p.h.run();
+    // The image is read beside the window, and shows when it is ready.
+    images(&mut p);
     let body = p.body();
     let (one, image, file, two) = (body.find("one"), body.find("![b.png]("), body.find("[a.txt]("), body.find("two"));
     assert!(one < image && image < file && file < two && image.is_some(), "{body}");
