@@ -633,7 +633,7 @@ impl NotecraftApp {
                     if self.caret().is_some_and(|c| self.open_block_menu(c.0)) {
                         Ok(json!({ "open": true }))
                     } else {
-                        refused("There is no callout or code block at the caret.", "no_menu")
+                        refused("There is no block with options at the caret.", "no_menu")
                     }
                 } else {
                     let block = params.get("block").and_then(Value::as_str);

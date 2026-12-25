@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 
 use crate::app::{NotecraftApp, tr};
-use crate::editor::{Block, BlockType};
+use crate::editor::{Block, BlockType, MARKS, has_view};
 
 /// The callout kinds as `block.setProps` names them, with what the window calls them.
 pub(crate) const CALLOUT_KINDS: [(&str, &str); 5] =
@@ -32,7 +32,7 @@ pub(crate) const LANGUAGES: [(&str, &str); 15] = [
     ("cpp", "C++"),
 ];
 
-/// The open menu of a callout or code block.
+/// The open menu of a block.
 #[derive(Debug)]
 pub(crate) struct BlockMenu {
     /// Its block.
@@ -133,8 +133,7 @@ impl NotecraftApp {
         if self.caret().is_some_and(|c| self.hidden(c.0)) {
             self.editor.close_panels();
             self.editor.refocus = Some(n);
-            let len = self.blocks().and_then(|(_, b)| b.get(n)).map_or(0, |b| b.text.chars().count());
-            self.select(n, len, len);
+            self.select_end(n);
         }
         Some(open)
     }
@@ -148,12 +147,12 @@ impl NotecraftApp {
         self.set_open(n, open)
     }
 
-    /// Opens the menu of the callout or code block `n`.
+    /// Opens the menu of block `n`: a block of text or of code.
     pub(crate) fn open_block_menu(&mut self, n: usize) -> bool {
         if !self.can_edit() {
             return false;
         }
-        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).filter(|b| header(b).is_some()) else { return false };
+        let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).filter(|b| has_view(b) || header(b).is_some()) else { return false };
         let menu = BlockMenu { block: block.id.clone(), icon: block.icon.clone().unwrap_or_default(), new: true };
         self.editor.close_panels();
         self.editor.block_menu = Some(menu);
@@ -166,8 +165,9 @@ impl NotecraftApp {
         self.run_command("block.setProps", &json!({ "page": page, "block": block, "props": props })).is_ok()
     }
 
-    /// The menu of a callout (kinds and emoji) or a code block (languages), under its block. Tab
-    /// goes through it, Enter takes, Escape closes; the focus goes back to the text.
+    /// The menu of a block, under it: the format of its selection or of the text typed next, and
+    /// the kinds and emoji of a callout, or the languages of code. Tab goes through it, Enter
+    /// takes, Escape closes; the focus goes back to the text.
     pub(crate) fn block_menu(&mut self, ui: &mut Ui, n: usize) {
         let here = self.blocks().and_then(|(_, b)| b.get(n)).map(|b| (b.id.clone(), b.kind, b.info.clone()));
         let Some((id, kind, info)) = here else { return };
@@ -182,7 +182,12 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
             return;
         }
-        let (options, current): (&[(&str, &str)], &str) = if kind == BlockType::Callout { (&CALLOUT_KINDS, &info) } else { (&LANGUAGES, &info) };
+        let options: &[(&str, &str)] = match kind {
+            BlockType::Callout => &CALLOUT_KINDS,
+            BlockType::Code => &LANGUAGES,
+            _ => &[],
+        };
+        let current = info.as_str();
         let marked = options.iter().position(|o| o.0.eq_ignore_ascii_case(current)).unwrap_or(0);
         let mut taken = None;
         ui.horizontal_wrapped(|ui| {
@@ -207,6 +212,22 @@ impl NotecraftApp {
                 icon = Some(menu.icon.trim().to_owned());
             }
         }
+        let mut pressed = None;
+        if kind != BlockType::Code {
+            let on = self.caret_format().0;
+            ui.horizontal_wrapped(|ui| {
+                for (i, ((mark, _), name)) in MARKS.iter().zip(["Bold", "Italic", "Strikethrough", "Code"]).enumerate() {
+                    let resp = ui.add(egui::Button::new(tr(name)).selected(on.contains(mark)));
+                    if menu.new && options.is_empty() && i == 0 {
+                        resp.request_focus();
+                        resp.scroll_to_me(None);
+                    }
+                    if resp.clicked() {
+                        pressed = Some(*mark);
+                    }
+                }
+            });
+        }
         if menu.new {
             menu.new = false;
             ui.ctx().request_repaint();
@@ -217,7 +238,10 @@ impl NotecraftApp {
             (None, Some(icon)) => self.set_props(n, json!({ "icon": icon })),
             (None, None) => false,
         };
-        if done {
+        if let Some(mark) = pressed {
+            self.press_mark(mark);
+        }
+        if done || pressed.is_some() {
             self.editor.refocus = Some(n);
             ui.ctx().request_repaint();
         } else {
@@ -243,6 +267,6 @@ impl NotecraftApp {
             }
         };
         self.editor.focused = Some(to);
-        self.select(to, 0, 0);
+        self.select_seen(to, 0, 0);
     }
 }

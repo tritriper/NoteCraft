@@ -208,7 +208,8 @@ impl NotecraftApp {
         let area = Rect::from_min_size(pos2(left, row.min.y), vec2(m.indent, row.height().min(m.row_height))).intersect(row);
         // Not a stop for Tab: the keyboard moves the block itself.
         let resp = ui.interact(area, id.with("move"), Sense::CLICK | Sense::DRAG);
-        let text = if block.text.is_empty() { kind_word(block.kind) } else { block.text.as_str() };
+        let view = self.view(block);
+        let text = if view.is_empty() { kind_word(block.kind) } else { view.text() };
         let name = format!("{}: {text}", tr("Move block"));
         resp.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Button, why.is_none(), &name));
         let how = why.unwrap_or_else(|| {

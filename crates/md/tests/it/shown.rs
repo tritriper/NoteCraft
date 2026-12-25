@@ -123,3 +123,10 @@ fn a_block_too_long_to_be_read_is_shown_as_it_is_written() {
     assert!(s.is_source() && s.text() == source);
     assert!(!shown("**a**", "").is_source());
 }
+
+#[test]
+fn two_links_side_by_side_are_two_runs_and_bold_across_a_word_is_one() {
+    let links: Vec<_> = shown("[ab](x)[c](y)<ab://d>", "").runs().iter().filter(|r| r.link).map(|r| r.range.clone()).collect();
+    assert_eq!(links, [0..2, 2..3, 3..9]);
+    assert_eq!(shown("**a\\*b**", "").runs().len(), 1);
+}

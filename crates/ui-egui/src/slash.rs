@@ -11,7 +11,7 @@ use egui::accesskit::{Live, Role};
 use egui::text::CCursor;
 use egui::{Galley, Id, Key, Modifiers, Pos2, Stroke, StrokeKind, Ui, vec2};
 use notecraft_engine::{Actor, fold};
-use notecraft_md::in_code;
+use notecraft_md::Side;
 use serde_json::{Value, json};
 
 use crate::app::{NotecraftApp, tr};
@@ -81,13 +81,14 @@ fn matching(query: &str) -> Vec<&'static Entry> {
 #[derive(Debug)]
 pub(crate) struct Slash {
     block: String,
-    /// Where the `/` stands, or where the caret was when a command opened the menu.
+    /// Where the `/` stands, or where the caret was when a command opened the menu, in shown
+    /// characters.
     at: usize,
     /// 1 when a `/` was typed, 0 when a command opened the menu.
     slash: usize,
     /// What was typed after it: the query.
     typed: String,
-    /// The block's text with it: any other text closes the menu.
+    /// The block's text with it, as shown: any other text closes the menu.
     text: String,
     /// The entry marked, and the query it was marked for.
     selected: usize,
@@ -103,9 +104,9 @@ impl NotecraftApp {
     /// text is as it was typed.
     fn slash_query(&self) -> Option<(usize, String)> {
         let menu = self.editor.slash.as_ref()?;
-        let (n, from, to) = self.caret()?;
+        let (n, from, to) = self.seen_caret()?;
         let end = menu.at + menu.slash + menu.typed.chars().count();
-        if (from, to) != (end, end) || self.block_id(n).as_deref() != Some(menu.block.as_str()) || self.block_text(n)? != menu.text {
+        if (from, to) != (end, end) || self.block_id(n).as_deref() != Some(menu.block.as_str()) || self.view_at(n)?.text() != menu.text {
             return None;
         }
         (!menu.typed.starts_with(char::is_whitespace)).then(|| (n, menu.typed.clone()))
@@ -115,8 +116,9 @@ impl NotecraftApp {
     /// Backspace (`None`) its last characters taken off. Whether that is what happened.
     fn slash_follows(&mut self, typed: Option<&str>) -> bool {
         let Some(menu) = self.editor.slash.as_ref() else { return false };
-        let Some((n, from, _)) = self.caret().filter(|c| c.1 == c.2) else { return false };
-        let Some(now) = self.block_text(n).filter(|_| self.block_id(n).as_deref() == Some(menu.block.as_str())) else { return false };
+        let Some((n, from, _)) = self.seen_caret().filter(|c| c.1 == c.2) else { return false };
+        let Some(view) = self.view_at(n).filter(|_| self.block_id(n).as_deref() == Some(menu.block.as_str())) else { return false };
+        let now = view.text().to_owned();
         let start = menu.at + menu.slash;
         let end = start + menu.typed.chars().count();
         let (kept, added) = match typed {
@@ -142,20 +144,22 @@ impl NotecraftApp {
         }
     }
 
-    /// Whether a menu can open in block `n` for a `/` or a command at character `at`, which takes
+    /// Whether a menu can open in block `n` for a `/` or a command at shown character `at`, which takes
     /// `len` characters: not in code, nor in the address or words of a link.
     fn slash_fits(&self, n: usize, at: usize, len: usize) -> bool {
         let Some((_, blocks)) = self.blocks() else { return false };
         let Some(block) = blocks.get(n) else { return false };
-        if matches!(block.kind, BlockType::Code | BlockType::Raw | BlockType::Divider) || in_code(&block.text, at, at + len) {
+        if matches!(block.kind, BlockType::Code | BlockType::Raw | BlockType::Divider) {
             return false;
         }
-        let without: String = block.text.chars().take(at).chain(block.text.chars().skip(at + len)).collect();
-        !self.spans_of(&without).iter().any(|s| s.whole.start < at && at < s.whole.end)
+        let view = self.view(block);
+        let (from, to) = if len == 0 { (view.typing(at), view.typing(at)) } else { (view.start_of(at), view.to_source(at + len, Side::Before)) };
+        !self.holds_no_menu(&block.text, from, to)
     }
 
     fn show_slash(&mut self, n: usize, at: usize, slash: usize) {
-        let Some((block, text)) = self.block_id(n).zip(self.block_text(n)) else { return };
+        let Some((block, view)) = self.block_id(n).zip(self.view_at(n)) else { return };
+        let text = view.text().to_owned();
         self.editor.close_panels();
         let (typed, query) = (String::new(), String::new());
         self.editor.slash = Some(Slash { block, at, slash, typed, text, selected: 0, query, scroll: true, drawn: None });
@@ -164,11 +168,12 @@ impl NotecraftApp {
     /// After `typed` went into the text: opens the menu on a `/` that starts an empty block or
     /// follows a space, and closes it on a space that leaves nothing to find.
     pub(crate) fn slash_typed(&mut self, typed: &str) {
-        let Some((n, at, _)) = self.caret().filter(|c| c.1 == c.2) else { return };
+        let Some((n, at, _)) = self.seen_caret().filter(|c| c.1 == c.2) else { return };
         if typed.ends_with('/')
             && let Some(at) = at.checked_sub(1)
-            && let Some(text) = self.block_text(n)
+            && let Some(view) = self.view_at(n)
         {
+            let text = view.text();
             let opens = text.chars().nth(at) == Some('/')
                 && match at.checked_sub(1) {
                     Some(p) => text.chars().nth(p).is_some_and(char::is_whitespace),
@@ -199,8 +204,8 @@ impl NotecraftApp {
         if self.editor.focused == Some(count) && self.new_line() && !self.start_paragraph() {
             return false;
         }
-        let Some((n, _, to)) = self.caret() else { return false };
-        if self.hidden(n) || !self.slash_fits(n, to, 0) || !self.select(n, to, to) {
+        let Some((n, _, to)) = self.seen_caret() else { return false };
+        if self.hidden(n) || !self.slash_fits(n, to, 0) || !self.select_seen(n, to, to) {
             return false;
         }
         self.show_slash(n, to, 0);
@@ -249,7 +254,8 @@ impl NotecraftApp {
         let Some((n, query)) = self.slash_query() else { return };
         let Some(menu) = self.editor.slash.take() else { return };
         let end = menu.at + menu.slash + query.chars().count();
-        let Some(text) = self.block_text(n) else { return };
+        let Some((view, source)) = self.view_at(n).zip(self.block_text(n)) else { return };
+        let text = view.text();
         // What is about to be taken out is the `/` and the query, and nothing else.
         let out: String = text.chars().skip(menu.at).take(end - menu.at).collect();
         if out != format!("{}{query}", "/".repeat(menu.slash)) {
@@ -257,7 +263,7 @@ impl NotecraftApp {
         }
         let (ty, level) = match e.make {
             Make::Block(ty, level) => (ty, level),
-            Make::PageLink => return self.open_mention_picker(n, menu.at, end - menu.at, text),
+            Make::PageLink => return self.open_mention_picker(n, menu.at, end - menu.at, source),
         };
         let Some((page, child, holder)) = self.blocks().and_then(|(p, b)| {
             let block = b.get(n)?;
@@ -295,7 +301,8 @@ impl NotecraftApp {
             commands.push(("block.delete", at_block(json!({}))));
         } else {
             if end > menu.at {
-                commands.push(("select.set", at_block(json!({ "from": menu.at, "to": end }))));
+                let (from, to) = view.selection(menu.at, end);
+                commands.push(("select.set", at_block(json!({ "from": from, "to": to }))));
                 commands.push(("text.delete", json!({ "direction": "backward" })));
             }
             if empty {
@@ -340,7 +347,7 @@ impl NotecraftApp {
         self.editor.focused = Some(to);
         self.editor.refocus = Some(to);
         if to < count {
-            self.select(to, 0, 0);
+            self.select_seen(to, 0, 0);
         }
     }
 
