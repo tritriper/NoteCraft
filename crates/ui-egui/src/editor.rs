@@ -22,6 +22,7 @@ use crate::app::{Body, NotecraftApp, tr};
 use crate::conflicts::Conflicted;
 use crate::links::{Ask, LinkAct, Menu, PageList, Picker, Span, spans};
 use crate::structure::{BlockMenu, header, hidden_blocks, kind_name, language_name};
+use crate::tables::{Cells, cell_width, follow_cells, is_table};
 
 /// What a block of the open page is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,8 @@ pub(crate) enum BlockType {
     Divider,
     /// Its title is the block's text.
     Toggle,
+    /// Its cells are the block's `table`; its text is the caret's cell.
+    Table,
     /// Kept as it is written; shown as source and never changed.
     Raw,
 }
@@ -59,6 +62,8 @@ pub(crate) struct Block {
     pub icon: Option<String>,
     /// The quotes and callouts it stands in, itself included: (depth, whether a callout).
     pub frames: Vec<(usize, bool)>,
+    /// The cells of a table.
+    pub table: Option<Box<Cells>>,
 }
 
 impl Block {
@@ -86,6 +91,7 @@ impl Block {
                 Some("code") => BlockType::Code,
                 Some("divider") => BlockType::Divider,
                 Some("toggle") => BlockType::Toggle,
+                Some("table") => BlockType::Table,
                 _ => BlockType::Raw,
             };
             let id = text(b, "block");
@@ -97,7 +103,8 @@ impl Block {
             }
             let info = text(b, if kind == BlockType::Code { "language" } else { "kind" });
             let icon = b.get("icon").and_then(Value::as_str).map(str::to_owned);
-            let mut block = Block { id, kind, text: text(b, "markdown"), depth, number: 0, info, icon, frames: frames.clone() };
+            let table = (kind == BlockType::Table).then(|| Box::new(Cells::read(b)));
+            let mut block = Block { id, kind, text: text(b, "markdown"), depth, number: 0, info, icon, frames: frames.clone(), table };
             if block.is_item() {
                 numbers.resize(depth + 1, 0);
                 if let Some(n) = numbers.get_mut(depth) {
@@ -130,15 +137,17 @@ pub(crate) struct EditorState {
     /// empty line where a new paragraph starts.
     pub(crate) focused: Option<usize>,
     /// The session caret as of the last frame, so a command run elsewhere moves the focus.
-    seen: Option<(usize, usize, usize)>,
+    pub(crate) seen: Option<(usize, usize, usize)>,
+    /// The table cell that caret was in.
+    pub(crate) seen_cell: Option<(usize, usize)>,
     /// Width the block text was last wrapped at (for up and down).
     wrap: f32,
     /// The (block, caret) shown at the end of the row it closes. At a soft wrap one offset is both
     /// that end and the start of the next row (egui's `prefer_next_row`); anywhere else, and
     /// whenever this does not match the session's caret, the caret is on the next row.
-    row_end: Option<(usize, usize)>,
+    pub(crate) row_end: Option<(usize, usize)>,
     /// Escape left the text and the focus is still on the page itself.
-    left: bool,
+    pub(crate) left: bool,
     /// The selection made with keys or the pointer: (block, the end that stays, the end that
     /// moves). Counts only while it covers the session's selection.
     anchor: Option<(usize, usize, usize)>,
@@ -168,6 +177,11 @@ impl EditorState {
     /// The links of a block's text of the open page.
     pub(crate) fn links_of(&self, text: &str) -> Arc<[Span]> {
         self.styles.borrow_mut().links(text)
+    }
+
+    /// Whether the link field is open for the block `id`.
+    pub(crate) fn link_of(&self, id: &str) -> bool {
+        self.link.as_ref().is_some_and(|f| f.block.as_deref() == Some(id))
     }
 
     /// Closes what is open under a block.
@@ -258,7 +272,7 @@ enum Control {
 }
 
 /// What the pointer did in a block.
-enum Pointer {
+pub(crate) enum Pointer {
     /// A click, `shift` extending the selection; no cursor: the block's end.
     Click(Option<CCursor>, bool),
     Word(usize),
@@ -301,23 +315,23 @@ fn word_at(chars: &[char], at: usize) -> (usize, usize) {
 }
 
 /// Where a block is drawn.
-struct Placed {
-    rect: Rect,
-    origin: Pos2,
-    galley: Arc<Galley>,
+pub(crate) struct Placed {
+    pub(crate) rect: Rect,
+    pub(crate) origin: Pos2,
+    pub(crate) galley: Arc<Galley>,
 }
 
 /// What a block shows besides its text.
-struct Shown {
+pub(crate) struct Shown {
     /// The selection to draw, in the block with the caret.
-    selection: Option<(CCursor, CCursor)>,
-    focused: bool,
+    pub(crate) selection: Option<(CCursor, CCursor)>,
+    pub(crate) focused: bool,
     /// The caret moved since the last frame: scroll to it.
-    moved: bool,
+    pub(crate) moved: bool,
 }
 
 /// A cursor that, at a soft wrap, is at the start of the next row.
-fn next_row(at: usize) -> CCursor {
+pub(crate) fn next_row(at: usize) -> CCursor {
     let mut cursor = CCursor::new(at);
     cursor.prefer_next_row = true;
     cursor
@@ -455,7 +469,11 @@ fn lead(app: &NotecraftApp, block: Option<&Block>) -> f32 {
 }
 
 /// The width a block's text wraps at: what its mark and the mark of a link that leads nowhere leave.
-fn text_width(app: &NotecraftApp, block: Option<&Block>, wrap: f32) -> f32 {
+pub(crate) fn text_width(app: &NotecraftApp, block: Option<&Block>, wrap: f32) -> f32 {
+    // A cell wraps at its own width, and a table scrolls sideways.
+    if block.is_some_and(is_table) {
+        return cell_width(app);
+    }
     let gone = block.filter(|b| !matches!(b.kind, BlockType::Raw | BlockType::Code)).map_or(0.0, |b| app.gone_width(&b.text));
     (wrap - lead(app, block) - gone).max(1.0)
 }
@@ -523,7 +541,7 @@ impl NotecraftApp {
 /// The text of a block with its marks and links drawn: the delimiters stay, muted, so every
 /// character of the text has its place. With `bold_only`, all but the bold text is invisible:
 /// the fonts have no bold face, so bold text is painted a second time a little to the side.
-fn styled(app: &NotecraftApp, block: &Block, wrap: f32, bold_only: bool) -> LayoutJob {
+pub(crate) fn styled(app: &NotecraftApp, block: &Block, wrap: f32, bold_only: bool) -> LayoutJob {
     let m = app.metrics;
     let font = font_of(app, Some(block));
     let inks = app.inks();
@@ -580,7 +598,7 @@ fn styled(app: &NotecraftApp, block: &Block, wrap: f32, bold_only: bool) -> Layo
 }
 
 /// How a block is drawn: its font, and the text laid out at a width.
-fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
+pub(crate) fn layout(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, wrap: f32) -> Arc<Galley> {
     let width = text_width(app, block, wrap);
     match block {
         Some(b) if !matches!(b.kind, BlockType::Raw | BlockType::Code) && !b.text.is_empty() => ui.painter().layout_job(styled(app, b, width, false)),
@@ -628,7 +646,7 @@ impl NotecraftApp {
 
     /// Whether an empty line follows the last block, to start a paragraph on.
     fn new_line(&self) -> bool {
-        let ends = |l: &Block| matches!(l.kind, BlockType::Raw | BlockType::Divider | BlockType::Code);
+        let ends = |l: &Block| matches!(l.kind, BlockType::Raw | BlockType::Divider | BlockType::Code | BlockType::Table);
         self.can_edit() && self.blocks().is_some_and(|(_, b)| b.last().is_none_or(ends))
     }
 
@@ -684,17 +702,21 @@ impl NotecraftApp {
     pub(crate) fn caret_widget(&self) -> Option<Id> {
         let (page, _) = self.blocks()?;
         let n = self.caret().filter(|_| self.can_edit())?.0;
-        Some(block_widget(page, n))
+        Some(self.widget(page, n))
     }
 
     pub(crate) fn is_block_widget(&self, id: Id) -> bool {
-        self.blocks().is_some_and(|(page, blocks)| (0..=blocks.len()).any(|n| block_widget(page, n) == id))
+        self.widget_block(id).is_some()
     }
 
     pub(crate) fn select(&mut self, n: usize, from: usize, to: usize) -> bool {
         let Some((page, blocks)) = self.blocks() else { return false };
         let Some(block) = blocks.get(n) else { return false };
-        let params = json!({ "page": page, "block": block.id, "from": from, "to": to });
+        let mut params = json!({ "page": page, "block": block.id, "from": from, "to": to });
+        if let Some((cells, o)) = block.table.as_ref().zip(params.as_object_mut()) {
+            o.insert("row".to_owned(), json!(cells.at.0));
+            o.insert("column".to_owned(), json!(cells.at.1));
+        }
         self.run_command("select.set", &params).is_ok()
     }
 
@@ -738,7 +760,7 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
             return Some(n);
         }
-        let (page, count) = self.blocks().map(|(p, b)| (p.to_owned(), b.len()))?;
+        let page = self.blocks().map(|(p, _)| p.to_owned())?;
         // A command run elsewhere may have put the caret inside a closed toggle.
         if let Some(c) = self.caret().filter(|c| Some(*c) != self.editor.seen) {
             self.reveal(c.0);
@@ -760,8 +782,17 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
             return Some(n);
         }
-        let known = before.filter(|n| block_widget(&page, *n) == now);
-        let Some(mut n) = known.or_else(|| (0..=count).find(|n| block_widget(&page, *n) == now)) else {
+        let known = before.filter(|n| self.widget(&page, *n) == now);
+        let found = self.widget_block(now);
+        // The focus was moved to another cell (a screen reader), and the caret was not: it follows.
+        let moved_caret = self.caret() != self.editor.seen || self.chosen_cell().map(|c| c.1) != self.editor.seen_cell;
+        if known.is_none()
+            && !moved_caret
+            && let Some((at, Some(cell))) = found
+        {
+            self.select_cell(at, cell, 0, 0);
+        }
+        let Some(mut n) = known.or(found.map(|f| f.0)) else {
             self.editor.focused = None;
             return None;
         };
@@ -795,7 +826,7 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
         }
         // Ask for focus only to move it: asking every frame would take Shift+Tab back.
-        self.editor.focused.filter(|n| block_widget(&page, *n) != now)
+        self.editor.focused.filter(|n| self.widget(&page, *n) != now)
     }
 
     /// One key or text in the focused block. `false` leaves the editor.
@@ -1018,6 +1049,7 @@ impl NotecraftApp {
     /// Tab or Shift+Tab in block `n`.
     fn tab_key(&mut self, n: usize, shift: bool) {
         match self.kind_at(n) {
+            Some(BlockType::Table) => self.table_tab(n, shift),
             // In code Tab and Shift+Tab indent the lines; Escape and F6 leave the text.
             Some(BlockType::Code) => {
                 let _ = self.run_command(if shift { "text.outdentLines" } else { "text.indentLines" }, &json!({}));
@@ -1054,7 +1086,7 @@ impl NotecraftApp {
     }
 
     /// The end of the selection that moves (where the caret is drawn), and the one that stays.
-    fn ends(&self, caret: (usize, usize, usize)) -> (usize, usize) {
+    pub(crate) fn ends(&self, caret: (usize, usize, usize)) -> (usize, usize) {
         let (n, from, to) = caret;
         match self.editor.anchor {
             Some((at, stays, moves)) if at == n && (stays.min(moves), stays.max(moves)) == (from, to) => (stays, moves),
@@ -1160,7 +1192,7 @@ impl NotecraftApp {
     }
 
     /// Runs `command` on block `n`, with `extra` parameters; the status line says a refusal.
-    fn block_command(&mut self, command: &str, n: usize, mut extra: Value) -> bool {
+    pub(crate) fn block_command(&mut self, command: &str, n: usize, mut extra: Value) -> bool {
         let Some((page, block)) = self.blocks().and_then(|(p, b)| Some((p.to_owned(), b.get(n)?.id.clone()))) else { return false };
         if let Some(o) = extra.as_object_mut() {
             o.insert("page".to_owned(), json!(page));
@@ -1176,7 +1208,8 @@ impl NotecraftApp {
     /// Whether Tab stays in block `n`: a list item, a paragraph, code or the empty line where a
     /// paragraph starts.
     fn tab_stays(&self, n: usize) -> bool {
-        self.blocks().is_some_and(|(_, b)| b.get(n).is_none_or(|b| b.is_item() || matches!(b.kind, BlockType::Paragraph | BlockType::Code)))
+        self.blocks()
+            .is_some_and(|(_, b)| b.get(n).is_none_or(|b| b.is_item() || matches!(b.kind, BlockType::Paragraph | BlockType::Code | BlockType::Table)))
     }
 
     fn nest(&mut self, n: usize, deeper: bool) -> bool {
@@ -1206,8 +1239,11 @@ impl NotecraftApp {
     }
 
     /// Moves into the neighbouring block, the caret at the end nearest to `n`.
-    fn step_to(&mut self, n: usize, forward: bool) {
+    pub(crate) fn step_to(&mut self, n: usize, forward: bool) {
         let Some(to) = self.neighbour(n, forward) else { return };
+        if self.enter_table(to, forward) {
+            return;
+        }
         self.editor.focused = Some(to);
         let count = self.blocks().map_or(0, |(_, b)| b.len());
         if to >= count {
@@ -1223,7 +1259,7 @@ impl NotecraftApp {
     }
 
     /// The session's caret in block `n` as egui places it: on which row at a soft wrap.
-    fn cursor(&self, n: usize, at: usize) -> CCursor {
+    pub(crate) fn cursor(&self, n: usize, at: usize) -> CCursor {
         let mut cursor = CCursor::new(at);
         cursor.prefer_next_row = self.editor.row_end != Some((n, at));
         cursor
@@ -1260,8 +1296,18 @@ impl NotecraftApp {
         let at = match key {
             Key::ArrowLeft if !shift && from < to => next_row(from),
             Key::ArrowRight if !shift && from < to => next_row(to),
-            Key::ArrowLeft if head == 0 && !shift => return self.step_to(n, false),
-            Key::ArrowRight if head >= chars.len() && !shift => return self.step_to(n, true),
+            Key::ArrowLeft if head == 0 && !shift => {
+                if !self.step_cell(n, false) {
+                    self.step_to(n, false);
+                }
+                return;
+            }
+            Key::ArrowRight if head >= chars.len() && !shift => {
+                if !self.step_cell(n, true) {
+                    self.step_to(n, true);
+                }
+                return;
+            }
             Key::ArrowLeft => next_row(cluster_start(&chars, head)),
             Key::ArrowRight => next_row(cluster_end(&chars, head)),
             Key::Home if whole => galley.begin(),
@@ -1275,6 +1321,8 @@ impl NotecraftApp {
                 if !outer_row {
                     let y = if down { line.max.y + line.height() / 2.0 } else { line.min.y - line.height() / 2.0 };
                     galley.cursor_from_pos(vec2(line.min.x, y))
+                } else if !shift && self.step_row(n, down) {
+                    return;
                 } else if !shift && let Some(other) = self.neighbour(n, down) {
                     return self.enter_at_column(ui, other, line.min.x + lead(self, Some(&block)), down);
                 } else if down {
@@ -1294,12 +1342,24 @@ impl NotecraftApp {
 
     /// The caret goes to block `n`'s first (`down`) or last row, under the column `x` of the page.
     fn enter_at_column(&mut self, ui: &Ui, n: usize, x: f32, down: bool) {
+        if self.enter_table(n, down) {
+            return;
+        }
         self.editor.focused = Some(n);
         let Some(block) = self.blocks().and_then(|(_, b)| b.get(n)).cloned() else { return };
         let galley = layout(self, ui, Some(&block), self.editor.wrap);
         let row = galley.pos_from_cursor(if down { galley.begin() } else { galley.end() });
         let at = galley.cursor_from_pos(vec2(x - lead(self, Some(&block)), row.center().y));
         self.place(n, at);
+    }
+
+    /// What is open under block `n`.
+    fn panels(&mut self, ui: &mut Ui, n: usize) {
+        self.link_field(ui, n);
+        self.link_menu(ui, n);
+        self.ask_ui(ui, n);
+        self.picker_ui(ui, n);
+        self.block_menu(ui, n);
     }
 
     /// The open page's blocks, one widget each. `focus` is the block that must have focus.
@@ -1331,6 +1391,13 @@ impl NotecraftApp {
                 continue;
             }
             let block = blocks.get(n);
+            if let Some(b) = block.filter(|b| is_table(b)) {
+                if self.table_ui(ui, (&page, n, b), focus, roving, caret, &mut pointed, &mut acts) {
+                    used = Some((n, Control::Menu));
+                }
+                self.panels(ui, n);
+                continue;
+            }
             let raw = block.is_some_and(|b| b.kind == BlockType::Raw);
             let divider = block.is_some_and(|b| b.kind == BlockType::Divider);
             let code = block.is_some_and(|b| b.kind == BlockType::Code);
@@ -1422,13 +1489,10 @@ impl NotecraftApp {
             if let Some((b, galley)) = text.zip(drawn) {
                 self.link_widgets(ui, n, id, &b.text, (&galley, origin, rect), &mut acts);
             }
-            self.link_field(ui, n);
-            self.link_menu(ui, n);
-            self.ask_ui(ui, n);
-            self.picker_ui(ui, n);
-            self.block_menu(ui, n);
+            self.panels(ui, n);
         }
         self.editor.seen = caret;
+        self.editor.seen_cell = self.chosen_cell().map(|c| c.1);
         for act in acts {
             match act {
                 LinkAct::Follow(n, span) => self.follow(ui.ctx(), n, &span),
@@ -1443,7 +1507,7 @@ impl NotecraftApp {
         } else if let Some((n, what)) = pointed {
             self.editor.close_panels();
             self.editor.focused = Some(n);
-            let chars: Vec<char> = blocks.get(n).map_or_else(Vec::new, |b| b.text.chars().collect());
+            let chars: Vec<char> = self.blocks().and_then(|(_, b)| b.get(n)).map_or_else(Vec::new, |b| b.text.chars().collect());
             match what {
                 Pointer::Click(Some(at), shift) => match self.caret().filter(|c| shift && c.0 == n) {
                     Some(c) => {
@@ -1463,7 +1527,8 @@ impl NotecraftApp {
                 Pointer::All => self.choose(n, 0, chars.len()),
                 Pointer::Drag(from, to) => self.extend(n, from.index.0, to),
             }
-            ui.memory_mut(|mem| mem.request_focus(block_widget(&page, n)));
+            let widget = self.widget(&page, n);
+            ui.memory_mut(|mem| mem.request_focus(widget));
             ui.ctx().request_repaint();
         }
     }
@@ -1487,7 +1552,8 @@ impl NotecraftApp {
                 return;
             }
         }
-        ui.memory_mut(|mem| mem.request_focus(block_widget(page, n)));
+        let widget = self.widget(page, n);
+        ui.memory_mut(|mem| mem.request_focus(widget));
         ui.ctx().request_repaint();
     }
 
@@ -1580,8 +1646,7 @@ impl NotecraftApp {
     }
 
     fn paint_block(&self, ui: &mut Ui, at: Placed, block: Option<&Block>, state: Shown) {
-        let Placed { rect, origin, mut galley } = at;
-        let Shown { selection, focused, moved } = state;
+        let (rect, origin) = (at.rect, at.origin);
         use craft_theme::ColorToken as C;
         let m = self.metrics;
         let text = self.colour(C::TextNormal, ui.visuals().text_color());
@@ -1594,17 +1659,6 @@ impl NotecraftApp {
         if block.is_some_and(|b| b.kind == BlockType::Divider) {
             let line = Stroke::new(m.stroke_thin, self.colour(C::TextMuted, text));
             ui.painter().hline(rect.shrink(m.gap).x_range(), rect.center().y, line);
-        }
-        if focused {
-            let line = self.colour(C::LineFocus, ui.visuals().selection.stroke.color);
-            ui.painter().rect_stroke(rect, m.radius, Stroke::new(m.stroke_thin, line), StrokeKind::Inside);
-        }
-        let caret = selection.map(|(_, to)| galley.pos_from_cursor(to).translate(origin.to_vec2()));
-        if let Some((stays, head)) = selection.filter(|(a, b)| a.index != b.index) {
-            let mut visuals = ui.visuals().clone();
-            visuals.selection.bg_fill = self.colour(C::StateTextSelection, visuals.selection.bg_fill);
-            visuals.selection.stroke.color = text;
-            egui::text_selection::visuals::paint_text_selection(&mut galley, &visuals, &CCursorRange::two(stays, head), None);
         }
         let empty = match block {
             Some(b) if b.text.is_empty() => match b.kind {
@@ -1626,6 +1680,27 @@ impl NotecraftApp {
             let hint = pos2(origin.x + m.gap, rect.center().y);
             ui.painter().text(hint, egui::Align2::LEFT_CENTER, tr("New paragraph"), FontId::proportional(m.body_size), muted);
         }
+        self.paint_text(ui, at, state);
+    }
+
+    /// The focus line, the text, the selection and the caret of a block or a cell.
+    pub(crate) fn paint_text(&self, ui: &mut Ui, at: Placed, state: Shown) {
+        let Placed { rect, origin, mut galley } = at;
+        let Shown { selection, focused, moved } = state;
+        use craft_theme::ColorToken as C;
+        let m = self.metrics;
+        let text = self.colour(C::TextNormal, ui.visuals().text_color());
+        if focused {
+            let line = self.colour(C::LineFocus, ui.visuals().selection.stroke.color);
+            ui.painter().rect_stroke(rect, m.radius, Stroke::new(m.stroke_thin, line), StrokeKind::Inside);
+        }
+        let caret = selection.map(|(_, to)| galley.pos_from_cursor(to).translate(origin.to_vec2()));
+        if let Some((stays, head)) = selection.filter(|(a, b)| a.index != b.index) {
+            let mut visuals = ui.visuals().clone();
+            visuals.selection.bg_fill = self.colour(C::StateTextSelection, visuals.selection.bg_fill);
+            visuals.selection.stroke.color = text;
+            egui::text_selection::visuals::paint_text_selection(&mut galley, &visuals, &CCursorRange::two(stays, head), None);
+        }
         ui.painter().galley(origin, galley, text);
         if let Some(caret) = caret {
             ui.painter().line_segment([caret.left_top(), caret.left_bottom()], Stroke::new(m.focus_width, text));
@@ -1636,7 +1711,7 @@ impl NotecraftApp {
     }
 
     /// The bars of the quotes and callouts a block stands in, at their own columns.
-    fn paint_frames(&self, ui: &Ui, row: Rect, block: Option<&Block>) {
+    pub(crate) fn paint_frames(&self, ui: &Ui, row: Rect, block: Option<&Block>) {
         use craft_theme::ColorToken as C;
         let m = self.metrics;
         let fallback = ui.visuals().text_color();
@@ -1650,7 +1725,7 @@ impl NotecraftApp {
 
     /// The button over a callout (its kind) or a code block (its language), which opens its menu.
     /// `true`: clicked.
-    fn header_button(&self, ui: &mut Ui, id: Id, rect: Rect, title: &str, editable: bool) -> bool {
+    pub(crate) fn header_button(&self, ui: &mut Ui, id: Id, rect: Rect, title: &str, editable: bool) -> bool {
         use craft_theme::ColorToken as C;
         let m = self.metrics;
         let colour = self.colour(C::TextNormal, ui.visuals().text_color());
@@ -1741,6 +1816,8 @@ impl NotecraftApp {
                 self.say_cleared(&v);
                 let blocks = Block::list(&v);
                 self.editor.hidden = hidden_blocks(&blocks, &self.editor.collapsed);
+                let mut blocks = blocks;
+                follow_cells(&mut blocks, self.chosen_cell());
                 // The definitions stand in blocks kept as written.
                 let raw: Vec<&str> =
                     blocks.iter().filter(|b| b.kind == BlockType::Raw && b.text.trim_start().starts_with('[')).map(|b| b.text.as_str()).collect();

@@ -406,6 +406,8 @@ impl NotecraftApp {
                 self.say_cleared(value);
             }
         }
+        // A table block's text is that of the cell the selection is in.
+        self.sync_cells();
         result
     }
 

@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use crate::app::{NotecraftApp, tr};
 use crate::editor::{Block, BlockType};
+use crate::tables::ACTIONS;
 
 /// The callout kinds as `block.setProps` names them, with what the window calls them.
 pub(crate) const CALLOUT_KINDS: [(&str, &str); 5] =
@@ -64,6 +65,7 @@ pub(crate) fn header(block: &Block) -> Option<String> {
         // Its emoji is in its text.
         BlockType::Callout => Some(kind_name(&block.info).to_owned()),
         BlockType::Code => Some(format!("{}: {}", tr("Language"), language_name(&block.info))),
+        BlockType::Table => Some(tr("Table").to_owned()),
         _ => None,
     }
 }
@@ -182,6 +184,9 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
             return;
         }
+        if kind == BlockType::Table {
+            return self.table_menu(ui, n, menu);
+        }
         let (options, current): (&[(&str, &str)], &str) = if kind == BlockType::Callout { (&CALLOUT_KINDS, &info) } else { (&LANGUAGES, &info) };
         let marked = options.iter().position(|o| o.0.eq_ignore_ascii_case(current)).unwrap_or(0);
         let mut taken = None;
@@ -218,6 +223,33 @@ impl NotecraftApp {
             (None, None) => false,
         };
         if done {
+            self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
+        } else {
+            self.editor.block_menu = Some(menu);
+        }
+    }
+
+    /// The menu of a table: its rows and columns, at the caret's cell.
+    fn table_menu(&mut self, ui: &mut Ui, n: usize, mut menu: BlockMenu) {
+        let mut taken = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, (name, command, after)) in ACTIONS.into_iter().enumerate() {
+                let resp = ui.button(tr(name));
+                if menu.new && i == 0 {
+                    resp.request_focus();
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    taken = Some((command, after));
+                }
+            }
+        });
+        if menu.new {
+            menu.new = false;
+            ui.ctx().request_repaint();
+        }
+        if taken.is_some_and(|(command, after)| self.table_action(n, command, after)) {
             self.editor.refocus = Some(n);
             ui.ctx().request_repaint();
         } else {

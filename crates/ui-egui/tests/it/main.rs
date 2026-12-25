@@ -18,4 +18,5 @@ mod shell_review;
 mod shell_search;
 mod shell_shortcuts;
 mod source;
+mod tables;
 mod watch;

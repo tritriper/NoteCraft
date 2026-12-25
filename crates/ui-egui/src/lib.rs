@@ -24,6 +24,7 @@ mod shell;
 mod shortcut;
 mod source;
 mod structure;
+mod tables;
 mod tree;
 mod watch;
 
