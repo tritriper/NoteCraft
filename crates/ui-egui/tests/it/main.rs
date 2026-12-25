@@ -5,6 +5,7 @@ mod containers;
 mod control;
 mod editor;
 mod inline;
+mod limits;
 mod links;
 mod lists;
 mod parity;

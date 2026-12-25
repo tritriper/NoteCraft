@@ -32,6 +32,10 @@ use std::ops::Range;
 
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 
+/// The longest line that is read as text (file-format §10): a block with a longer one is kept as
+/// raw text.
+pub const MAX_LINE_BYTES: usize = 1 << 20;
+
 /// What a top-level block is, in the terms of file-format.md §4.5. Anything NoteCraft does not
 /// map is `Other` and stays verbatim (a raw block).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

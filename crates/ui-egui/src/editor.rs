@@ -610,13 +610,18 @@ impl NotecraftApp {
     pub(crate) fn blocks(&self) -> Option<(&str, &[Block])> {
         let page = self.page.as_ref()?;
         match &page.body {
-            Body::Blocks(b) => Some((page.id.as_str(), b.as_slice())),
+            Body::Blocks(b) | Body::Cut(b) => Some((page.id.as_str(), b.as_slice())),
             Body::Missing(_) | Body::Conflicted(_) => None,
         }
     }
 
-    /// Whether the window can edit page text: a writable workspace and the text commands.
+    /// Whether the open page's text can be edited: not when only its first part is shown.
     pub(crate) fn can_edit(&self) -> bool {
+        !matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Cut(_))) && self.workspace_editable()
+    }
+
+    /// Whether the window can edit page text: a writable workspace and the text commands.
+    pub(crate) fn workspace_editable(&self) -> bool {
         self.workspace.as_ref().is_some_and(|w| !w.read_only)
             && [
                 "page.get",
@@ -1815,13 +1820,16 @@ impl NotecraftApp {
                 if styles.defs != defs {
                     *styles = Styles { defs, ..Styles::default() };
                 }
-                Body::Blocks(blocks)
+                if v.get("truncated") == Some(&json!(true)) { Body::Cut(blocks) } else { Body::Blocks(blocks) }
             }
             Err(e) => match e.details.get("reason").and_then(Value::as_str) {
                 Some("duplicate_id") => Body::Conflicted(Conflicted::duplicate(&e.details)),
                 Some("conflicted") => {
                     let source = self.session.run("page.get", &json!({ "page": id, "format": "source" }), &Actor::app());
                     let Ok(found) = source else { return Body::Missing(e.message) };
+                    if found.get("truncated") == Some(&json!(true)) {
+                        return Body::Missing(tr("This page is conflicted and over 10 MiB: resolve it in a text editor.").to_owned());
+                    }
                     let field = |key: &str| found.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
                     Body::Conflicted(Conflicted::Markers { path: field("path"), text: field("markdown") })
                 }
