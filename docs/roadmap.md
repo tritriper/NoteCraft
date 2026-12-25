@@ -47,7 +47,7 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 | US-L1-02 | Nested page tree | done |
 | US-L1-03 | Text blocks: paragraphs and headings | done |
 | US-L1-04 | Lists and to-dos | done |
-| US-L1-05 | Quote, callout, code, divider and toggle blocks | planned |
+| US-L1-05 | Quote, callout, code, divider and toggle blocks | done |
 | US-L1-06 | Images and attachments | planned |
 | US-L1-07 | Slash insertion menu | planned |
 | US-L1-08 | Reorder blocks | planned |

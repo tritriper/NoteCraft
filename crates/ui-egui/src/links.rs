@@ -639,7 +639,15 @@ impl NotecraftApp {
         let at = from - len;
         let without: String = text.chars().take(at).chain(text.chars().skip(to)).collect();
         let inside = self.spans_of(&without).iter().any(|s| s.whole.start < at && at < s.whole.end);
-        if inside || in_code(&text, at, to) || self.registry.get("text.setLink").is_none() {
+        if inside || in_code(&text, at, to) {
+            return;
+        }
+        self.open_mention_picker(n, at, len, text);
+    }
+
+    /// The page picker whose page takes the place of the `len` characters from `at` of block `n`.
+    pub(crate) fn open_mention_picker(&mut self, n: usize, at: usize, len: usize, text: String) {
+        if self.registry.get("text.setLink").is_none() {
             return;
         }
         let Some(block) = self.block_id(n) else { return };
