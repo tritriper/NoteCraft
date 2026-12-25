@@ -26,6 +26,8 @@ pub const UI_LINK_MENU: &str = "ui.linkMenu";
 pub const UI_TOGGLE_BLOCK: &str = "ui.toggleBlock";
 /// Opens the menu of the callout or code block at the caret.
 pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
+/// Opens the slash insertion menu at the caret.
+pub const UI_SLASH_MENU: &str = "ui.slashMenu";
 /// Shows the trash.
 pub const UI_TRASH: &str = "ui.trash";
 /// Shows the conflicted files.
@@ -91,7 +93,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 15] {
+fn specs() -> [CommandSpec; 16] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -114,6 +116,7 @@ fn specs() -> [CommandSpec; 15] {
         CommandSpec { shortcut: Some("Alt+Enter"), ..spec(UI_LINK_MENU, "Link options", ParamsSchema::NONE) },
         spec(UI_TOGGLE_BLOCK, "Open or close a toggle", ParamsSchema(&TOGGLE_FIELDS)),
         CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
+        spec(UI_SLASH_MENU, "Insert a block", ParamsSchema::NONE),
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         spec(UI_CONFLICTS, "Show conflicts", ParamsSchema(&CONFLICTS_FIELDS)),
         CommandSpec { shortcut: Some("F6"), ..spec(UI_FOCUS_NEXT, "Focus next region", ParamsSchema::NONE) },
