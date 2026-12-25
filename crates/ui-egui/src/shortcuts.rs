@@ -89,7 +89,10 @@ impl NotecraftApp {
                     found += lines.len();
                     ui.add_space(m.gap);
                     let heading = ui.strong(tr(place.label()));
-                    ctx.accesskit_node_builder(heading.id, |n| n.set_role(Role::Heading));
+                    ctx.accesskit_node_builder(heading.id, |n| {
+                        n.set_role(Role::Heading);
+                        n.set_label(tr(place.label()));
+                    });
                     for l in &lines {
                         self.shortcut_line(ui, l);
                     }

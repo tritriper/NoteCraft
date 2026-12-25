@@ -246,6 +246,8 @@ pub(crate) struct PageList {
     /// Nothing is marked until the arrows choose: Enter means something else.
     optional: bool,
     chosen: bool,
+    /// The arrows chose the entry marked: it is read, and not the field.
+    arrows: bool,
     found: Option<(String, Vec<(String, String)>)>,
 }
 
@@ -661,18 +663,21 @@ impl NotecraftApp {
     }
 
     /// The pages `list` finds, as buttons; arrows move and `enter` takes the one marked. Gives the
-    /// id of the page taken.
-    pub(crate) fn page_list(&mut self, ui: &mut Ui, list: &mut PageList, keys: (bool, bool), enter: bool) -> Option<String> {
+    /// id of the page taken. `field` is where the person types.
+    pub(crate) fn page_list(&mut self, ui: &mut Ui, list: &mut PageList, keys: (bool, bool), enter: bool, field: Id) -> Option<String> {
         if list.found.as_ref().is_none_or(|(q, _)| *q != list.query) {
             let mut found = self.find_pages(&list.query);
             found.truncate(PICKER_ROWS);
             list.found = Some((list.query.clone(), found));
             list.selected = 0;
             list.chosen = false;
+            list.arrows = false;
         }
         let found = list.found.as_ref().map(|f| f.1.clone()).unwrap_or_default();
         let count = found.len().max(1);
         let (down, up) = keys;
+        list.arrows |= down || up;
+        let read = list.arrows.then_some(field);
         if list.optional && !list.chosen && (down || up) {
             list.chosen = true;
             list.selected = if down { 0 } else { count - 1 };
@@ -685,13 +690,18 @@ impl NotecraftApp {
             let said = ui.label(tr("No page found"));
             ui.ctx().accesskit_node_builder(said.id, |n| n.set_live(egui::accesskit::Live::Polite));
         }
-        for (i, (id, title)) in found.iter().enumerate() {
-            let marked = !none && i == list.selected;
-            let text = if marked { egui::RichText::new(title).strong() } else { egui::RichText::new(title) };
-            if ui.add(egui::Button::new(text).selected(marked)).clicked() {
-                taken = Some(id.clone());
+        ui.scope(|ui| {
+            crate::spoken::list(ui, tr("Pages found"));
+            for (i, (id, title)) in found.iter().enumerate() {
+                let marked = !none && i == list.selected;
+                let text = if marked { egui::RichText::new(title).strong() } else { egui::RichText::new(title) };
+                let entry = ui.add(egui::Button::new(text).selected(marked));
+                crate::spoken::option(ui.ctx(), entry.id, marked, read);
+                if entry.clicked() {
+                    taken = Some(id.clone());
+                }
             }
-        }
+        });
         taken
     }
 
@@ -721,7 +731,7 @@ impl NotecraftApp {
             picker.new = false;
             ui.ctx().request_repaint();
         }
-        let Some(page) = self.page_list(ui, &mut picker.list, keys, enter) else {
+        let Some(page) = self.page_list(ui, &mut picker.list, keys, enter, id) else {
             self.editor.picker = Some(picker);
             return;
         };

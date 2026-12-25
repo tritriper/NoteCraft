@@ -1,5 +1,6 @@
 //! Acceptance tests of US-L0-07 (empty egui window and off-screen capture), US-L0-09 (control channel) and US-L1-24 (shell).
 mod a11y;
+mod a11y_states;
 mod clipboard;
 mod conflicts;
 mod containers;

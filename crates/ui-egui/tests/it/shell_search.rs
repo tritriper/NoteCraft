@@ -10,7 +10,7 @@ use notecraft_engine::IndexStatus;
 use notecraft_ui_egui::UI_PALETTE;
 
 fn listed(h: &egui_kittest::Harness<'static, notecraft_ui_egui::NotecraftApp>, title: &str) -> usize {
-    h.query_all_by_role(Role::Button).filter(|n| n.accesskit_node().label().as_deref() == Some(title)).count()
+    h.query_all_by_role(Role::ListBoxOption).filter(|n| n.accesskit_node().label().as_deref() == Some(title)).count()
 }
 
 #[test]
@@ -52,7 +52,7 @@ fn the_command_palette_does_not_run_a_search_whose_results_it_cannot_show() {
     press(&mut h, CMD_SHIFT, Key::P);
     h.get_by_role_and_label(Role::TextInput, "Search commands").type_text("search.query");
     h.run();
-    let entry = find(&h, Role::Button, "Search").expect("the command is listed");
+    let entry = find(&h, Role::ListBoxOption, "Search").expect("the command is listed");
     assert!(entry.accesskit_node().is_disabled());
     assert!(entry.accesskit_node().label().is_some_and(|l| l.contains("Mod+P")));
 }
