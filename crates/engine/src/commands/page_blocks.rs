@@ -656,13 +656,26 @@ pub(super) struct Open {
     plain: HashMap<usize, String>,
     /// The blocks `block.move` moves, with what they hold; empty for other commands.
     pub moved: Vec<Id>,
+    /// The quotes and callouts that may not get a paragraph as their first block, as they stood
+    /// before a move (see [`Open::without_room`]).
+    pub closed_to_paragraphs: Vec<Id>,
     /// Where the last writing that was refused first read back differently.
     stuck: Cell<Option<usize>>,
 }
 
 impl Open {
     pub(super) fn new(page: Page, text: String, doc: Document, nodes: Vec<Node>) -> Open {
-        Open { page, text, doc, nodes, removed_at: None, plain: HashMap::new(), moved: Vec::new(), stuck: Cell::new(None) }
+        Open {
+            page,
+            text,
+            doc,
+            nodes,
+            removed_at: None,
+            plain: HashMap::new(),
+            moved: Vec::new(),
+            closed_to_paragraphs: Vec::new(),
+            stuck: Cell::new(None),
+        }
     }
 
     pub(super) fn node(&self, i: usize) -> Option<&Node> {
@@ -785,8 +798,14 @@ impl Open {
             }
             break;
         }
-        let message = format!("this cannot be done here: {} would then be read differently; nothing was changed", self.named(first));
-        Err(invalid(field, &message).with_detail("reason", "unrepresentable"))
+        let neighbour = self.neighbour_at(first);
+        let what = neighbour.map_or_else(|| "the text".to_string(), Self::named);
+        let message = format!("this cannot be done here: {what} would then be read differently; nothing was changed");
+        let refused = invalid(field, &message).with_detail("reason", "unrepresentable");
+        Err(match neighbour {
+            Some(node) => refused.with_detail("block", node.id.to_string()),
+            None => refused,
+        })
     }
 
     /// Writes block `i` in its normal form, when it has one; returns the block as it was.
@@ -795,6 +814,11 @@ impl Open {
         let source = normal_form(block_kind(&node.content), node.old.as_deref()?)?;
         let read = Document::parse_fragment(&source);
         let before = node.clone();
+        // Tab-indented code is read as a block kept as written; fenced, it is code.
+        let fenced = matches!(node.content, Content::Raw(_)).then(|| read_code(&source)).flatten();
+        if let Some(code) = fenced {
+            node.content = Content::Code(code);
+        }
         match &mut node.content {
             Content::Raw(raw) => *raw = source.trim_end_matches(['\r', '\n']).to_string(),
             Content::Text(block) => *block = read.text_block(0)?,
@@ -806,12 +830,38 @@ impl Open {
         Some(before)
     }
 
-    /// What to call the block at or next to `at` that did not move.
-    fn named(&self, at: usize) -> String {
+    /// The block at or next to `at` that did not move.
+    fn neighbour_at(&self, at: usize) -> Option<&Node> {
         let near = [Some(at), at.checked_sub(1), at.checked_add(1)];
-        let Some(node) = near.into_iter().flatten().filter_map(|i| self.node(i)).find(|n| !self.moved.contains(&n.id)) else {
-            return "the text".to_string();
+        near.into_iter().flatten().filter_map(|i| self.node(i)).find(|n| !self.moved.contains(&n.id))
+    }
+
+    /// The quotes and callouts that have no text of their own, and hold blocks of which the first
+    /// is not a paragraph: a paragraph put before them would be read as that text. An empty one is
+    /// not among them: it takes a paragraph as Tab gives it one.
+    pub(super) fn without_room(&self) -> Vec<Id> {
+        let textless = |(i, n): (usize, &Node)| {
+            let Content::Box { wrap: Wrap::Quote | Wrap::Callout { .. }, text } = &n.content else { return None };
+            let first = self.node(i + 1).filter(|c| c.depth > n.depth)?;
+            // A placeholder that is written already makes room.
+            let held = n.old.as_deref().and_then(|o| read_container(o.trim_end_matches(['\r', '\n'])));
+            let placeholder = held.is_some_and(|c| Document::parse_fragment(&c.inner).text_block(0).is_some_and(|t| t.text.is_empty()));
+            (text.is_empty() && !placeholder && !first.content.is_paragraph()).then_some(n.id)
         };
+        self.nodes.iter().enumerate().filter_map(textless).collect()
+    }
+
+    /// Whether one of [`Open::closed_to_paragraphs`] now starts with a paragraph.
+    pub(super) fn needs_placeholder(&self) -> bool {
+        self.nodes.windows(2).any(|w| match w {
+            [holder, first] => first.depth > holder.depth && first.content.is_paragraph() && self.closed_to_paragraphs.contains(&holder.id),
+            _ => false,
+        })
+    }
+
+    /// What to call `node` in a message: its type and id. Its text is page content, which a
+    /// message must not carry (SPEC §10.2).
+    fn named(node: &Node) -> String {
         let fenced = node.old.as_deref().is_some_and(|o| o.trim_start().starts_with(['`', '~']));
         let what = match &node.content {
             Content::Code(_) if fenced => "the code block",
@@ -821,14 +871,9 @@ impl Open {
             Content::Text(t) if t.kind == TextKind::Paragraph => "the paragraph",
             Content::Text(_) => "the heading",
             Content::Box { .. } => "the quote, callout or toggle",
-            Content::Divider => return "the divider".to_string(),
+            Content::Divider => "the divider",
         };
-        let text = match &node.content {
-            Content::Raw(raw) => raw.as_str(),
-            _ => node.text().unwrap_or(""),
-        };
-        let line: String = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").chars().take(40).collect();
-        format!("{what} \"{line}\"")
+        format!("{what} (block {})", node.id)
     }
 
     /// The ids of the blocks as they are read back from `text`. Link reference definitions that

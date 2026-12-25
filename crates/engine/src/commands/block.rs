@@ -396,14 +396,12 @@ fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdE
             },
         }
     } else {
-        let body = open.render_moved(field)?;
-        // A paragraph first in a quote with no text of its own would need a placeholder.
-        if body.matches("&nbsp;").count() > open.text.matches("&nbsp;").count() {
+        if open.needs_placeholder() {
             let message =
                 "this cannot be done here: a paragraph would be taken for the text of the quote or callout that has none; nothing was changed";
             return Err(invalid(field, message).with_detail("reason", "unrepresentable"));
         }
-        body
+        open.render_moved(field)?
     };
     let text = final_text(ctx, open, body)?;
     if text != open.text {
@@ -1108,6 +1106,7 @@ fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     if too_low {
         return Err(invalid("parent", "blocks cannot nest deeper than 32 levels").with_detail("reason", "tooDeep"));
     }
+    open.closed_to_paragraphs = open.without_room();
     let moved: Vec<Node> = open
         .nodes
         .drain(i..end)

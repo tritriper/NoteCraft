@@ -11,7 +11,7 @@ pub fn parse(text: &str) -> Option<(Modifiers, Key)> {
             "Shift" => mods |= Modifiers::SHIFT,
             "Alt" => mods |= Modifiers::ALT,
             "Ctrl" => mods |= Modifiers::CTRL,
-            name if key.is_none() => key = Key::from_name(name),
+            name if key.is_none() => key = Some(Key::from_name(name)?),
             _ => return None,
         }
     }
@@ -56,5 +56,9 @@ mod tests {
         assert_eq!(parse("Mod+Shift+Z"), Some((Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)));
         assert_eq!(parse("Mod+"), None);
         assert_eq!(parse("Bogus"), None);
+        // A list is not one shortcut.
+        let both = "Mod+Shift+Up, Mod+Shift+Down";
+        assert_eq!(parse(both), None);
+        assert_eq!(parse_list(both), [Key::ArrowUp, Key::ArrowDown].map(|k| (Modifiers::COMMAND | Modifiers::SHIFT, k)));
     }
 }

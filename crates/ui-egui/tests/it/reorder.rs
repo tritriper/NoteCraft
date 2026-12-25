@@ -288,3 +288,11 @@ fn no_place_is_offered_where_the_type_of_the_block_would_refuse_it() {
     assert_eq!(p.body(), body);
     assert!(!said(&p).contains("cannot"), "nothing was tried: {}", said(&p));
 }
+
+#[test]
+fn a_paragraph_is_dragged_into_an_empty_callout() {
+    let mut p = Page::new("drag-empty", "> [!NOTE]\n\npara\n");
+    let callout = p.h.get_by_role(Role::Note).rect();
+    drag(&mut p, "para", |_, from| pos2(from.x + 16.0, callout.max.y - 2.0), false);
+    assert_eq!(p.body(), "> [!NOTE]\n> &nbsp;\n>\n> para\n", "{}", said(&p));
+}

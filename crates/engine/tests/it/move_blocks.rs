@@ -311,7 +311,11 @@ fn a_move_is_refused_and_names_the_neighbour_that_has_no_other_form() {
     let text = w.id(1);
     let e = w.err("block.move", json!({ "block": text, "delta": -1 }));
     assert_eq!((e.code, e.details["reason"].as_str()), (ErrorCode::InvalidParams, Some("unrepresentable")), "{e}");
-    assert!(e.message.contains("## h") || e.message.contains("\"a\""), "the neighbour is named: {e}");
+    // Named by type and id: the message is not marked as page text.
+    let named = e.details["block"].as_str().expect("the neighbour's id");
+    assert!(w.blocks().iter().any(|b| b["block"] == named && b["block"] != text.as_str()), "{e}");
+    assert!(e.message.contains(named), "{e}");
+    assert!(!e.message.contains("## h") && !e.message.contains("\"a\""), "{e}");
 }
 
 #[test]
@@ -353,4 +357,41 @@ fn a_move_that_would_nest_too_deep_is_refused() {
     let (deepest, x) = (w.id(31), w.id(32));
     let e = w.err("block.move", json!({ "block": x, "parent": deepest }));
     assert_eq!(e.details["reason"].as_str(), Some("tooDeep"), "{e}");
+}
+
+#[test]
+fn at_l1_08_e_tab_indented_code_is_fenced_like_any_indented_code() {
+    check("\tcode\n\n- a\n", 0, json!({ "after": "#1" }), "- a\n\n```\ncode\n```\n");
+    check("- a\n\ntext\n\n\tone\n\t\ttwo\n", 1, json!({ "delta": -1 }), "text\n\n- a\n\n```\none\n\ttwo\n```\n");
+    // Where it reads the same it stays as it is written.
+    check("\tcode\n\ntext\n", 0, json!({ "delta": 1 }), "text\n\n\tcode\n");
+}
+
+#[test]
+fn an_empty_list_item_moves_like_any_other() {
+    for (body, n, how) in [("- a\n  - b\n  -\n", 2, json!({ "delta": -1 })), ("- a\n-\n", 1, json!({ "parent": "#0" }))] {
+        let mut w = W::new(body);
+        let mut want = w.shape();
+        move_in(&mut w, n, how.clone());
+        if how["delta"].is_null() {
+            want[1] = "bulleted:1:".to_string();
+        } else {
+            want.swap(1, 2);
+        }
+        assert_eq!(w.shape(), want, "{body:?}: {:?}", w.body());
+        w.ok("edit.undo", json!({}));
+        assert_eq!(w.body(), body);
+    }
+}
+
+#[test]
+fn a_paragraph_moves_into_an_empty_quote_or_callout_as_tab_puts_it_there() {
+    for body in [">\n\npara\n", "> [!NOTE]\n\npara\n"] {
+        let mut tab = W::new(body);
+        let para = tab.id(1);
+        tab.ok("block.indent", json!({ "block": para }));
+        let mut w = W::new(body);
+        move_in(&mut w, 1, json!({ "parent": "#0" }));
+        assert_eq!(w.body(), tab.body(), "{body:?}");
+    }
 }

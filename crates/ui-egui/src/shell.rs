@@ -127,10 +127,12 @@ impl NotecraftApp {
             .registry
             .list()
             .into_iter()
-            .filter_map(|c| {
-                let (mods, key) = shortcut::parse(c.shortcut?)?;
-                let params = if c.id == UI_PALETTE { json!({ "mode": "commands" }) } else { json!({}) };
-                Some((c.id, mods, key, params))
+            .flat_map(|c| {
+                // A command may have a key for each way.
+                c.shortcut.map(shortcut::parse_list).unwrap_or_default().into_iter().map(move |(mods, key)| {
+                    let params = if c.id == UI_PALETTE { json!({ "mode": "commands" }) } else { json!({}) };
+                    (c.id, mods, key, params)
+                })
             })
             .collect();
         if self.command_enabled(UI_PALETTE) {

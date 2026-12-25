@@ -43,11 +43,15 @@ fn chord(shortcuts: &[(Modifiers, Key)], key: Key, mods: Modifiers) -> Option<i6
     Some(if way == 0 { -1 } else { 1 })
 }
 
-/// Whether block `holder` can take `child` under it, as `block.move` sees it. `first`: as its first
-/// block, which a paragraph cannot be in a quote or callout with no text of its own.
-fn holds(holder: &Block, child: &Block, first: bool) -> bool {
+/// Whether block `holder` can take `child` under it, as `block.move` sees it. `before`: the first
+/// block it holds now, when `child` would go before it. A paragraph cannot go before a block of
+/// another kind in a quote or callout with no text of its own: it would be read as that text.
+fn holds(holder: &Block, child: &Block, before: Option<BlockType>) -> bool {
     match holder.kind {
-        BlockType::Quote | BlockType::Callout => !(first && holder.text.is_empty() && child.kind == BlockType::Paragraph),
+        BlockType::Quote | BlockType::Callout => {
+            let taken_for_text = child.kind == BlockType::Paragraph && before.is_some_and(|k| k != BlockType::Paragraph);
+            !(holder.text.is_empty() && taken_for_text)
+        }
         BlockType::Toggle => true,
         BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_) => match child.kind {
             BlockType::Heading(_) => false,
@@ -94,12 +98,14 @@ pub(crate) fn drop_target(blocks: &[Block], rows: &[Row], dragged: usize, closed
     let Some(above) = above else { return Some(Target { params: json!({ "after": null }), line: line(0) }) };
     let a = blocks.get(above.n)?;
     let min = below.and_then(|r| blocks.get(r.n)).map_or(0, |b| b.depth);
-    let max = a.depth + usize::from(holds(a, moved, true) && !(a.kind == BlockType::Toggle && closed(&a.id)));
+    // The first block `above` holds, which a child of it would go before.
+    let first = blocks.get(above.n + 1).filter(|b| b.depth > a.depth).map(|b| b.kind);
+    let max = a.depth + usize::from(holds(a, moved, first) && !(a.kind == BlockType::Toggle && closed(&a.id)));
     let wanted = ((at.x - above.left) / indent).floor().max(0.0) as usize;
     let depth = (min..=max)
         .filter(|d| {
             let holder = |up| ancestor(blocks, above.n, up).and_then(|i| blocks.get(i));
-            d.checked_sub(1).is_none_or(|up| holder(up).is_some_and(|b| holds(b, moved, *d > a.depth)))
+            d.checked_sub(1).is_none_or(|up| holder(up).is_some_and(|b| holds(b, moved, first.filter(|_| *d > a.depth))))
         })
         .min_by_key(|d| d.abs_diff(wanted))?;
     let params = if depth > a.depth {
