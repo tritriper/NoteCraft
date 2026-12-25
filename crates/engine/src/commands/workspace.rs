@@ -76,7 +76,30 @@ fn info(ctx: &mut Ctx<'_>, _params: &Map<String, Value>) -> CmdResult {
     Ok(out)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 6] {
+/// `workspace.inspect`: the state of the session: what is open, where the selection is, what can be
+/// undone. The app window adds what only it knows.
+fn inspect(ctx: &mut Ctx<'_>, params: &Map<String, Value>) -> CmdResult {
+    if !ctx.session().is_open() {
+        return Ok(json!({ "open": false }));
+    }
+    let workspace = info(ctx, params)?;
+    let conflicts = if ctx.session().has_files() { super::conflict::list(ctx, params)? } else { json!({ "conflicts": [] }) };
+    let session = ctx.session();
+    let selection = session.selection().map(|s| {
+        let cell = s.cell.map(|(row, column)| json!({ "row": row, "column": column }));
+        json!({ "page": s.page.to_string(), "block": s.block.to_string(), "from": s.from, "to": s.to, "cell": cell })
+    });
+    Ok(json!({
+        "open": true,
+        "workspace": workspace,
+        "conflicts": conflicts.get("conflicts").and_then(Value::as_array).map_or(0, Vec::len),
+        "selection": selection,
+        "canUndo": session.can_undo(),
+        "canRedo": session.can_redo(),
+    }))
+}
+
+pub(crate) fn specs() -> [CommandSpec; 7] {
     [
         CommandSpec {
             id: "workspace.create",
@@ -128,6 +151,16 @@ pub(crate) fn specs() -> [CommandSpec; 6] {
             mutates: false,
             enabled: info_enabled,
             run: Handler::Apply(info),
+        },
+        CommandSpec {
+            id: "workspace.inspect",
+            label: "Describe the open workspace",
+            location: "File › Workspace state",
+            shortcut: None,
+            params: ParamsSchema::NONE,
+            mutates: false,
+            enabled: always,
+            run: Handler::Apply(inspect),
         },
         CommandSpec {
             id: "workspace.rescan",

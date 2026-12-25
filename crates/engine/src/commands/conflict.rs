@@ -16,7 +16,7 @@ fn enabled(s: &Session) -> Option<&'static str> {
 
 /// One entry per file and reason, in path order. `kind` is the kind of item: only pages until
 /// databases exist (US-L2).
-fn list(ctx: &mut Ctx<'_>, _params: &Map<String, Value>) -> CmdResult {
+pub(super) fn list(ctx: &mut Ctx<'_>, _params: &Map<String, Value>) -> CmdResult {
     let view = ctx.session().current_view()?;
     let duplicated = rescan::duplicated(&view);
     let mut found = Vec::new();

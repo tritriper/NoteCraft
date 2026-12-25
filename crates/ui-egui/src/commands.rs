@@ -30,6 +30,14 @@ pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 pub const UI_SLASH_MENU: &str = "ui.slashMenu";
 /// Asks for an image or a file to add after the block at the caret.
 pub const UI_ADD_FILE: &str = "ui.addFile";
+/// Clicks an element of the window (the control channel's `ui.click`).
+pub const UI_CLICK: &str = "ui.click";
+/// Presses a key in the window (the control channel's `ui.key`).
+pub const UI_KEY: &str = "ui.key";
+/// Types text in the window (the control channel's `ui.text`).
+pub const UI_TEXT: &str = "ui.text";
+/// The engine's command, to which the window adds what it shows.
+pub(crate) const WORKSPACE_INSPECT: &str = "workspace.inspect";
 /// Sets the theme.
 pub const UI_SET_THEME: &str = "ui.setTheme";
 /// Shows every keyboard shortcut.
@@ -55,6 +63,36 @@ static PALETTE_FIELDS: [Field; 1] = [Field {
     required: false,
     description: "pages (default): open a page by title; commands: run a command",
 }];
+
+const ELEMENT_ID: Field =
+    Field { name: "id", kind: Kind::String { max_len: 32 }, required: false, description: "the element's `id`, as ui.inspect gives it" };
+const ELEMENT_LABEL: Field =
+    Field { name: "label", kind: Kind::String { max_len: 10_000 }, required: false, description: "or its whole label, when only one element has it" };
+const ELEMENT_ROLE: Field =
+    Field { name: "role", kind: Kind::String { max_len: 64 }, required: false, description: "with `label`, or alone: its role" };
+static ELEMENT_FIELDS: [Field; 3] = [ELEMENT_ID, ELEMENT_LABEL, ELEMENT_ROLE];
+static KEY_FIELDS: [Field; 4] = [
+    Field {
+        name: "key",
+        kind: Kind::String { max_len: 64 },
+        required: true,
+        description: "a key, with what is held: Enter, Down, Mod+Shift+P (Mod is Ctrl, or Cmd on macOS)",
+    },
+    ELEMENT_ID,
+    ELEMENT_LABEL,
+    ELEMENT_ROLE,
+];
+static TEXT_FIELDS: [Field; 4] = [
+    Field {
+        name: "text",
+        kind: Kind::String { max_len: crate::drive::TEXT_MAX },
+        required: true,
+        description: "the text to type where the focus is, or in the element named, without line breaks",
+    },
+    ELEMENT_ID,
+    ELEMENT_LABEL,
+    ELEMENT_ROLE,
+];
 
 static THEME_FIELDS: [Field; 1] = [Field {
     name: "theme",
@@ -111,7 +149,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 20] {
+fn specs() -> [CommandSpec; 23] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -137,6 +175,9 @@ fn specs() -> [CommandSpec; 20] {
         CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
         spec(UI_SLASH_MENU, "Insert a block", ParamsSchema::NONE),
         spec(UI_ADD_FILE, "Add an image or a file…", ParamsSchema(&ADD_FILE_FIELDS)),
+        spec(UI_CLICK, "Click an element", ParamsSchema(&ELEMENT_FIELDS)),
+        spec(UI_KEY, "Press a key", ParamsSchema(&KEY_FIELDS)),
+        spec(UI_TEXT, "Type text", ParamsSchema(&TEXT_FIELDS)),
         spec(UI_SET_THEME, "Set the theme", ParamsSchema(&THEME_FIELDS)),
         CommandSpec { shortcut: Some("F1"), ..spec(UI_SHORTCUTS, "Keyboard shortcuts", ParamsSchema::NONE) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),

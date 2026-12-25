@@ -27,11 +27,9 @@ struct Window {
 impl eframe::App for Window {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if self.host.listening() {
-            // Requests are answered on this thread, between frames (never from the server thread).
-            self.host.poll();
             ui.ctx().request_repaint_after(CONTROL_TICK);
         }
-        self.host.app_mut().ui(ui);
+        self.host.ui(ui);
         #[cfg(not(target_arch = "wasm32"))]
         self.file_dialogs(frame);
         #[cfg(target_arch = "wasm32")]

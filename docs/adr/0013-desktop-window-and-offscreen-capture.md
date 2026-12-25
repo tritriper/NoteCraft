@@ -54,7 +54,7 @@ Status: accepted (US-L0-07). Reversible.
     (`UI_LOCK_WAIT`), then answers `disabled`/`locked`, so the window never freezes on the lock. Methods: `engine.execute`
     (`command`, `params`), `engine.commands`, `ui.screenshot`, `ui.inspect` (the accessibility tree as JSON), any other
     name as a command id. `workspace.inspect`, `ui.click`, `ui.key`, `ui.text` answer `disabled` with
-    `details.reason: "notImplemented"` until US-L1-29 (rule 15).
+    `details.reason: "notImplemented"` until US-L1-29 (rule 15), which made them act (2026-12-25).
 12. **Limits.** The channel is not confined to automation roots (it is the person's own session, behind a token only
     they can read); `ui.screenshot` without `path` is refused by the command's schema (spec: `path?`).
 

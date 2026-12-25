@@ -7,7 +7,7 @@ use notecraft_engine::{CommandSpec, Kind, Registry, Session, fold};
 use serde_json::{Map, Value, json};
 
 use crate::app::{Focus, tr};
-use crate::commands::{UI_INSPECT, UI_SCREENSHOT, UI_SET_THEME};
+use crate::commands::{UI_CLICK, UI_INSPECT, UI_KEY, UI_SCREENSHOT, UI_SET_THEME, UI_TEXT, WORKSPACE_INSPECT};
 use crate::theme::ThemeChoice;
 
 /// Commands the palette will not run, with the reason it shows.
@@ -21,7 +21,7 @@ const REFUSED: [(&str, &str); 6] = [
 ];
 
 /// Window commands meant for automation, not for a person at the palette.
-const HIDDEN: [&str; 2] = [UI_INSPECT, UI_SCREENSHOT];
+const HIDDEN: [&str; 6] = [UI_INSPECT, UI_SCREENSHOT, UI_CLICK, UI_KEY, UI_TEXT, WORKSPACE_INSPECT];
 
 pub enum Invocation {
     /// Runs now with these parameters.
