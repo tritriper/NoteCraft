@@ -5,6 +5,7 @@
 
 use notecraft_model::emoji::is_single_emoji;
 
+use crate::text::has_long_line;
 use crate::{BlockKind, Document, TextError};
 
 /// The five callout kinds.
@@ -401,7 +402,7 @@ fn write_toggle(title: &str, inner: &str, old: Option<&str>) -> String {
 /// hold it: lazy continuation lines, a tab after a quote mark, a lone CR, a `<details>` with other
 /// attributes or with anything on the summary's line.
 pub fn read_container(src: &str) -> Option<Container> {
-    if lone_cr(src) {
+    if lone_cr(src) || has_long_line(src) {
         return None;
     }
     if src.starts_with('<') { read_toggle(src) } else { read_quote(src) }
@@ -412,6 +413,9 @@ pub fn read_container(src: &str) -> Option<Container> {
 pub fn write_container(wrap: &Wrap, inner: &str, old: Option<&str>) -> Result<String, TextError> {
     if lone_cr(inner) {
         return Err(TextError::Unrepresentable);
+    }
+    if has_long_line(inner) {
+        return Err(TextError::LineTooLong);
     }
     let out = match wrap {
         Wrap::Toggle { title } => {
@@ -461,7 +465,7 @@ fn unindent(line: &str, n: usize) -> &str {
 /// The code block that `src` is: fenced with its closing fence, or indented by four spaces. `None`
 /// for a fence left open, tab indentation or a lone CR.
 pub fn read_code(src: &str) -> Option<Code> {
-    if lone_cr(src) {
+    if lone_cr(src) || has_long_line(src) {
         return None;
     }
     let texts: Vec<&str> = lines(src).iter().map(|l| split_end(l).0).collect();
@@ -490,6 +494,9 @@ pub fn write_code(code: &Code, old: Option<&str>) -> Result<String, TextError> {
     let Code { language, code } = code;
     if code.contains('\r') || language.contains(|c: char| c.is_control()) || language.trim() != language {
         return Err(TextError::Unrepresentable);
+    }
+    if has_long_line(code) {
+        return Err(TextError::LineTooLong);
     }
     let was = old.and_then(|o| {
         let all = lines(o);

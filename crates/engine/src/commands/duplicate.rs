@@ -13,8 +13,8 @@ use notecraft_model::{Id, order, short_id, slug};
 use serde_json::{Map, Value, json};
 
 use super::page::{
-    barred, depth_check, folded_names, folders_of_file, keyed_text, read_text, required_id, rev_of, stage_rewrites, timestamp, unreadable,
-    unsupported_order,
+    barred, depth_check, folded_names, folders_of_file, front_matter_too_large, keyed_text, read_text, required_id, rev_of, stage_rewrites,
+    timestamp, unreadable, unsupported_order,
 };
 use super::tree::{FILE_MAX, MOVE_BYTES_MAX, OPS_MAX, files_below, resolver, rewritable, rewrite_copy};
 use crate::conflicts;
@@ -126,6 +126,9 @@ fn copy_text(ctx: &Ctx<'_>, page: &Page, text: &str, id: Id, keys: &[(&str, Stri
     let created = timestamp(id.timestamp_ms())?;
     for (key, value) in std::iter::once(&("created", created)).chain(keys) {
         out = frontmatter::set_key(&out, key, Some(value)).map_err(|e| {
+            if e == frontmatter::FrontMatterError::TooLarge {
+                return front_matter_too_large(&page.path);
+            }
             CmdError::new(ErrorCode::ReadOnly, format!("{}: the front matter cannot take the copy's keys ({e})", page.path))
                 .with_detail("reason", "oversized")
                 .with_detail("path", page.path.as_str())

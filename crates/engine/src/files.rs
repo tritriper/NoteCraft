@@ -45,6 +45,11 @@ pub trait Files {
             b
         }))
     }
+    /// Whether a file holds Git conflict markers, whatever its size. The default reads the whole
+    /// file.
+    fn marked(&self, path: &str) -> Result<bool, FileError> {
+        Ok(self.read(path)?.is_some_and(|b| crate::conflicts::marked(&b)))
+    }
     /// The size and modification time of a file, as an opaque text that changes when either
     /// does; `None` when it does not exist or the port does not know. The default does not.
     fn stamp(&self, _path: &str) -> Result<Option<String>, FileError> {
@@ -157,6 +162,10 @@ impl Files for DiskFiles {
 
     fn read_head(&self, path: &str, max: usize) -> Result<Option<Vec<u8>>, FileError> {
         self.0.read_head(&rel(path)?, max).map_err(|e| file_error(path, &e))
+    }
+
+    fn marked(&self, path: &str) -> Result<bool, FileError> {
+        self.0.has_conflict_markers(&rel(path)?).map_err(|e| file_error(path, &e))
     }
 
     fn stamp(&self, path: &str) -> Result<Option<String>, FileError> {

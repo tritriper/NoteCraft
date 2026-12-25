@@ -11,6 +11,7 @@ use notecraft_store::{PathError, RelPath};
 use serde_json::{Value, json};
 
 use crate::adopted::adopted_id;
+use crate::commands::TITLE_MAX;
 use crate::ctx::Ctx;
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{DirEntry, DiskFiles, EntryKind, Files};
@@ -175,6 +176,17 @@ pub(crate) fn conflict_ids(text: &str) -> Vec<Id> {
 /// [`read_page`] of bytes already read. A conflicted file keeps its id when both sides give the
 /// same one; when they do not, it goes by the derived id until it is resolved.
 pub(crate) fn identify(bytes: &[u8], path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
+    let mut found = identify_whole(bytes, path, workspace_id)?;
+    // A title over the limit is shown cut; the file keeps it (file-format §10).
+    if let Some(title) = found.1.title.as_mut()
+        && let Some((at, _)) = title.char_indices().nth(TITLE_MAX)
+    {
+        title.truncate(at);
+    }
+    Some(found)
+}
+
+fn identify_whole(bytes: &[u8], path: &str, workspace_id: Option<&str>) -> Option<(Id, Meta, Option<Adopted>)> {
     let text = String::from_utf8_lossy(bytes);
     let stem = path.rsplit('/').next().and_then(strip_md).unwrap_or_default();
     let derived = || {

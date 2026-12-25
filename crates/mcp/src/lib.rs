@@ -60,12 +60,15 @@ pub fn serve(config: ServeConfig, input: impl BufRead, output: impl Write) -> Re
     session.set_roots(Some(roots));
     session.set_process(Process::Mcp);
     session.set_lock_wait(config.lock_wait);
+    // What the open found is told with the first answer: the agent did not ask for it.
+    let mut unsaid = Vec::new();
     if let Some(path) = &config.workspace {
-        session.run("workspace.open", &json!({ "path": path }), &Actor::mcp(None)).map_err(ServeError::Setup)?;
+        let opened = session.run("workspace.open", &json!({ "path": path }), &Actor::mcp(None)).map_err(ServeError::Setup)?;
+        unsaid.extend(opened.get("notices").and_then(Value::as_array).into_iter().flatten().cloned());
     }
     let info = Info { name: "notecraft", title: "NoteCraft", version: env!("CARGO_PKG_VERSION"), max_line: MAX_REQUEST };
     let names = Arc::new(Mutex::new(ClientNames::default()));
-    let tools = EngineTools { session, names: Arc::clone(&names) };
+    let tools = EngineTools { session, names: Arc::clone(&names), unsaid };
     let mut server = Server::new(info, tools).with_options(Options { strict_request_ids: true, ..Options::default() });
     server.serve(Sniffer::new(input, names), output).map_err(ServeError::Io)
 }
@@ -176,6 +179,8 @@ impl<R: BufRead> BufRead for Sniffer<R> {
 struct EngineTools {
     session: Session,
     names: Arc<Mutex<ClientNames>>,
+    /// Notices of the open not told yet.
+    unsaid: Vec<Value>,
 }
 
 const INSTRUCTIONS: &str = "NoteCraft: pages, databases and tasks in a folder. list_commands shows every command with its \
@@ -299,7 +304,15 @@ impl Tools for EngineTools {
         match catch_unwind(AssertUnwindSafe(|| dispatch(session, name, args, &actor))) {
             // The command registry's own words: nothing from a file.
             Ok(Ok(value)) if name == "list_commands" => listing(value),
-            Ok(Ok(value)) => ok(&value, summary(name, args), page_of(args)),
+            Ok(Ok(mut value)) => {
+                if !self.unsaid.is_empty()
+                    && let Some(o) = value.as_object_mut()
+                    && let Some(list) = o.entry("notices").or_insert_with(|| json!([])).as_array_mut()
+                {
+                    list.append(&mut self.unsaid);
+                }
+                ok(&value, summary(name, args), page_of(args))
+            }
             Ok(Err(error)) => {
                 let page = marker_page(session, args, &actor);
                 failure(&error, page.as_deref())
@@ -571,5 +584,42 @@ fn clip_strings(value: &mut Value) {
         Value::Array(items) => items.iter_mut().for_each(clip_strings),
         Value::Object(map) => map.values_mut().for_each(clip_strings),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // US-L1-21: what `--workspace` found at open reaches the agent, once.
+    #[test]
+    fn the_notices_of_the_open_come_with_the_first_answer() {
+        let root = std::env::temp_dir().join(format!("notecraft-mcp-open-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let project = root.join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut session = Session::new(Registry::builtin());
+        session.run("workspace.create", &json!({ "path": project }), &Actor::app()).unwrap();
+        // A front matter that cannot be read: a notice of the open.
+        std::fs::write(project.join("notecraft/pages/odd.md"), "---\ntitle: a\nstray\n---\n").unwrap();
+        drop(session);
+
+        let info = |id: u64| json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": "execute", "arguments": { "command": "workspace.info" } } });
+        let start = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } });
+        let input = format!("{start}\n{}\n{}\n", info(1), info(2));
+        let config = ServeConfig {
+            registry: Registry::builtin(),
+            read_root: root.clone(),
+            write_root: root.clone(),
+            workspace: Some(project.to_string_lossy().into_owned()),
+            lock_wait: Duration::from_secs(1),
+        };
+        let mut output = Vec::new();
+        serve(config, input.as_bytes(), &mut output).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let answers: Vec<Value> = String::from_utf8(output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        let notices = |n: usize| answers[n]["result"]["structuredContent"]["notices"].clone();
+        assert_eq!(notices(1)[0]["code"], json!("front_matter_unreadable"), "{}", answers[1]);
+        assert_eq!(notices(2), Value::Null);
     }
 }
