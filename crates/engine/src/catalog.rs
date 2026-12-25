@@ -97,7 +97,13 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-BL-04", mode: "P", lot: "L1", summary: "To-dos", commands: &["block.setChecked"] },
     Row { feature: "F-BL-05", mode: "P", lot: "L1", summary: "Quote", commands: &["block.insert"] },
     Row { feature: "F-BL-06", mode: "P", lot: "L1", summary: "Callout (kind and optional emoji)", commands: &["block.insert", "block.setProps"] },
-    Row { feature: "F-BL-07", mode: "P", lot: "L1", summary: "Code block with language and highlighting", commands: &["block.setProps"] },
+    Row {
+        feature: "F-BL-07",
+        mode: "P",
+        lot: "L1",
+        summary: "Code block with language and highlighting",
+        commands: &["block.setProps", "text.indentLines", "text.outdentLines"],
+    },
     Row { feature: "F-BL-08", mode: "P", lot: "L1", summary: "Divider", commands: &["block.insert"] },
     Row { feature: "F-BL-09", mode: "P", lot: "L1", summary: "Toggle (collapsible block with children)", commands: &["block.insert"] },
     Row { feature: "F-BL-10", mode: "P", lot: "L1", summary: "Image (copied into the workspace)", commands: &["attachment.add"] },
@@ -138,6 +144,7 @@ pub const ROWS: &[Row] = &[
     Row { feature: "F-UI-02", mode: "P", lot: "L1", summary: "Sidebar page tree and page editor", commands: &["ui.openPage", "ui.sidebar"] },
     Row { feature: "F-GT-10", mode: "P", lot: "L1", summary: "Adopt foreign Markdown files", commands: &["workspace.rescan"] },
     Row { feature: "F-BL-20", mode: "P", lot: "L1", summary: "Lazy block ids", commands: &["block.link"] },
+    Row { feature: "F-BL-23", mode: "P", lot: "L5", summary: "Toggle headings", commands: &["block.insert"] },
     Row { feature: "F-PG-10", mode: "P", lot: "L1", summary: "Order keys after merges", commands: &["page.move"] },
     Row { feature: "F-SR-05", mode: "all", lot: "L1", summary: "Accent- and case-insensitive search", commands: &["search.query"] },
     Row { feature: "F-GT-11", mode: "all", lot: "L1", summary: "Reader limits, pathological corpus, fuzzing", commands: &[] },
@@ -324,7 +331,7 @@ pub const ROWS: &[Row] = &[
 pub const NOT_YET: &[(&str, &str)] = &[
     ("F-DB-03", "rows are L2"),
     ("F-GT-06", "the rebuildable cache is US-L2-14"),
-    ("F-BL-07", "a code block takes a language, but it is shown as plain text: there is no highlighter yet"),
+    ("F-BL-23", "toggle headings are US-L5-31; until then they are kept and shown as source"),
     ("F-GT-07", "conflicted rows, schemas and views arrive with databases (L2); only pages are detected"),
 ];
 
@@ -394,8 +401,8 @@ mod tests {
         assert!(registry.get("page.move").is_some());
         assert!(covered(&registry).contains(&("F-PG-04", true)));
         assert!(registry.get("block.setProps").is_some());
-        assert!(covered(&registry).contains(&("F-BL-07", false)), "code is not highlighted yet");
-        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-BL-07" && !c.covered));
+        assert!(covered(&registry).contains(&("F-BL-23", false)), "toggle headings have not landed");
+        assert!(coverage(&registry, &|_| true).iter().any(|c| c.feature == "F-BL-23" && !c.covered));
     }
 
     #[test]

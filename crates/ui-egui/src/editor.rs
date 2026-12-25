@@ -154,6 +154,7 @@ pub(crate) struct EditorState {
     pub(crate) picker: Option<Picker>,
     /// How the texts drawn are styled.
     styles: RefCell<Styles>,
+    pub(crate) colours: RefCell<crate::highlight::Cache>,
     /// The question before an address opens.
     pub(crate) ask: Option<Ask>,
     /// Marks chosen on the empty line, where there is no caret to arm them at yet.
@@ -1344,6 +1345,7 @@ impl NotecraftApp {
         }
         let Some((page, blocks)) = self.blocks().map(|(p, b)| (p.to_owned(), b.to_vec())) else { return };
         self.editor.styles.get_mut().next_frame();
+        self.editor.colours.get_mut().next_frame();
         let m = self.metrics;
         let editable = self.can_edit();
         let caret = self.caret();
@@ -1444,6 +1446,7 @@ impl NotecraftApp {
             let moved = caret != self.editor.seen;
             let text = block.filter(|_| !raw && !code && !divider);
             let drawn = text.map(|_| galley.clone());
+            let galley = crate::highlight::coloured(self, ui, block, rect, galley);
             let caret_galley = galley.clone();
             self.paint_block(ui, Placed { rect, origin, galley }, block, Shown { selection, focused, moved });
             if let Some(bold) = bold {
