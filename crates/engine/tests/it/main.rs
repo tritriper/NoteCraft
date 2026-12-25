@@ -31,6 +31,7 @@ mod params;
 mod registry;
 mod rename_file;
 mod roundtrip;
+mod sample;
 mod search;
 mod section;
 mod source_mode;

@@ -29,6 +29,7 @@ mod picture;
 mod registry;
 mod rescan;
 mod roots;
+mod sample;
 mod schema;
 mod search;
 mod session;

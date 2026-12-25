@@ -2157,6 +2157,9 @@ impl NotecraftApp {
                 BlockType::Toggle => (Role::Paragraph, None, tr("Empty toggle")),
                 _ => (Role::Paragraph, None, tr("Empty paragraph")),
             },
+            None if self.blocks().is_some_and(|(_, b)| b.is_empty()) => {
+                (Role::Paragraph, None, tr("Empty page. Write here, or type / to add a heading, a list, an image…"))
+            }
             None => (Role::Paragraph, None, tr("New paragraph")),
         };
         let name = if text.is_empty() { name } else { text };
@@ -2276,7 +2279,9 @@ impl NotecraftApp {
         if block.is_none() {
             let muted = self.colour(C::TextMuted, text);
             let hint = pos2(origin.x + m.gap, rect.center().y);
-            ui.painter().text(hint, egui::Align2::LEFT_CENTER, tr("New paragraph"), FontId::proportional(m.body_size), muted);
+            let empty = self.blocks().is_some_and(|(_, b)| b.is_empty());
+            let said = if empty { tr("Write here, or type / to add a heading, a list, an image…") } else { tr("New paragraph") };
+            ui.painter().text(hint, egui::Align2::LEFT_CENTER, said, FontId::proportional(m.body_size), muted);
         }
         self.paint_text(ui, at, state);
     }

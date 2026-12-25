@@ -29,6 +29,7 @@ pub(crate) struct Opened {
 pub(crate) fn run(session: &mut Session, which: Lifecycle, params: &Map<String, Value>) -> CmdResult {
     match which {
         Lifecycle::Create => create(session, params),
+        Lifecycle::Sample => crate::sample::open(session, params, create),
         Lifecycle::Open => open(session, params),
         Lifecycle::Close => {
             if session.is_open() {
@@ -71,6 +72,11 @@ fn check_roots(session: &Session, project: &Project, create: bool) -> Result<(),
         confine(&folder, roots.write())?;
     }
     Ok(())
+}
+
+/// Whether the roots let a workspace be made in the folder `path` names.
+pub(crate) fn may_create(session: &Session, params: &Map<String, Value>) -> Result<(), CmdError> {
+    check_roots(session, &Project::new(project_dir(params)?), true)
 }
 
 fn writable(session: &Session, dir: &Path) -> bool {

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use egui::accesskit::Role;
 use egui::{ColorImage, FontId, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
-use notecraft_engine::Actor;
+use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode};
 use serde_json::{Value, json};
 
 use crate::app::{NotecraftApp, tr};
@@ -20,10 +20,23 @@ use crate::reorder::Row;
 pub enum Pick {
     Image,
     File,
+    /// The folder of a workspace to open.
+    OpenFolder,
+    /// A folder to make a workspace in.
+    NewFolder,
+    /// A folder to put the sample workspace in.
+    SampleFolder,
 }
 
 /// Opens a file with the program the system has for it; an error says why it cannot.
 pub type Opener = Box<dyn FnMut(&Path) -> Result<(), String>>;
+
+/// Where what is chosen goes.
+enum Target {
+    /// The page, and the block it goes after.
+    Page(String, Option<String>),
+    Folder(Pick),
+}
 
 /// What the desktop does for the window with files. Without it (the web, a test) nothing is offered.
 #[derive(Default)]
@@ -33,8 +46,8 @@ pub(crate) struct FileHelp {
     pub(crate) opener: Option<Opener>,
     /// The dialog asked for and not shown yet.
     asked: Option<Pick>,
-    /// Where what is chosen goes: the page, and the block it goes after.
-    target: Option<(String, Option<String>)>,
+    /// What the answer is for.
+    target: Option<Target>,
 }
 
 /// The question before a file that may be a program opens.
@@ -84,11 +97,20 @@ impl NotecraftApp {
     /// The answer of the file dialog: the files chosen, none when it was closed, or why there was
     /// no dialog.
     pub fn picked(&mut self, answer: Result<Vec<PathBuf>, String>) {
-        let Some((page, after)) = self.file_help.target.take() else { return };
+        let Some(target) = self.file_help.target.take() else { return };
         let paths = match answer {
             Ok(paths) => paths,
             Err(why) => {
                 self.status = format!("{}: {why}", tr("The file dialog could not be shown"));
+                return;
+            }
+        };
+        let (page, after) = match target {
+            Target::Page(page, after) => (page, after),
+            Target::Folder(pick) => {
+                if let Some(folder) = paths.first() {
+                    self.folder_picked(pick, folder);
+                }
                 return;
             }
         };
@@ -106,9 +128,21 @@ impl NotecraftApp {
             return false;
         }
         let Some(page) = self.page.as_ref().map(|p| p.id.clone()) else { return false };
-        self.file_help.target = Some((page, n.and_then(|n| self.block_id(n))));
+        self.file_help.target = Some(Target::Page(page, n.and_then(|n| self.block_id(n))));
         self.file_help.asked = Some(pick);
         true
+    }
+
+    /// Asks for the folder of a workspace.
+    pub(crate) fn ask_for_folder(&mut self, pick: Pick) -> CmdResult {
+        if !self.file_help.dialogs {
+            self.status =
+                tr("Choosing a folder from the window is not available yet. Use `notecraft run workspace.open` or `workspace.create`.").to_owned();
+            return Err(CmdError::new(ErrorCode::Unsupported, self.status.clone()).with_detail("reason", "not_available_yet"));
+        }
+        self.file_help.target = Some(Target::Folder(pick));
+        self.file_help.asked = Some(pick);
+        Ok(json!({ "open": true }))
     }
 
     /// Adds files (`path`, or `data` and `name`) one after the other, the first after the block

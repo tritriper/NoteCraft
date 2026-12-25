@@ -390,7 +390,7 @@ fn an_open_page_is_not_marked_read_only_and_offers_a_line_to_type_on() {
     let doc = item(&h, Role::Document, "Alpha");
     // A document node is read-only by default for assistive technology; the line inside says it can be typed on.
     assert!(!doc.accesskit_node().data().is_read_only(), "no read-only flag");
-    let line = h.get_by_role_and_label(Role::Paragraph, "New paragraph");
+    let line = h.get_by_role_and_label(Role::Paragraph, "Empty page. Write here, or type / to add a heading, a list, an image…");
     assert_eq!(line.accesskit_node().description().as_deref(), Some("Editable text"));
 }
 
