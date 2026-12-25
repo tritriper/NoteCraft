@@ -27,6 +27,7 @@ mod shortcut;
 mod slash;
 mod source;
 mod structure;
+mod tables;
 mod tree;
 mod watch;
 

@@ -267,20 +267,24 @@ fn a_conflicted_page_says_why_blocks_do_not_move() {
 
 #[test]
 fn no_place_is_offered_where_the_type_of_the_block_would_refuse_it() {
-    // A table stands under no list item: further in, the drop still lands beside the item.
-    let table = "| t |\n|---|\n| 1 |";
-    let mut p = Page::new("drag-type", &format!("- a\n\nx\n\n{table}\n"));
-    p.h.hover_at(rect(&p, table).center());
-    p.h.run();
-    let from = p.h.get_by_label(&format!("Move block: {table}")).rect().center();
-    let to = at(&p, from, "a", true, 1.0);
-    p.h.drag_at(from);
-    p.h.run();
-    p.h.hover_at(to);
-    p.h.run();
-    p.h.drop_at(to);
-    p.h.run();
-    assert_eq!(p.body(), format!("- a\n\n{table}\n\nx\n"), "{}", said(&p));
+    // HTML stands under no list item: further in, the drop still lands beside the item. A table does.
+    for (moved, name, inside) in [("<div>x</div>", "<div>x</div>", false), ("| t |\n|---|\n| 1 |", "Table", true)] {
+        let mut p = Page::new("drag-type", &format!("- a\n\nx\n\n{moved}\n"));
+        let role = if inside { Role::Cell } else { Role::Code };
+        let block = p.h.get_by_role(role).rect();
+        p.h.hover_at(block.center());
+        p.h.run();
+        let from = p.h.get_by_label(&format!("Move block: {name}")).rect().center();
+        let to = at(&p, from, "a", true, 1.0);
+        p.h.drag_at(from);
+        p.h.run();
+        p.h.hover_at(to);
+        p.h.run();
+        p.h.drop_at(to);
+        p.h.run();
+        let want = if inside { "- a\n\n  | t |\n  |---|\n  | 1 |\n\nx\n".to_owned() } else { format!("- a\n\n{moved}\n\nx\n") };
+        assert_eq!(p.body(), want, "{}", said(&p));
+    }
     // Nor is a paragraph offered the first place of a callout that has no text of its own.
     let body = "> [!TIP]\n> - one\n\npara\n";
     let mut p = Page::new("drag-first", body);

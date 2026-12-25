@@ -34,6 +34,6 @@ fn page_get_and_block_insert_work_from_the_command_line_and_text_commands_are_di
     let typed = run(&p, "text.insert", json!({ "text": "x" }));
     assert_ne!(typed.code, 0);
     assert_eq!(typed.error_code(), "disabled");
-    let later = run(&p, "block.insert", json!({ "page": page, "type": "table" }));
+    let later = run(&p, "block.insert", json!({ "page": page, "type": "image" }));
     assert_eq!(later.error_code(), "invalid_params");
 }

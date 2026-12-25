@@ -8,6 +8,7 @@ use std::collections::HashSet;
 
 use crate::app::{NotecraftApp, tr};
 use crate::editor::{Block, BlockType, MARKS, has_view};
+use crate::tables::ACTIONS;
 
 /// The callout kinds as `block.setProps` names them, with what the window calls them.
 pub(crate) const CALLOUT_KINDS: [(&str, &str); 5] =
@@ -64,6 +65,7 @@ pub(crate) fn header(block: &Block) -> Option<String> {
         // Its emoji is in its text.
         BlockType::Callout => Some(kind_name(&block.info).to_owned()),
         BlockType::Code => Some(format!("{}: {}", tr("Language"), language_name(&block.info))),
+        BlockType::Table => Some(tr("Table").to_owned()),
         _ => None,
     }
 }
@@ -182,6 +184,9 @@ impl NotecraftApp {
             ui.ctx().request_repaint();
             return;
         }
+        if kind == BlockType::Table {
+            return self.table_menu(ui, n, menu);
+        }
         let options: &[(&str, &str)] = match kind {
             BlockType::Callout => &CALLOUT_KINDS,
             BlockType::Code => &LANGUAGES,
@@ -212,22 +217,7 @@ impl NotecraftApp {
                 icon = Some(menu.icon.trim().to_owned());
             }
         }
-        let mut pressed = None;
-        if kind != BlockType::Code {
-            let on = self.caret_format().0;
-            ui.horizontal_wrapped(|ui| {
-                for (i, ((mark, _), name)) in MARKS.iter().zip(["Bold", "Italic", "Strikethrough", "Code"]).enumerate() {
-                    let resp = ui.add(egui::Button::new(tr(name)).selected(on.contains(mark)));
-                    if menu.new && options.is_empty() && i == 0 {
-                        resp.request_focus();
-                        resp.scroll_to_me(None);
-                    }
-                    if resp.clicked() {
-                        pressed = Some(*mark);
-                    }
-                }
-            });
-        }
+        let pressed = if kind == BlockType::Code { None } else { self.mark_buttons(ui, menu.new && options.is_empty()) };
         if menu.new {
             menu.new = false;
             ui.ctx().request_repaint();
@@ -243,6 +233,59 @@ impl NotecraftApp {
         }
         if done || pressed.is_some() {
             self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
+        } else {
+            self.editor.block_menu = Some(menu);
+        }
+    }
+
+    /// The marks, those of the selection or at the caret pressed; the one clicked is given back.
+    fn mark_buttons(&self, ui: &mut Ui, focus: bool) -> Option<&'static str> {
+        let on = self.caret_format().0;
+        let mut pressed = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, ((mark, _), name)) in MARKS.iter().zip(["Bold", "Italic", "Strikethrough", "Code"]).enumerate() {
+                let resp = ui.add(egui::Button::new(tr(name)).selected(on.contains(mark)));
+                if focus && i == 0 {
+                    resp.request_focus();
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    pressed = Some(*mark);
+                }
+            }
+        });
+        pressed
+    }
+
+    /// The menu of a table: its rows and columns, at the caret's cell.
+    fn table_menu(&mut self, ui: &mut Ui, n: usize, mut menu: BlockMenu) {
+        let mut taken = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, (name, command, after)) in ACTIONS.into_iter().enumerate() {
+                let resp = ui.button(tr(name));
+                if menu.new && i == 0 {
+                    resp.request_focus();
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    taken = Some((command, after));
+                }
+            }
+        });
+        let pressed = self.mark_buttons(ui, false);
+        if menu.new {
+            menu.new = false;
+            ui.ctx().request_repaint();
+        }
+        if let Some(mark) = pressed {
+            self.press_mark(mark);
+            self.editor.refocus = Some(n);
+            ui.ctx().request_repaint();
+        } else if taken.is_some_and(|(command, after)| self.table_action(n, command, after)) {
+            // A deleted table leaves the focus to what follows it.
+            let count = self.blocks().map_or(0, |(_, b)| b.len());
+            self.editor.refocus = (n..=count).find(|i| self.editable_at(*i)).or(Some(n));
             ui.ctx().request_repaint();
         } else {
             self.editor.block_menu = Some(menu);

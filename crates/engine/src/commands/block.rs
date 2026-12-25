@@ -9,8 +9,8 @@
 use notecraft_md::frontmatter;
 use notecraft_md::links::text_links;
 use notecraft_md::{
-    CalloutKind, Changed, Code, Document, ListKind, Marks, Shown, TextBlock, TextError, TextKind, Typed, Wrap, block_holds, close_signs, cuts_a_pair,
-    erase, join, reference_definitions, runs_in, set_link_in, shown, split, toggle_mark_in, type_text,
+    CalloutKind, Changed, Code, Document, ListKind, Marks, Shown, Table, TextBlock, TextError, TextKind, Typed, Wrap, block_holds, close_signs,
+    cuts_a_pair, erase, join, reference_definitions, runs_in, set_link_in, shown, split, toggle_mark_in, type_text,
 };
 use notecraft_model::Id;
 use notecraft_store::digest;
@@ -33,7 +33,7 @@ use crate::session::Session;
 use notecraft_model::emoji;
 
 /// Markdown of one block, in bytes (commands.md §1.0: any string).
-const MARKDOWN_MAX: usize = 1 << 20;
+pub(super) const MARKDOWN_MAX: usize = 1 << 20;
 
 static PAGE_GET_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
@@ -75,7 +75,7 @@ static INSERT_FIELDS: [Field; 7] = [
         name: "type",
         kind: Kind::String { max_len: 32 },
         required: true,
-        description: "paragraph, heading, bulleted, numbered, todo, quote, callout, code, divider or toggle",
+        description: "paragraph, heading, bulleted, numbered, todo, quote, callout, code, divider, toggle or table",
     },
     Field { name: "after", kind: Kind::Id, required: false, description: "the block to insert after; absent: at the end" },
     Field { name: "parent", kind: Kind::Id, required: false, description: "the list item, quote, callout or toggle to put the block under" },
@@ -181,11 +181,13 @@ static CHECK_FIELDS: [Field; 4] = [
         description: "refuse when the page changed since this revision",
     },
 ];
-static SELECT_FIELDS: [Field; 4] = [
+static SELECT_FIELDS: [Field; 6] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
     Field { name: "from", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: true, description: "start, in characters" },
     Field { name: "to", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: true, description: "end, in characters (equal to from: a caret)" },
+    Field { name: "row", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: false, description: "in a table, the row (0: the header)" },
+    Field { name: "column", kind: Kind::Integer { min: 0, max: 1 << 40 }, required: false, description: "in a table, the column" },
 ];
 static INSERT_TEXT_FIELDS: [Field; 2] = [
     Field { name: "text", kind: Kind::Text { max_bytes: MARKDOWN_MAX }, required: true, description: "the text, without line breaks" },
@@ -326,9 +328,14 @@ impl<'a> Links<'a> {
         let place = |b: usize| self.at.partition_point(|l| *l < b);
         let mut owners = Vec::new();
         for (n, node) in self.nodes.iter().enumerate().skip(first).take(count) {
+            let source;
             let words = match &node.content {
                 Content::Raw(source) => source.as_str(),
                 Content::Code(_) => "",
+                Content::Table(table) => {
+                    source = table.source();
+                    source.as_str()
+                }
                 _ => node.text().unwrap_or(""),
             };
             if words.contains('[') {
@@ -392,7 +399,7 @@ fn ids(open: &Open) -> Vec<Id> {
 
 /// Stages the page file and remembers the ids of its new version; returns the new `rev`. `field`
 /// names the parameter to blame when the blocks cannot be written.
-fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdError> {
+pub(super) fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdError> {
     normalize(&mut open.nodes);
     // Each turn writes one more of the few blocks next to a deletion plainly, so this ends soon.
     // The first refusal is the one said: it names what the person sees.
@@ -433,8 +440,11 @@ fn count(s: &str) -> usize {
     s.chars().count()
 }
 
+/// The caret goes to `from..to` of the block; in a table it stays in the cell it is in.
 fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
-    ctx.session().edit_state().borrow_mut().selection = Some(Selection { page, block, from, to });
+    let mut state = ctx.session().edit_state().borrow_mut();
+    let cell = state.selection.filter(|s| s.page == page && s.block == block).and_then(|s| s.cell);
+    state.selection = Some(Selection { page, block, from, to, cell });
 }
 
 // ---- page.get ----
@@ -586,6 +596,11 @@ fn blocks_json(open: &Open) -> Vec<Value> {
                 Content::Box { wrap: Wrap::Toggle { .. }, text } => json!({ "block": id, "type": "toggle", "markdown": text }),
                 Content::Code(code) => json!({ "block": id, "type": "code", "language": code.language, "markdown": code.code }),
                 Content::Divider => json!({ "block": id, "type": "divider" }),
+                Content::Table(table) => {
+                    let rows: Vec<Vec<String>> = (0..table.rows()).map(|r| (0..table.columns()).filter_map(|c| table.cell(r, c)).collect()).collect();
+                    let align: Vec<&str> = (0..table.columns()).map(|c| table.align(c).name()).collect();
+                    json!({ "block": id, "type": "table", "markdown": table.source().replace("\r\n", "\n"), "align": align, "rows": rows })
+                }
             };
             if let (Some(parent), Some(o)) = (above.last(), out.as_object_mut()) {
                 o.insert("parent".to_string(), json!(parent.1.to_string()));
@@ -692,7 +707,7 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 // ---- block.* ----
 
 fn unsupported_type(ty: &str) -> CmdError {
-    let known = ["image", "file", "table", "embed", "view"];
+    let known = ["image", "file", "embed", "view"];
     if known.contains(&ty) {
         invalid("type", &format!("the {ty} block type comes in a later story")).with_detail("reason", "unsupported").with_detail("type", ty)
     } else {
@@ -718,7 +733,11 @@ enum Type {
     Code,
     Divider,
     Toggle,
+    Table,
 }
+
+/// The size of a new table: a header row and one under it, two columns.
+const NEW_TABLE: (usize, usize) = (2, 2);
 
 impl Type {
     /// An empty block of this type.
@@ -732,6 +751,7 @@ impl Type {
             Type::Toggle => boxed(Wrap::Toggle { title: text.clone() }, text),
             Type::Code => Content::Code(Code { language: String::new(), code: text }),
             Type::Divider => Content::Divider,
+            Type::Table => Content::Table(Table::new(NEW_TABLE.1, NEW_TABLE.0)),
         }
     }
 }
@@ -748,6 +768,7 @@ fn kind_param(ty: &str, level: Option<u64>, field: &str) -> Result<Type, CmdErro
         "code" => Type::Code,
         "divider" => Type::Divider,
         "toggle" => Type::Toggle,
+        "table" => Type::Table,
         other => return Err(unsupported_type(other)),
     };
     if level.is_some() {
@@ -835,6 +856,9 @@ fn insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let text = normal(p.get("markdown").and_then(Value::as_str).unwrap_or(""));
     if kind == Type::Divider && !text.is_empty() {
         return Err(invalid("markdown", "a divider has no text"));
+    }
+    if kind == Type::Table && !text.is_empty() {
+        return Err(invalid("markdown", "a new table is empty; its cells are filled with table.setCell"));
     }
     let mut content = kind.content(text);
     check_names(&content, props)?;
@@ -957,7 +981,7 @@ fn convert(ctx: &Ctx<'_>, open: &mut Open, i: usize, kind: Type) -> Result<(), C
     let node = open.node(i).ok_or_else(incompatible)?;
     let text = node.text().ok_or_else(incompatible)?.to_string();
     let (was, depth) = (node.content.clone(), node.depth);
-    if kind == Type::Divider {
+    if matches!(kind, Type::Divider | Type::Table) {
         return Err(incompatible());
     }
     // Code, and the same kind of container, stay as they are.
@@ -1200,7 +1224,7 @@ fn set_checked(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
 
 // ---- selection ----
 
-fn offset(p: &Map<String, Value>, name: &str) -> Result<usize, CmdError> {
+pub(super) fn offset(p: &Map<String, Value>, name: &str) -> Result<usize, CmdError> {
     let n = p.get(name).and_then(Value::as_u64).ok_or_else(|| invalid(name, "required"))?;
     usize::try_from(n).map_err(|_| invalid(name, "too large"))
 }
@@ -1209,17 +1233,30 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let (from, to) = (offset(p, "from")?, offset(p, "to")?);
     let open = open_param(ctx, p, false)?;
     let i = open.find(p, "block")?;
-    let text =
-        open.node(i).and_then(Node::text).ok_or_else(|| invalid("block", "this block has no text to select in").with_detail("reason", "no_text"))?;
-    let len = count(text);
+    let mut node = open.node(i).cloned().ok_or_else(CmdError::internal)?;
+    let given = p.contains_key("row") || p.contains_key("column");
+    if let Content::Table(table) = &node.content {
+        if !(p.contains_key("row") && p.contains_key("column")) {
+            return Err(invalid("row", "in a table, give the row and the column of a cell").with_detail("reason", "no_cell"));
+        }
+        let (row, column) = (offset(p, "row")?, offset(p, "column")?);
+        if table.cell(row, column).is_none() {
+            let field = if row < table.rows() { "column" } else { "row" };
+            return Err(invalid(field, "the table has no such cell").with_detail("reason", "outOfRange"));
+        }
+        node.cell = Some((row, column));
+    } else if given {
+        return Err(invalid("row", "only a table has rows and columns").with_detail("reason", "not_a_table"));
+    }
+    let text = node.words().ok_or_else(|| invalid("block", "this block has no text to select in").with_detail("reason", "no_text"))?;
+    let len = count(&text);
     if from > to {
         return Err(invalid("from", "from is after to"));
     }
     if to > len {
         return Err(invalid("to", &format!("the block has {len} characters")).with_detail("length", len as u64));
     }
-    let Some(block) = open.node(i).map(|n| n.id) else { return Err(invalid("block", "no such block")) };
-    let sel = Selection { page: open.page.id, block, from, to };
+    let sel = Selection { page: open.page.id, block: node.id, from, to, cell: node.cell };
     let mut state = ctx.session().edit_state().borrow_mut();
     if state.selection != Some(sel) {
         state.coalesce = None;
@@ -1252,8 +1289,10 @@ fn caret(ctx: &Ctx<'_>, command: &str) -> Result<Caret, CmdError> {
     let page = tree.live(sel.page, None).map_err(|_| no_caret(command))?.clone();
     let open = open_page(ctx, page, true)?;
     let i = open.nodes.iter().position(|x| x.id == sel.block).ok_or_else(|| no_caret(command))?;
-    let node = open.node(i).ok_or_else(|| no_caret(command))?;
-    let chars: Vec<char> = node.text().ok_or_else(|| no_caret(command))?.chars().collect();
+    let mut open = open;
+    let node = open.nodes.get_mut(i).ok_or_else(|| no_caret(command))?;
+    node.cell = sel.cell;
+    let chars: Vec<char> = node.words().ok_or_else(|| no_caret(command))?.chars().collect();
     let content = node.content.clone();
     let (from, to) = (sel.from.min(chars.len()), sel.to.min(chars.len()));
     Ok(Caret { open, i, block: sel.block, content, chars, from, to })
@@ -1362,7 +1401,7 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     let done = keyed
         .then(|| type_text(&collect(&c.chars), &defs, c.from, c.to, &typed, &chosen))
         .flatten()
-        .filter(|done| block_holds(text_kind(&c.content), &done.text, &defs));
+        .filter(|done| fits(&c.content, &done.text, &defs));
     let (new_text, caret_at) = match &done {
         Some(done) => (done.text.clone(), done.to),
         None => {
@@ -1412,7 +1451,7 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     // The signs just closed apply their format: a step of its own, after the typed characters.
     let closed = done.as_ref().filter(|_| c.from == c.to && typed.ends_with(['*', '~', '`', ')'])).and_then(|_| {
         let address = |url: &str| destination(url).ok();
-        close_signs(c.open.node(c.i)?.text()?, &defs, caret_at, &address).filter(|done| block_holds(text_kind(&c.content), &done.text, &defs))
+        close_signs(&c.open.node(c.i)?.words()?, &defs, caret_at, &address).filter(|done| fits(&c.content, &done.text, &defs))
     });
     if let Some(closed) = closed {
         let body = c.open.render("text")?;
@@ -1440,14 +1479,14 @@ fn text_insert(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         let blank = typed.chars().all(char::is_whitespace);
         lost = !blank && chosen.iter().any(|(m, on)| done.from < done.to && has_mark(&done.text, &defs, done.from, done.to, *m) != *on);
     } else if let Some(armed) = &armed {
-        let (mut text, mut from, mut to) = (c.node()?.text().unwrap_or_default().to_string(), c.from, caret_at);
+        let (mut text, mut from, mut to) = (c.node()?.words().unwrap_or_default(), c.from, caret_at);
         for (name, on) in &armed.marks {
             let Some(mark) = mark_named(name) else { continue };
             if from >= to || has_mark(&text, &defs, from, to, mark) == *on {
                 continue;
             }
             match toggle_mark_in(&text, &defs, from, to, mark) {
-                Ok(Some(changed)) if block_holds(text_kind(&c.content), &changed.text, &defs) => {
+                Ok(Some(changed)) if fits(&c.content, &changed.text, &defs) => {
                     (text, from, to) = (changed.text, changed.from, changed.to);
                 }
                 Ok(None) => kept.push((*name, *on)),
@@ -1515,6 +1554,11 @@ fn text_kind(content: &Content) -> TextKind {
     }
 }
 
+/// Whether `text` stays the text of its block. In a cell nothing starts another block.
+fn fits(content: &Content, text: &str, defs: &str) -> bool {
+    matches!(content, Content::Table(_)) || block_holds(text_kind(content), text, defs)
+}
+
 /// Nothing to change: nothing is written.
 fn unchanged(c: &Caret) -> CmdResult {
     Ok(json!({ "rev": rev_of(c.open.text.as_bytes()), "changed": false }))
@@ -1561,6 +1605,10 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         set_selection(ctx, page, c.block, caret, caret);
         return Ok(json!({ "rev": stage(ctx, &mut c.open, "text")? }));
     }
+    // Nothing is joined or removed at the ends of a cell.
+    if matches!(c.content, Content::Table(_)) {
+        return unchanged(&c);
+    }
     if backward {
         // At the start of the block: any other block becomes a paragraph.
         if !c.content.is_paragraph() {
@@ -1573,6 +1621,18 @@ fn text_delete(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         if prev.content == Content::Divider {
             set_selection(ctx, page, c.block, 0, 0);
             return drop_block(ctx, &mut c, prev_i);
+        }
+        // Nor into a table: an empty paragraph after one goes, and the caret to its last cell.
+        if let Content::Table(table) = &prev.content
+            && own.is_empty()
+            && c.open.subtree_end(c.i) == c.i + 1
+        {
+            let cell = (table.rows() - 1, table.columns().saturating_sub(1));
+            let at = table.cell(cell.0, cell.1).map_or(0, |t| count(&t));
+            let sel = Selection { page, block: prev.id, from: at, to: at, cell: Some(cell) };
+            ctx.session().edit_state().borrow_mut().selection = Some(sel);
+            let i = c.i;
+            return drop_block(ctx, &mut c, i);
         }
         let Some(prev_text) = prev.text().map(str::to_string) else { return unchanged(&c) };
         let childless = c.open.subtree_end(prev_i) == c.i;
@@ -1651,6 +1711,23 @@ fn split_block(ctx: &mut Ctx<'_>, _p: &Map<String, Value>) -> CmdResult {
         return Ok(json!({ "block": c.block.to_string(), "rev": rev }));
     }
     let depth = c.open.node(c.i).map_or(0, |n| n.depth);
+    // Enter in a table: to the cell below, without a change; from the last row, out of it.
+    if let Content::Table(table) = &c.content {
+        let (row, column) = c.open.node(c.i).and_then(|n| n.cell).ok_or_else(CmdError::internal)?;
+        if let Some(below) = table.cell(row + 1, column) {
+            let at = count(&below);
+            let sel = Selection { page, block: c.block, from: at, to: at, cell: Some((row + 1, column)) };
+            let mut state = ctx.session().edit_state().borrow_mut();
+            (state.selection, state.coalesce, state.armed) = (Some(sel), None, None);
+            return Ok(json!({ "block": c.block.to_string(), "rev": rev_of(c.open.text.as_bytes()), "changed": false }));
+        }
+        let id = ctx.new_id()?;
+        let at = c.open.subtree_end(c.i);
+        c.open.nodes.insert(at.min(c.open.nodes.len()), Node::new(id, depth, Content::paragraph(String::new())));
+        set_selection(ctx, page, id, 0, 0);
+        let rev = stage(ctx, &mut c.open, "text")?;
+        return Ok(json!({ "block": id.to_string(), "rev": rev }));
+    }
     // Enter in an empty last paragraph of a quote, callout or toggle: it goes after the container.
     let holder = c.open.parent(c.i).filter(|p| c.open.node(*p).is_some_and(|n| matches!(n.content, Content::Box { .. })));
     if let Some(holder) = holder.filter(|_| c.content.is_paragraph() && c.chars.is_empty())
@@ -1824,7 +1901,7 @@ fn apply_inline(ctx: &mut Ctx<'_>, mut c: Caret, defs: &str, change: Option<Chan
         return unchanged(&c);
     }
     // The block writer must not turn a link or an image of the text into literal text.
-    if !block_holds(text_kind(&c.content), &change.text, defs) {
+    if !fits(&c.content, &change.text, defs) {
         return Err(not_held());
     }
     c.node()?.set_text(change.text);

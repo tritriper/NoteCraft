@@ -11,6 +11,7 @@ mod lists;
 mod reader;
 mod roundtrip;
 mod shown;
+mod tables;
 mod text;
 mod typed;
 mod untouched;

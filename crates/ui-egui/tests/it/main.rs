@@ -22,4 +22,5 @@ mod shell_shortcuts;
 mod shown;
 mod slash;
 mod source;
+mod tables;
 mod watch;

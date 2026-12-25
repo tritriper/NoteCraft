@@ -55,7 +55,7 @@ fn holds(holder: &Block, child: &Block, before: Option<BlockType>) -> bool {
         BlockType::Toggle => true,
         BlockType::Bulleted | BlockType::Numbered | BlockType::Todo(_) => match child.kind {
             BlockType::Heading(_) => false,
-            // A table, say, is no part of an item.
+            // HTML, say, is no part of an item.
             BlockType::Raw => matches!(
                 Document::parse_fragment(&child.text).kind(0),
                 Some(MdKind::Paragraph | MdKind::Code | MdKind::Quote | MdKind::Callout | MdKind::Divider | MdKind::Toggle)
@@ -209,7 +209,8 @@ impl NotecraftApp {
         // Not a stop for Tab: the keyboard moves the block itself.
         let resp = ui.interact(area, id.with("move"), Sense::CLICK | Sense::DRAG);
         let view = self.view(block);
-        let text = if view.is_empty() { kind_word(block.kind) } else { view.text() };
+        // A table is not called by the text of the cell the caret is in.
+        let text = if view.is_empty() || block.kind == BlockType::Table { kind_word(block.kind) } else { view.text() };
         let name = format!("{}: {text}", tr("Move block"));
         resp.widget_info(|| WidgetInfo::labeled(egui::accesskit::Role::Button, why.is_none(), &name));
         let how = why.unwrap_or_else(|| {
@@ -316,6 +317,7 @@ impl NotecraftApp {
 fn kind_word(kind: BlockType) -> &'static str {
     match kind {
         BlockType::Divider => tr("Divider"),
+        BlockType::Table => tr("Table"),
         BlockType::Code => tr("Empty code"),
         BlockType::Quote => tr("Empty quote"),
         BlockType::Callout => tr("Empty callout"),

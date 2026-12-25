@@ -57,6 +57,12 @@ fn params_for(id: &str) -> Value {
         "text.indentLines" | "text.outdentLines" => json!({}),
         "block.setChecked" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "checked": true }),
         "block.delete" => json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP" }),
+        "table.insertRow" | "table.insertColumn" | "table.deleteRow" | "table.deleteColumn" => {
+            json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "index": 0 })
+        }
+        "table.setCell" => {
+            json!({ "page": "01KB0A1B2C3D4E5F6G7H8J9KMN", "block": "01KB0A1B2C3D4E5F6G7H8J9KMP", "row": 0, "column": 0, "markdown": "x" })
+        }
         "text.insert" => json!({ "text": "x" }),
         "text.delete" => json!({ "direction": "backward" }),
         "text.splitBlock" => json!({}),

@@ -7,8 +7,8 @@
 //! the recursion of reading and writing.
 
 use notecraft_md::{
-    BlockKind, Code, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, TextBlock, TextError, TextKind, Wrap, read_code, read_container,
-    render_text, rewrite_list, same_reading, write_code, write_container,
+    BlockKind, Code, Document, ListItem, ListKind, MAX_LIST_DEPTH, Origin, Slot, Table, TextBlock, TextError, TextKind, Wrap, read_code,
+    read_container, read_table, render_text, rewrite_list, same_reading, write_code, write_container, write_table,
 };
 use notecraft_model::{Id, emoji};
 use serde_json::{Map, Value};
@@ -40,6 +40,7 @@ pub(super) enum Content {
         text: String,
     },
     Code(Code),
+    Table(Table),
     Divider,
     /// Kept as written; the text without its final line ending.
     Raw(String),
@@ -91,6 +92,8 @@ pub(super) struct Node {
     pub at: Option<At>,
     /// Its own source as read (not for list items): what it is written over.
     pub old: Option<String>,
+    /// The cell of a table that the text commands act on: its row and column.
+    pub cell: Option<(usize, usize)>,
     /// The block as it was read, to tell whether anything in it changed.
     read: Option<Box<Read>>,
 }
@@ -120,7 +123,7 @@ fn unchanged(node: &Node, under: &[Node]) -> bool {
 
 impl Node {
     pub(super) fn new(id: Id, depth: u8, content: Content) -> Node {
-        Node { id, key: usize::MAX, depth, content, at: None, old: None, read: None }
+        Node { id, key: usize::MAX, depth, content, at: None, old: None, cell: None, read: None }
     }
 
     pub(super) fn text(&self) -> Option<&str> {
@@ -128,7 +131,15 @@ impl Node {
             Content::Text(t) => Some(&t.text),
             Content::Item { text, .. } | Content::Box { text, .. } => Some(text),
             Content::Code(c) => Some(&c.code),
-            Content::Divider | Content::Raw(_) => None,
+            Content::Table(_) | Content::Divider | Content::Raw(_) => None,
+        }
+    }
+
+    /// The text the text commands act on: the block's, or that of the table cell chosen.
+    pub(super) fn words(&self) -> Option<String> {
+        match &self.content {
+            Content::Table(table) => self.cell.and_then(|(r, c)| table.cell(r, c)),
+            _ => self.text().map(str::to_string),
         }
     }
 
@@ -143,6 +154,11 @@ impl Node {
                 *text = new;
             }
             Content::Code(c) => c.code = new,
+            Content::Table(table) => {
+                if let Some((r, c)) = self.cell {
+                    table.set_cell(r, c, &new);
+                }
+            }
             Content::Divider | Content::Raw(_) => {}
         }
     }
@@ -202,6 +218,8 @@ fn read_block(doc: &Document, pos: usize, scope: Option<usize>, depth: u8, keys:
         node.content = Content::Text(text);
     } else if doc.kind(pos) == Some(BlockKind::Divider) {
         node.content = Content::Divider;
+    } else if let Some(table) = (doc.kind(pos) == Some(BlockKind::Table)).then(|| read_table(source)).flatten() {
+        node.content = Content::Table(table);
     } else if let Some(code) = (doc.kind(pos) == Some(BlockKind::Code)).then(|| read_code(source)).flatten() {
         node.content = Content::Code(code);
     } else if let Some(c) = matches!(doc.kind(pos), Some(BlockKind::Quote | BlockKind::Callout | BlockKind::Toggle))
@@ -276,6 +294,7 @@ fn block_kind(content: &Content) -> BlockKind {
         Content::Box { wrap: Wrap::Callout { .. }, .. } => BlockKind::Callout,
         Content::Box { wrap: Wrap::Toggle { .. }, .. } => BlockKind::Toggle,
         Content::Code(_) => BlockKind::Code,
+        Content::Table(_) => BlockKind::Table,
         Content::Divider => BlockKind::Divider,
         Content::Raw(text) => Document::parse_fragment(text).kind(0).unwrap_or(BlockKind::Other),
     }
@@ -321,6 +340,7 @@ fn block_source(node: &Node, under: &[Node], how: &Writing) -> Result<(BlockKind
             (kind, source)
         }
         Content::Item { .. } => return Err(fail(TextError::Unrepresentable)),
+        Content::Table(table) => (BlockKind::Table, write_table(table).map_err(fail)?),
         Content::Divider => {
             (BlockKind::Divider, old.filter(|o| Document::parse_fragment(o).kind(0) == Some(BlockKind::Divider)).unwrap_or("---").to_string())
         }
@@ -590,6 +610,12 @@ fn compared<'a>(blocks: impl Iterator<Item = &'a Node>) -> Vec<(usize, u8, Conte
             Content::Text(t) => unix(&mut t.text),
             Content::Item { text, .. } | Content::Box { text, .. } => unix(text),
             Content::Code(c) => unix(&mut c.code),
+            // A table counts as what its cells say: its lines may be written with other pipes.
+            Content::Table(t) => {
+                let cells: Vec<_> = (0..t.rows()).map(|r| (0..t.columns()).map(|c| t.cell(r, c)).collect::<Vec<_>>()).collect();
+                let align: Vec<_> = (0..t.columns()).map(|c| t.align(c)).collect();
+                block = Content::Raw(format!("table {align:?} {cells:?}"));
+            }
             Content::Divider => {}
             Content::Raw(raw) => {
                 unix(raw);
@@ -823,6 +849,7 @@ impl Open {
             Content::Raw(raw) => *raw = source.trim_end_matches(['\r', '\n']).to_string(),
             Content::Text(block) => *block = read.text_block(0)?,
             Content::Code(code) => *code = read_code(&source)?,
+            Content::Table(table) => *table = read_table(&source)?,
             Content::Item { .. } | Content::Box { .. } | Content::Divider => {}
         }
         node.old = Some(source);
@@ -870,6 +897,7 @@ impl Open {
             Content::Item { .. } => "the list item",
             Content::Text(t) if t.kind == TextKind::Paragraph => "the paragraph",
             Content::Text(_) => "the heading",
+            Content::Table(_) => "the table",
             Content::Box { .. } => "the quote, callout or toggle",
             Content::Divider => "the divider",
         };
@@ -944,7 +972,7 @@ impl Open {
                         *code = read;
                     }
                 }
-                Content::Item { .. } | Content::Box { .. } | Content::Divider => {}
+                Content::Item { .. } | Content::Box { .. } | Content::Table(_) | Content::Divider => {}
             }
         }
         true

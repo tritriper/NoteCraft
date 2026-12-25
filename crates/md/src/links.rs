@@ -196,11 +196,13 @@ struct Found {
     angle: bool,
     /// They are in a toggle title, written with character references.
     title: bool,
+    /// They are in a table cell, where a `|` is written `\|`.
+    cell: bool,
 }
 
 impl Found {
     fn new((range, angle): (Range<usize>, bool)) -> Found {
-        Found { range, angle, title: false }
+        Found { range, angle, title: false, cell: false }
     }
 }
 
@@ -221,6 +223,8 @@ fn walk(body: &str, max_links: usize, visit: &mut dyn FnMut(Option<Found>, &str)
     let mut count = 0usize;
     let mut stack: Vec<Open> = Vec::new();
     let mut summaries = Summaries::default();
+    // Whether the events are those of a table.
+    let mut cell = false;
     let front = crate::front_end(body);
     let mut iter = Parser::new_ext(body.get(front..).unwrap_or(""), options()).into_offset_iter();
     for (event, span) in iter.by_ref() {
@@ -229,13 +233,18 @@ fn walk(body: &str, max_links: usize, visit: &mut dyn FnMut(Option<Found>, &str)
             let title = Title::new(body, range);
             let mut inside: Vec<Open> = Vec::new();
             for (event, span) in Parser::new_ext(&title.text, options()).into_offset_iter() {
-                destination_event(&title.text, event, span, &mut inside, &mut count, max_links, &mut |found, raw| {
+                destination_event(&title.text, event, span, &mut inside, (&mut count, max_links), false, &mut |found, raw| {
                     visit(found.and_then(|f| Some(Found { range: title.place(&f.range)?, title: true, ..f })), raw);
                 })?;
             }
             continue;
         }
-        destination_event(body, event, span, &mut stack, &mut count, max_links, visit)?;
+        match event {
+            Event::Start(Tag::TableHead | Tag::TableRow) => cell = true,
+            Event::End(TagEnd::Table) => cell = false,
+            _ => {}
+        }
+        destination_event(body, event, span, &mut stack, (&mut count, max_links), cell, visit)?;
     }
     let mut defs: Vec<_> = iter.reference_definitions().iter().map(|(_, d)| (d.span.start + front..d.span.end + front, d.dest.to_string())).collect();
     defs.sort_by_key(|(span, _)| span.start);
@@ -256,8 +265,8 @@ fn destination_event(
     event: Event<'_>,
     span: Range<usize>,
     stack: &mut Vec<Open>,
-    count: &mut usize,
-    max_links: usize,
+    (count, max_links): (&mut usize, usize),
+    cell: bool,
     visit: &mut dyn FnMut(Option<Found>, &str),
 ) -> Result<(), TooManyLinks> {
     match event {
@@ -278,8 +287,9 @@ fn destination_event(
             if *count > max_links {
                 return Err(TooManyLinks);
             }
-            let found = destination(text, open.at).filter(|(range, _)| text.get(range.clone()) == Some(open.parsed.as_str()));
-            visit(found.map(Found::new), &open.parsed);
+            let same = |written: &str| if cell { written.replace("\\|", "|") == open.parsed } else { written == open.parsed };
+            let found = destination(text, open.at).filter(|(range, _)| text.get(range.clone()).is_some_and(same));
+            visit(found.map(|f| Found { cell, ..Found::new(f) }), &open.parsed);
         }
         _ => grow(stack, span.end),
     }
@@ -307,11 +317,12 @@ pub fn rewrite_link_destinations(text: &str, max_links: usize, f: &mut dyn FnMut
     }
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     walk(body, max_links, &mut |found, raw| {
-        if let Some(Found { range, angle, title }) = found
+        if let Some(Found { range, angle, title, cell }) = found
             && let Some(new) = f(raw)
             && new != raw
             && let Some(written) = adapt(&new, angle)
         {
+            let written = if cell { written.replace('|', "\\|") } else { written };
             edits.push((range, if title { crate::container::summary_text(&written) } else { written }));
         }
     })?;

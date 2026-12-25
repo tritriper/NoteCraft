@@ -16,6 +16,7 @@ mod inline;
 pub mod links;
 mod list;
 mod patch;
+mod table;
 mod text;
 
 pub use container::{CalloutKind, Code, Container, Wrap, read_code, read_container, write_code, write_container};
@@ -27,6 +28,7 @@ pub use inline::{
 };
 pub use list::{ListItem, ListKind, MAX_LIST_DEPTH, render_list};
 pub use patch::{Origin, rewrite_list};
+pub use table::{Align, MAX_MODEL_CELLS, MAX_TABLE_COLUMNS, MAX_TABLE_ROWS, Table, read_table, write_table};
 pub use text::{TextBlock, TextError, TextKind, render_text};
 
 use std::ops::Range;

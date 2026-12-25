@@ -33,6 +33,7 @@ mod search;
 mod section;
 mod source_mode;
 mod support;
+mod tables;
 mod text_blocks;
 mod transactions;
 mod tree;

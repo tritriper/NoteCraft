@@ -38,7 +38,7 @@ const fn entry(name: &'static str, aliases: &'static str, make: Make) -> Entry {
 }
 
 /// Every entry, in the order shown: a new block type adds a line here.
-const ENTRIES: [Entry; 13] = [
+const ENTRIES: [Entry; 14] = [
     entry("Text", "paragraph, plain", Make::Block("paragraph", None)),
     entry("Heading 1", "h1, title", Make::Block("heading", Some(1))),
     entry("Heading 2", "h2, title, subtitle", Make::Block("heading", Some(2))),
@@ -51,6 +51,7 @@ const ENTRIES: [Entry; 13] = [
     entry("Code", "snippet, source", Make::Block("code", None)),
     entry("Divider", "separator, line, rule, hr", Make::Block("divider", None)),
     entry("Toggle", "collapsible, fold, details", Make::Block("toggle", None)),
+    entry("Table", "grid, cells, columns", Make::Block("table", None)),
     entry("Link to page", "mention, page link", Make::PageLink),
 ];
 
@@ -149,7 +150,7 @@ impl NotecraftApp {
     fn slash_fits(&self, n: usize, at: usize, len: usize) -> bool {
         let Some((_, blocks)) = self.blocks() else { return false };
         let Some(block) = blocks.get(n) else { return false };
-        if matches!(block.kind, BlockType::Code | BlockType::Raw | BlockType::Divider) {
+        if matches!(block.kind, BlockType::Code | BlockType::Raw | BlockType::Divider | BlockType::Table) {
             return false;
         }
         let view = self.view(block);
@@ -295,8 +296,8 @@ impl NotecraftApp {
             o.insert("parent".to_owned(), json!(holder));
         }
         let mut commands: Vec<(&str, Value)> = Vec::new();
-        if empty && ty == "divider" {
-            // A divider holds no text: it takes the empty block's place.
+        if empty && matches!(ty, "divider" | "table") {
+            // Neither is made from a text: it takes the empty block's place.
             commands.push(("block.insert", insert));
             commands.push(("block.delete", at_block(json!({}))));
         } else {
