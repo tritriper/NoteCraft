@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::app::{Body, NotecraftApp, View, tr};
 use crate::commands::{UI_OPEN_PAGE, UI_TRASH};
-use crate::editor::BlockType;
+use crate::editor::{BlockType, has_view};
 
 /// The most pages a list under the text offers.
 const PICKER_ROWS: usize = 8;
@@ -521,8 +521,8 @@ impl NotecraftApp {
     /// `ui.linkMenu`: the menu of the link at the caret.
     pub(crate) fn link_menu_at_caret(&mut self) -> bool {
         let Some((n, from, _)) = self.caret() else { return false };
-        // What code holds is code, whatever it looks like.
-        if self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| b.kind == BlockType::Code) {
+        // What code or a block shown as source holds is shown as it is written.
+        if self.blocks().and_then(|(_, b)| b.get(n)).is_some_and(|b| !has_view(b)) {
             return false;
         }
         let Some(text) = self.block_text(n) else { return false };

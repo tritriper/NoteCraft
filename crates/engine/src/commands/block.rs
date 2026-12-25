@@ -1248,8 +1248,9 @@ fn select_set(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     } else if given {
         return Err(invalid("row", "only a table has rows and columns").with_detail("reason", "not_a_table"));
     }
-    let text = node.words().ok_or_else(|| invalid("block", "this block has no text to select in").with_detail("reason", "no_text"))?;
-    let len = count(&text);
+    // A block without text is chosen as a whole, by a caret at 0: the text commands find no caret
+    // there, and `block.*` commands act on it by its id.
+    let len = node.words().map_or(0, |text| count(&text));
     if from > to {
         return Err(invalid("from", "from is after to"));
     }

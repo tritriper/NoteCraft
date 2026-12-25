@@ -24,3 +24,4 @@ mod slash;
 mod source;
 mod tables;
 mod watch;
+mod whole;

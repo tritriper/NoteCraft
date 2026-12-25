@@ -1086,3 +1086,22 @@ fn a_callouts_emoji_leaves_the_caret_where_it_is_in_the_text() {
         assert_eq!(w.blocks()[0]["markdown"], typed);
     }
 }
+
+#[test]
+fn a_block_without_text_is_chosen_as_a_whole_and_the_text_commands_find_no_caret() {
+    let mut w = W::new("a\n\n---\n\n<div>x</div>\n");
+    for n in [1, 2] {
+        let id = w.id(n);
+        w.ok("select.set", json!({ "block": id, "from": 0, "to": 0 }));
+        assert_eq!(w.err("select.set", json!({ "block": id, "from": 0, "to": 1 })).details["length"], 0);
+        for (command, params) in [
+            ("text.insert", json!({ "text": "x" })),
+            ("text.delete", json!({ "direction": "backward" })),
+            ("text.splitBlock", json!({})),
+            ("text.toggleMark", json!({ "mark": "bold" })),
+        ] {
+            assert_eq!(w.err(command, params).code.as_str(), "disabled", "{command}");
+        }
+    }
+    assert_eq!(w.body(), "a\n\n---\n\n<div>x</div>\n");
+}
