@@ -12,7 +12,7 @@ use egui::{
 use notecraft_engine::{Actor, IndexStatus, fold};
 use serde_json::{Value, json};
 
-use crate::app::{Body, Confirm, Focus, NotecraftApp, View, tr};
+use crate::app::{Body, Confirm, Focus, NotecraftApp, PAGE_CUT, View, tr};
 use crate::commands::{UI_BLOCK_MENU, UI_CONFLICTS, UI_OPEN_PAGE, UI_PALETTE, UI_SIDEBAR, UI_SOURCE_MODE};
 use crate::palette::{self, Invocation, Mode, Palette, Prompt};
 use crate::shortcut;
@@ -127,10 +127,12 @@ impl NotecraftApp {
             .registry
             .list()
             .into_iter()
-            .filter_map(|c| {
-                let (mods, key) = shortcut::parse(c.shortcut?)?;
-                let params = if c.id == UI_PALETTE { json!({ "mode": "commands" }) } else { json!({}) };
-                Some((c.id, mods, key, params))
+            .flat_map(|c| {
+                // A command may have a key for each way.
+                c.shortcut.map(shortcut::parse_list).unwrap_or_default().into_iter().map(move |(mods, key)| {
+                    let params = if c.id == UI_PALETTE { json!({ "mode": "commands" }) } else { json!({}) };
+                    (c.id, mods, key, params)
+                })
             })
             .collect();
         if self.command_enabled(UI_PALETTE) {
@@ -455,6 +457,7 @@ impl NotecraftApp {
         let undrawn = icon.is_some_and(|i| !drawable(ui.ctx(), i));
         let editable = self.can_edit() && matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Blocks(_)));
         let conflicted = matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Conflicted(_)));
+        let cut = matches!(self.page.as_ref().map(|p| &p.body), Some(Body::Cut(_)));
         self.sync_links();
         // Keys are taken before anything is drawn, so the frame shows their result.
         let focus = self.editor_input(ui, page_id());
@@ -465,7 +468,9 @@ impl NotecraftApp {
             if !editable {
                 n.set_read_only();
             }
-            if undrawn {
+            if cut {
+                n.set_description(tr(PAGE_CUT));
+            } else if undrawn {
                 n.set_description(tr(NO_EMOJI_FONT));
             }
         });
@@ -490,6 +495,9 @@ impl NotecraftApp {
         }
         if self.workspace.as_ref().is_some_and(|w| w.read_only) {
             ui.label(tr("This workspace is read-only: the page cannot be edited."));
+        }
+        if cut {
+            ui.label(tr(PAGE_CUT));
         }
         // A conflicted page has its own way there, in its notice.
         let source = !conflicted && ui.button(tr("Source")).clicked();

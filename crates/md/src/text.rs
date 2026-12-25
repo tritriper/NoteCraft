@@ -9,7 +9,7 @@
 //! and typed text that looks like a written form (`&nbsp;` alone, a leading `&#32;`, `\# x`) is
 //! escaped in turn (`\&nbsp;`, `\&#32;`, `\\# x`).
 
-use crate::{BlockKind, Document};
+use crate::{BlockKind, Document, MAX_LINE_BYTES};
 
 /// What a text block is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,8 @@ pub enum TextError {
     ReservedForm,
     /// The text would not read back as the block it is written for.
     Unrepresentable,
+    /// A line is over 1 MiB (file-format §10).
+    LineTooLong,
 }
 
 impl TextError {
@@ -47,6 +49,7 @@ impl TextError {
             TextError::BlankLine => "blank_line",
             TextError::ReservedForm => "reserved_form",
             TextError::Unrepresentable => "unrepresentable",
+            TextError::LineTooLong => "line_too_long",
         }
     }
 }
@@ -152,7 +155,15 @@ fn unescape_hash(text: String) -> String {
     }
 }
 
+/// Whether a line of `text` is over [`MAX_LINE_BYTES`].
+pub(crate) fn has_long_line(text: &str) -> bool {
+    text.len() > MAX_LINE_BYTES && text.split(['\n', '\r']).any(|line| line.len() > MAX_LINE_BYTES)
+}
+
 pub(crate) fn read(kind: BlockKind, src: &str) -> Option<TextBlock> {
+    if has_long_line(src) {
+        return None;
+    }
     match kind {
         BlockKind::Paragraph => {
             // The first line's indentation is in the block's source, not in its text.
@@ -329,6 +340,9 @@ pub fn render_text(kind: TextKind, text: &str) -> Result<(String, String), TextE
     let text = &written_end(text);
     if text.contains('\r') {
         return Err(TextError::Unrepresentable);
+    }
+    if has_long_line(text) {
+        return Err(TextError::LineTooLong);
     }
     match kind {
         TextKind::Heading(level) => {

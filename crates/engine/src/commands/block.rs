@@ -1,5 +1,5 @@
 //! `page.get`, `block.insert`, `block.setText`, `block.turnInto`, `block.delete`, `block.indent`,
-//! `block.outdent`, `block.setChecked`, `select.set` and `text.insert`, `text.delete`,
+//! `block.outdent`, `block.move`, `block.setChecked`, `select.set` and `text.insert`, `text.delete`,
 //! `text.splitBlock` (commands.md §3 and §4, US-L1-03 and US-L1-04, ADR 0018 and 0019).
 //!
 //! A page is read as the file says it (ADR 0011); a command changes the blocks it names and the
@@ -16,12 +16,13 @@ use notecraft_model::Id;
 use notecraft_store::digest;
 use serde_json::{Map, Value, json};
 
-use super::page::{invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
+use super::page::{PAGE_FILE_MAX, invalid, keyed_text, read_source, read_text, required_id, rev_of, unreadable};
 use super::page_blocks::{At, Content, DEPTH_MAX, Node, Open, contents, normalize, opening_emoji};
 use super::section::{HEADING_MAX, find, sections};
 use super::tree::{FILE_MAX, LINKS_MAX};
 use crate::address::refused_scheme;
 use crate::blocks::{Armed, PAUSE_MS, STEP_CHARS, Selection, Typing, cluster_end, cluster_start, word_end, word_start};
+use crate::conflicts;
 use crate::ctx::Ctx;
 use crate::error::{CmdError, CmdResult, ErrorCode};
 use crate::linkpath;
@@ -135,6 +136,29 @@ static BLOCK_FIELDS: [Field; 3] = [
         description: "refuse when the page changed since this revision",
     },
 ];
+static MOVE_FIELDS: [Field; 6] = [
+    Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
+    Field { name: "block", kind: Kind::Id, required: true, description: "the block to move, with what is under it" },
+    Field {
+        name: "after",
+        kind: Kind::IdOrNull,
+        required: false,
+        description: "the block it follows, at that block's level; null: first on the page, or first under parent",
+    },
+    Field {
+        name: "parent",
+        kind: Kind::Id,
+        required: false,
+        description: "the list item, quote, callout or toggle to put it under (last, unless after says where)",
+    },
+    Field { name: "delta", kind: Kind::Integer { min: -1, max: 1 }, required: false, description: "one place up (-1) or down (1)" },
+    Field {
+        name: "expectedRev",
+        kind: Kind::String { max_len: 64 },
+        required: false,
+        description: "refuse when the page changed since this revision",
+    },
+];
 static SET_PROPS_FIELDS: [Field; 4] = [
     Field { name: "page", kind: Kind::Id, required: true, description: "the page" },
     Field { name: "block", kind: Kind::Id, required: true, description: "the block" },
@@ -210,6 +234,7 @@ pub(super) fn text_error(e: TextError, field: &str) -> CmdError {
         TextError::LineBreak => "a heading or a title is one line",
         TextError::BlankLine => "a blank line would split this block in two; make a new block instead",
         TextError::ReservedForm => "this text has the form the file keeps for an image, an attachment or an embedded view; it is not text",
+        TextError::LineTooLong => "a line of a block is at most 1 MiB",
         TextError::Unrepresentable => "this text cannot be written as a block: it would read back as something else",
     };
     invalid(field, message).with_detail("reason", e.reason())
@@ -320,12 +345,16 @@ impl<'a> Links<'a> {
 
 fn open_page(ctx: &Ctx<'_>, page: Page, write: bool) -> Result<Open, CmdError> {
     let (text, bytes) = read_text(ctx, &page)?;
+    open_text(ctx, page, write, text, &bytes)
+}
+
+fn open_text(ctx: &Ctx<'_>, page: Page, write: bool, text: String, bytes: &[u8]) -> Result<Open, CmdError> {
     if write && matches!(page.adopted, Some(Adopted::Unreadable(_))) {
         return Err(unreadable(&page));
     }
     let doc = Document::parse(&text);
     let mut nodes = contents(&doc);
-    let ids = block_ids_of(ctx, &page.path, &bytes, nodes.len(), None)?;
+    let ids = block_ids_of(ctx, &page.path, bytes, nodes.len(), None)?;
     for (node, id) in nodes.iter_mut().zip(ids) {
         node.id = id;
     }
@@ -367,22 +396,32 @@ fn stage(ctx: &mut Ctx<'_>, open: &mut Open, field: &str) -> Result<String, CmdE
     normalize(&mut open.nodes);
     // Each turn writes one more of the few blocks next to a deletion plainly, so this ends soon.
     // The first refusal is the one said: it names what the person sees.
-    let body = match open.render(field) {
-        Ok(body) => body,
-        Err(refused) => loop {
-            if !open.write_next_plain() {
-                return Err(refused);
-            }
-            if let Ok(body) = open.render(field) {
-                break body;
-            }
-        },
+    let body = if open.moved.is_empty() {
+        match open.render(field) {
+            Ok(body) => body,
+            Err(refused) => loop {
+                if !open.write_next_plain() {
+                    return Err(refused);
+                }
+                if let Ok(body) = open.render(field) {
+                    break body;
+                }
+            },
+        }
+    } else {
+        if open.needs_placeholder() {
+            let message =
+                "this cannot be done here: a paragraph would be taken for the text of the quote or callout that has none; nothing was changed";
+            return Err(invalid(field, message).with_detail("reason", "unrepresentable"));
+        }
+        open.render_moved(field)?
     };
     let text = final_text(ctx, open, body)?;
     if text != open.text {
         ctx.write(&open.page.path, text.as_bytes());
     }
-    ctx.session().block_ids().borrow_mut().put(&open.page.path, &digest(text.as_bytes()), ids(open));
+    let kept = open.lasting_ids(&text);
+    ctx.session().block_ids().borrow_mut().put(&open.page.path, &digest(text.as_bytes()), kept);
     Ok(rev_of(text.as_bytes()))
 }
 
@@ -399,6 +438,40 @@ fn set_selection(ctx: &Ctx<'_>, page: Id, block: Id, from: usize, to: usize) {
 }
 
 // ---- page.get ----
+
+/// What follows the closing fence of the front matter that opens `text`; all of it when none
+/// closes.
+fn after_fence(text: &str) -> &str {
+    let mut at = 0;
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        at += line.len();
+        if n > 0 && matches!(line.trim_end(), "---" | "...") {
+            return text.get(at..).unwrap_or(text);
+        }
+    }
+    text
+}
+
+/// Of a page over 10 MiB, its first whole lines up to that size: what `page.get` shows of it.
+/// `None` for any other page.
+fn first_part(ctx: &Ctx<'_>, page: &Page) -> Result<Option<String>, CmdError> {
+    let Some(mut bytes) = ctx.peek(&page.path, PAGE_FILE_MAX + 1)?.filter(|b| b.len() > PAGE_FILE_MAX) else { return Ok(None) };
+    bytes.truncate(PAGE_FILE_MAX);
+    if let Some(end) = bytes.iter().rposition(|b| *b == b'\n') {
+        bytes.truncate(end + 1);
+    }
+    // A single long line can be cut inside a character.
+    if let Err(e) = std::str::from_utf8(&bytes)
+        && e.error_len().is_none()
+    {
+        bytes.truncate(e.valid_up_to());
+    }
+    String::from_utf8(bytes).map(Some).map_err(|_| {
+        CmdError::new(ErrorCode::Corrupt, format!("{} is not UTF-8 text", page.path))
+            .with_detail("path", page.path.as_str())
+            .with_detail("reason", "utf8")
+    })
+}
 
 /// The most of one side or copy of a conflict that an error carries, in bytes.
 const SIDE_MAX: usize = 1 << 20;
@@ -546,16 +619,33 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     if wanted && matches!(format, Some("outline" | "source")) {
         return Err(invalid("format", "the outline and the source are of the whole page; ask for them without a section"));
     }
+    let large = first_part(ctx, &page)?;
     let Some(o) = out.as_object_mut() else { return Err(CmdError::internal()) };
+    if large.is_some() {
+        let message = "This page is over 10 MiB: it opens read-only and shows only its first 10 MiB";
+        o.insert("readOnly".to_string(), json!(true));
+        o.insert("truncated".to_string(), json!(true));
+        o.insert("notices".to_string(), json!([{ "code": "page_too_large", "message": message, "path": page.path }]));
+    }
     if format == Some("source") {
         // The file as it is, conflicted or unreadable included: nothing is parsed.
-        let (text, bytes) = read_source(ctx, &page)?;
+        let (text, bytes) = match large {
+            Some(text) => (text.clone(), text.into_bytes()),
+            None => read_source(ctx, &page)?,
+        };
         o.insert("rev".to_string(), json!(rev_of(&bytes)));
         o.insert("markdown".to_string(), json!(text));
         return Ok(out);
     }
+    // Markers may lie past the part that is read.
+    if large.is_some() && ctx.session().files().is_some_and(|f| f.marked(&page.path).unwrap_or(false)) {
+        return Err(conflicts::has_markers(&page.path));
+    }
     let conflicted = page.clone();
-    let open = open_page(ctx, page, false).map_err(|e| with_sides(ctx, &conflicted, e))?;
+    let open = match large {
+        Some(text) => open_text(ctx, page, false, text.clone(), text.as_bytes())?,
+        None => open_page(ctx, page, false).map_err(|e| with_sides(ctx, &conflicted, e))?,
+    };
     o.insert("rev".to_string(), json!(rev_of(open.text.as_bytes())));
     let mut part = None;
     if wanted {
@@ -589,6 +679,8 @@ fn page_get(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         _ => {
             let markdown = match part {
                 Some(r) => open.text.get(r).unwrap_or(""),
+                // A front matter over the limit is not read, and is no part of the body either.
+                None if open.page.unreadable() == Some("oversized") => after_fence(&open.text),
                 None => frontmatter::split_front_matter(&open.text).1,
             };
             o.insert("markdown".to_string(), json!(markdown));
@@ -1001,6 +1093,97 @@ fn outdent(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
         return Err(CmdError::disabled("block.outdent", "already_at_top_level"));
     }
     lift(&mut open, i);
+    Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
+}
+
+/// Where `block.move` puts a block.
+enum Place {
+    Delta(bool),
+    /// `after`: none for first; `parent`: what it goes under.
+    Named {
+        after: bool,
+        first: bool,
+    },
+}
+
+fn move_place(p: &Map<String, Value>) -> Result<Place, CmdError> {
+    let delta = p.get("delta").and_then(Value::as_i64);
+    let named = p.contains_key("after") || p.contains_key("parent");
+    match delta {
+        Some(_) if named => Err(invalid("delta", "give delta, or after and parent, not both")),
+        Some(0) => Err(invalid("delta", "delta is -1 (up) or 1 (down)")),
+        Some(d) => Ok(Place::Delta(d > 0)),
+        None if named => Ok(Place::Named { after: p.get("after").is_some_and(|v| !v.is_null()), first: p.get("after").is_some_and(Value::is_null) }),
+        None => Err(invalid("after", "say where the block goes: after, parent or delta")),
+    }
+}
+
+fn move_block(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
+    let place = move_place(p)?;
+    let mut open = open_param(ctx, p, true)?;
+    let i = open.find(p, "block")?;
+    let end = open.subtree_end(i).min(open.nodes.len());
+    let (depth, content) = open.node(i).map(|n| (n.depth, n.content.clone())).ok_or_else(CmdError::internal)?;
+    let at_depth = |open: &Open, at: usize| open.node(at).map_or(0, |n| n.depth);
+    // The position, among the blocks as they are, it goes before, and its new depth.
+    let (at, new_depth) = match place {
+        Place::Delta(down) => {
+            let edge = |which: &str| invalid("delta", &format!("this block is already the {which} at its level")).with_detail("reason", "atEdge");
+            let at = if down {
+                Some(end).filter(|e| *e < open.nodes.len() && at_depth(&open, *e) == depth).map(|e| open.subtree_end(e))
+            } else {
+                open.previous_sibling(i)
+            };
+            (at.ok_or_else(|| edge(if down { "last" } else { "first" }))?, depth)
+        }
+        Place::Named { after, first } => {
+            let parent = p.get("parent").map(|_| open.find(p, "parent")).transpose()?;
+            let after = if after { Some(open.find(p, "after")?) } else { None };
+            for (field, target) in [("parent", parent), ("after", after)] {
+                if target.is_some_and(|t| (i..end).contains(&t)) {
+                    let message = "a block cannot be moved into itself or into what it holds";
+                    return Err(invalid(field, message).with_detail("reason", "intoItself"));
+                }
+            }
+            let (at, new_depth) = match (after, parent) {
+                (Some(after), Some(parent)) if open.parent(after) != Some(parent) => {
+                    return Err(invalid("after", "this block is not a child of the parent given"));
+                }
+                (Some(after), _) => (open.subtree_end(after), at_depth(&open, after)),
+                (None, Some(parent)) => {
+                    let at = if first { parent + 1 } else { open.subtree_end(parent) };
+                    (at, at_depth(&open, parent).saturating_add(1))
+                }
+                (None, None) => (0, 0),
+            };
+            let holder = parent.or_else(|| after.and_then(|a| open.parent(a)));
+            if holder.and_then(|h| open.node(h)).is_some_and(|h| !h.content.holds(&content)) {
+                let field = if parent.is_some() { "parent" } else { "after" };
+                return Err(invalid(field, "a block there cannot be of this type").with_detail("reason", "notHeld"));
+            }
+            (at, new_depth)
+        }
+    };
+    // Where it already is: nothing to write, and no step to undo.
+    if new_depth == depth && (at == i || at == end) {
+        return Ok(json!({ "rev": rev_of(open.text.as_bytes()) }));
+    }
+    let too_low = open.nodes.iter().take(end).skip(i).any(|n| n.depth.saturating_sub(depth).saturating_add(new_depth) > depth_limit(&n.content));
+    if too_low {
+        return Err(invalid("parent", "blocks cannot nest deeper than 32 levels").with_detail("reason", "tooDeep"));
+    }
+    open.closed_to_paragraphs = open.without_room();
+    let moved: Vec<Node> = open
+        .nodes
+        .drain(i..end)
+        .map(|mut n| {
+            n.depth = n.depth.saturating_sub(depth).saturating_add(new_depth);
+            n
+        })
+        .collect();
+    open.moved = moved.iter().map(|n| n.id).collect();
+    let at = if at >= end { at - moved.len() } else { at };
+    open.nodes.splice(at.min(open.nodes.len())..at.min(open.nodes.len()), moved);
     Ok(json!({ "rev": stage(ctx, &mut open, "block")? }))
 }
 
@@ -1764,7 +1947,7 @@ fn text_set_link(ctx: &mut Ctx<'_>, p: &Map<String, Value>) -> CmdResult {
     apply_inline(ctx, c, &defs, change)
 }
 
-pub(crate) fn specs() -> [CommandSpec; 17] {
+pub(crate) fn specs() -> [CommandSpec; 18] {
     let spec = |id, label, location, shortcut, params, mutates, enabled, run| CommandSpec {
         id,
         label,
@@ -1782,6 +1965,7 @@ pub(crate) fn specs() -> [CommandSpec; 17] {
         spec("block.setProps", "Set block properties", "Block › Properties", None, &SET_PROPS_FIELDS, true, enabled, set_props),
         spec("block.turnInto", "Turn block into", "Block › Turn into", Some("Mod+/"), &TURN_FIELDS, true, enabled, turn_into),
         spec("block.delete", "Delete block", "Block › Delete", None, &BLOCK_FIELDS, true, enabled, delete),
+        spec("block.move", "Move block", "Block › Move", Some("Mod+Shift+Up, Mod+Shift+Down"), &MOVE_FIELDS, true, enabled, move_block),
         spec("block.indent", "Indent block", "Block › Indent", Some("Tab"), &BLOCK_FIELDS, true, enabled, indent),
         spec("block.outdent", "Outdent block", "Block › Outdent", Some("Shift+Tab"), &BLOCK_FIELDS, true, enabled, outdent),
         spec("block.setChecked", "Tick to-do", "Block › Tick to-do", Some("Mod+Enter"), &CHECK_FIELDS, true, enabled, set_checked),

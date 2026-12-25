@@ -10,6 +10,7 @@ use notecraft_store::{Actor, LockError, ReadOnlyReason, WriteLock, digest, is_re
 use serde_json::{Map, Value, json};
 
 use crate::blocks::{Armed, BlockTable, Coalesce, EditState, Selection, Typing};
+use crate::commands::PAGE_FILE_MAX;
 use crate::commands::page::rev_of;
 use crate::conflicts;
 use crate::ctx::{Ctx, Staged, no_workspace};
@@ -85,6 +86,8 @@ pub struct Session {
     due: BTreeMap<String, Due>,
     /// Whether the last open could look at the whole page tree.
     scanned: bool,
+    /// The files not opened because of their names that have been said already.
+    skipped: RefCell<BTreeSet<String>>,
     /// Page files read by the last walk of the tree.
     page_reads: Cell<usize>,
     /// Notices of undo steps dropped by the running command, for its result.
@@ -123,6 +126,7 @@ impl Session {
             feed: Feed::default(),
             due: BTreeMap::new(),
             scanned: false,
+            skipped: RefCell::default(),
             page_reads: Cell::new(0),
             dropped: Vec::new(),
             lock_wait: LOCK_WAIT,
@@ -478,7 +482,10 @@ impl Session {
     /// The conflicted files and the notices of a workspace just opened.
     pub(crate) fn found_at_open(&self) -> (Vec<String>, Vec<Value>) {
         let notices = if self.scanned {
-            workspace::notices_of(Ok(rescan::unreadable(&self.snapshot)))
+            let skipped = self.files.as_deref().map(rescan::unopenable).unwrap_or_default();
+            *self.skipped.borrow_mut() = skipped.iter().cloned().collect();
+            let named = skipped.iter().map(|p| (p.as_str(), rescan::BAD_NAME));
+            workspace::notices_of(Ok(rescan::unreadable(&self.snapshot).chain(named)))
         } else {
             workspace::notices_of(Err::<std::iter::Empty<_>, _>(CmdError::internal()))
         };
@@ -495,6 +502,15 @@ impl Session {
         let (mut found, reads) =
             catch_unwind(AssertUnwindSafe(|| rescan::run(files, &workspace_id, &self.snapshot, &scope, now))).map_err(|_| CmdError::internal())??;
         self.page_reads.set(reads);
+        // A file that appeared with a name that is not opened is said once.
+        let unopened: BTreeSet<String> = rescan::unopenable(files).into_iter().collect();
+        let new: Vec<&String> = unopened.iter().filter(|p| scope.holds(p) && !self.skipped.borrow().contains(*p)).collect();
+        found.notices.extend(workspace::notices_of(Ok(new.iter().map(|p| (p.as_str(), rescan::BAD_NAME)))));
+        {
+            let mut said = self.skipped.borrow_mut();
+            said.retain(|p| !scope.holds(p));
+            said.extend(unopened.iter().filter(|p| scope.holds(p)).cloned());
+        }
         let reloaded: HashSet<String> = found.reloaded().cloned().collect();
         let external: Vec<FileChange> = found.reloaded().map(|p| (p.clone(), self.snapshot.get(p).cloned(), found.now.get(p).cloned())).collect();
         let was = rescan::duplicated(&self.snapshot);
@@ -675,7 +691,16 @@ impl Session {
             Some(t) => self.record_typing(step, t, mid),
             None => self.history.push(step),
         }
+        self.say_trimmed();
         Ok(with_notices(value, std::mem::take(&mut self.dropped)))
+    }
+
+    /// Says, the first time, that old undo steps were dropped (SPEC 5.0.2).
+    fn say_trimmed(&mut self) {
+        if self.history.take_trim_notice() {
+            let message = "Undo history is full (1,000 steps or 256 MiB): the oldest steps are being dropped";
+            self.dropped.push(json!({ "code": "undo_history_trimmed", "message": message }));
+        }
     }
 
     /// Records a typing step: it joins the previous one when `t.merge`; a command that converted
@@ -773,6 +798,7 @@ impl Session {
         if !changes.is_empty() {
             let selection = (snapshot.selection, self.edit.borrow().selection);
             self.history.push(Step { command: "batch".to_string(), actor: actor.clone(), changes, selection, copies: staging.copies });
+            self.say_trimmed();
         }
         let mut results = staging.results;
         let notices = std::mem::take(&mut self.dropped);
@@ -990,10 +1016,30 @@ impl Session {
         }
         self.write_gate()?;
         self.recover_pending(false)?;
+        self.page_size_gate(command, &ops)?;
         let twins = case_twins(&ops);
         let changes = if twins.is_empty() { self.commit_step(command, actor, ops)? } else { self.commit_case_only(command, actor, ops, &twins)? };
         self.publish(actor, &changes);
         Ok(changes)
+    }
+
+    /// No command grows a page past 10 MiB (file-format §10). Undo and redo give back bytes that
+    /// were on disk.
+    fn page_size_gate(&self, command: &str, ops: &[Staged]) -> Result<(), CmdError> {
+        if matches!(command, "edit.undo" | "edit.redo") {
+            return Ok(());
+        }
+        for (path, bytes) in ops {
+            let Some(len) = bytes.as_ref().map(Vec::len).filter(|n| *n > PAGE_FILE_MAX && rescan::is_page_path(path)) else { continue };
+            let before = self.files.as_deref().and_then(|f| f.read(path).ok().flatten()).map_or(0, |b| b.len());
+            if len > before {
+                return Err(CmdError::invalid(None, format!("{path}: the page would be larger than 10 MiB; nothing was changed"))
+                    .with_detail("reason", "pageTooLarge")
+                    .with_detail("limit", PAGE_FILE_MAX as u64)
+                    .with_detail("path", path.as_str()));
+            }
+        }
+        Ok(())
     }
 
     /// Puts the changes of a committed command in the change feed and the snapshot. A file that

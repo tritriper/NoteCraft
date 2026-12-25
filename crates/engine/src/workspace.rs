@@ -15,6 +15,7 @@ use crate::files::DiskFiles;
 use crate::journal::recover;
 use crate::lock::me;
 use crate::registry::Lifecycle;
+use crate::rescan;
 use crate::roots::{Roots, confine};
 use crate::session::Session;
 
@@ -204,6 +205,10 @@ pub(crate) fn notices_of<'a>(unreadable: Result<impl Iterator<Item = (&'a str, &
     };
     let mut all: Vec<Value> = unreadable
         .map(|(path, reason)| {
+            if reason == rescan::BAD_NAME {
+                let message = format!("This is not opened because of its name (a colon, a device name or a trailing dot): {path}");
+                return json!({ "code": "file_skipped", "message": message, "path": path });
+            }
             let message = format!("The metadata of this page could not be read ({reason}): {path}");
             json!({ "code": "front_matter_unreadable", "message": message, "path": path })
         })
@@ -211,7 +216,7 @@ pub(crate) fn notices_of<'a>(unreadable: Result<impl Iterator<Item = (&'a str, &
     if all.len() > NOTICES_MAX {
         let dropped = all.len() - NOTICES_MAX;
         all.truncate(NOTICES_MAX);
-        all.push(json!({ "code": "notices_truncated", "message": "More pages have unreadable metadata than are listed", "count": dropped }));
+        all.push(json!({ "code": "notices_truncated", "message": "More files cannot be read in full than are listed", "count": dropped }));
     }
     all
 }

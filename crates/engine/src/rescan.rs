@@ -14,6 +14,7 @@ use crate::conflicts;
 use crate::error::{CmdError, ErrorCode};
 use crate::files::{EntryKind, Files};
 use crate::pages::{Adopted, CONFLICTED, ROOT, identify, strip_md, unnameable};
+use notecraft_store::FILE_MAX_BYTES;
 
 const MAX_DEPTH: usize = 64;
 const MAX_ENTRIES: usize = 1_000_000;
@@ -49,9 +50,8 @@ impl Seen {
     /// later; 0 when it cannot.
     pub fn of(stamp: Option<String>, path: &str, bytes: Option<&[u8]>, workspace_id: Option<&str>, now_ms: u64) -> Seen {
         let found = bytes.and_then(|b| identify(b.get(..HEAD).unwrap_or(b), path, workspace_id));
-        let modified = stamp.as_deref().and_then(|s| s.rsplit(':').next()).and_then(|n| n.parse::<u128>().ok());
-        // A file that could not be read has no state to keep, and a time of 0 is one not known.
-        let settled = bytes.is_some() && modified.is_some_and(|m| m > 0 && m.saturating_add(SETTLED_NS) < u128::from(now_ms) * 1_000_000);
+        // A file that could not be read has no state to keep.
+        let settled = bytes.is_some() && is_settled(stamp.as_deref(), now_ms);
         let unreadable = match found.as_ref().and_then(|f| f.2) {
             Some(Adopted::Unreadable(reason)) => Some(reason),
             _ => None,
@@ -68,10 +68,41 @@ impl Seen {
         }
     }
 
+    /// Of a file that cannot be read whole, a huge one: what its head says it is, and whether
+    /// it is conflicted, wherever the markers lie.
+    fn unread(files: &dyn Files, stamp: Option<String>, path: &str, workspace_id: Option<&str>, now_ms: u64) -> Seen {
+        // Only for a file too big to be read at all: any other read that failed is tried again.
+        let size = stamp.as_deref().and_then(|s| s.split(':').next()).and_then(|n| n.parse::<u64>().ok());
+        let settled = size.is_some_and(|n| n > FILE_MAX_BYTES) && is_settled(stamp.as_deref(), now_ms);
+        let head = files.read_head(path, HEAD).ok().flatten();
+        let mut seen = Seen::of(stamp, path, None, workspace_id, 0);
+        if let Some((id, meta, adopted)) = head.and_then(|h| identify(&h, path, workspace_id)) {
+            seen.item = Some(id);
+            seen.trashed = meta.trashed.as_deref().is_some_and(frontmatter::is_trashed_value);
+            seen.title = meta.title;
+            seen.unreadable = match adopted {
+                Some(Adopted::Unreadable(reason)) => Some(reason),
+                _ => None,
+            };
+        }
+        // Kept while the size and the time stay, so that a huge file is not read on every walk.
+        match files.marked(path) {
+            Ok(marked) => (seen.marked, seen.settled) = (marked, settled),
+            Err(_) => seen.marked = false,
+        }
+        seen
+    }
+
     /// The bytes decide: a touch or a checkout that only moves the modification time is no change.
     pub(crate) fn same(&self, other: &Seen) -> bool {
         self.rev == other.rev
     }
+}
+
+/// Whether `stamp` is old enough to vouch for the content later; a time of 0 is one not known.
+fn is_settled(stamp: Option<&str>, now_ms: u64) -> bool {
+    let modified = stamp.and_then(|s| s.rsplit(':').next()).and_then(|n| n.parse::<u128>().ok());
+    modified.is_some_and(|m| m > 0 && m.saturating_add(SETTLED_NS) < u128::from(now_ms) * 1_000_000)
 }
 
 /// A file that a command found changed outside: its path and what is there now.
@@ -133,7 +164,10 @@ pub(crate) fn walk_below(
                         None => {
                             reads += 1;
                             let bytes = files.read(&path).ok().flatten();
-                            Seen::of(stamp, &path, bytes.as_deref(), workspace_id, now_ms)
+                            match bytes {
+                                Some(bytes) => Seen::of(stamp, &path, Some(&bytes), workspace_id, now_ms),
+                                None => Seen::unread(files, stamp, &path, workspace_id, now_ms),
+                            }
                         }
                     };
                     out.insert(path, file);
@@ -143,6 +177,36 @@ pub(crate) fn walk_below(
         }
     }
     Ok((out, reads))
+}
+
+/// The reason [`unopenable`] files are reported with.
+pub(crate) const BAD_NAME: &str = "name";
+
+/// The Markdown files and folders of the page tree that are not opened because of their names (a
+/// colon, a Windows device name, a trailing dot). Bounded like the walk; a folder that cannot be
+/// listed adds nothing.
+pub(crate) fn unopenable(files: &dyn Files) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![(ROOT.to_string(), 0)];
+    let mut count = 0usize;
+    while let Some((folder, depth)) = stack.pop() {
+        let entries = files.list(&folder).unwrap_or_default();
+        count += entries.len();
+        if count > MAX_ENTRIES {
+            break;
+        }
+        for e in entries.into_iter().filter(|e| !e.name.starts_with('.')) {
+            let path = format!("{folder}/{}", e.name);
+            match e.kind {
+                EntryKind::Dir if unnameable(&path) => out.push(path),
+                EntryKind::Dir if depth < MAX_DEPTH => stack.push((path, depth + 1)),
+                EntryKind::File if strip_md(&e.name).is_some() && unnameable(&path) => out.push(path),
+                _ => {}
+            }
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The files of the page tree: those of a database folder are rows, not pages.
