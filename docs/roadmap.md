@@ -1,6 +1,6 @@
 # Roadmap detail
 
-> **Last reviewed:** 2026-11-26 · **Last updated:** 2026-11-26 · **Change:** major (milestones re-synced with the behaviour spec, draft 2, gate 1: L1 split into L1a/L1b, L3 is Views, agent processes and the server edition moved to the backlog)
+> **Last reviewed:** 2026-11-26 · **Last updated:** 2026-12-25 · **Change:** minor (M1 and M1.5 closed, spec gate-2.20)
 
 Forward-looking plan. The one-page summary is [`ROADMAP.md`](../ROADMAP.md); what is missing is
 in [`gaps.md`](gaps.md). Milestone M*n* is lot L*n*. Each lot ends with a demo of its exit
@@ -10,8 +10,8 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 | Milestone | Lot | Goal | Depends on | Status |
 |---|---|---|---|---|
 | [M0](#m0--l0-foundations) | L0 | The repository scaffold, the engine (session, undo, command registry), the workspace on disk inside a `.craft` project, stable ids, the CLI, the MCP server, the control channel, an empty window and the web build, all behind `cargo xtask ci`. | — | done |
-| [M1](#m1--l1a-pages-core) | L1a | Pages: folder tree, editor blocks, links and backlinks, search, lossless Markdown, pages through MCP, the application shell and keymap. | L0 | planned |
-| [M1.5](#m15--l1b-pages-robustness-and-finish) | L1b | Survive Git merges, external changes and hostile files; accessibility, themes, welcome screen; MCP notifications. | L1a | planned |
+| [M1](#m1--l1a-pages-core) | L1a | Pages: folder tree, editor blocks, links and backlinks, search, lossless Markdown, pages through MCP, the application shell and keymap. | L0 | done |
+| [M1.5](#m15--l1b-pages-robustness-and-finish) | L1b | Survive Git merges, external changes and hostile files; accessibility, themes, welcome screen; input methods of the control channel. | L1a | done |
 | [M2](#m2--l2-databases) | L2 | Databases as collections of pages with typed properties, the table view, sort, filter, group and saved views, relations, rollups, the formula subset, Git-mergeable storage with a rebuildable cache, databases through MCP. | L1a | planned |
 | [M3](#m3--l3-views) | L3 | Board, list and calendar views for any database; an optional Tasks template and task role; reminders, and the three modes. No agent-specific workflow (owner decision H). | L2 | planned |
 | [M4](#m4--l4-interop) | L4 | Migration in and sharing out. | L3 | planned |
@@ -48,21 +48,21 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 | US-L1-03 | Text blocks: paragraphs and headings | done |
 | US-L1-04 | Lists and to-dos | done |
 | US-L1-05 | Quote, callout, code, divider and toggle blocks | done |
-| US-L1-06 | Images and attachments | planned |
-| US-L1-07 | Slash insertion menu | planned |
-| US-L1-08 | Reorder blocks | planned |
+| US-L1-06 | Images and attachments | done |
+| US-L1-07 | Slash insertion menu | done |
+| US-L1-08 | Reorder blocks | done |
 | US-L1-09 | Page links and backlinks | done |
 | US-L1-10 | Full-text search and quick palette | done |
 | US-L1-11 | Lossless Markdown round trip | done |
 | US-L1-12 | Pages through MCP | done |
 | US-L1-14 | Inline formatting | done |
-| US-L1-15 | Simple tables | planned |
+| US-L1-15 | Simple tables | done |
 | US-L1-16 | Page icon and duplicate (P3) | done |
 | US-L1-20 | Accent- and case-insensitive search | done |
 | US-L1-22 | Source mode for a page | done |
-| US-L1-23 | Copy and paste Markdown and HTML | planned |
+| US-L1-23 | Copy and paste Markdown and HTML | done |
 | US-L1-24 | Application shell | done |
-| US-L1-25 | Keymap as data and shortcut help | planned |
+| US-L1-25 | Keymap as data and shortcut help | done |
 | US-L1-30 | Rename a page's file to match its title | done |
 
 ## M1.5 — L1b: Pages, robustness and finish
@@ -71,15 +71,15 @@ the project tracker; acceptance criteria are in the behaviour spec (`plan/spec/`
 
 | US | Title | Status |
 |---|---|---|
-| US-L1-13 | External changes and conflicted files (safe mode) | done, folder watcher to come |
+| US-L1-13 | External changes and conflicted files (safe mode) | done |
 | US-L1-17 | Adopt foreign Markdown files | done |
-| US-L1-18 | Lazy block ids | planned |
+| US-L1-18 | Lazy block ids | moved to the backlog (US-L5-29) |
 | US-L1-19 | Order keys after merges | done |
-| US-L1-21 | Limits, pathological corpus and reader fuzzing | planned |
-| US-L1-26 | Editor accessibility | planned |
-| US-L1-27 | Light, dark and high-contrast themes | planned |
-| US-L1-28 | Welcome screen, empty states and sample workspace | planned |
-| US-L1-29 | MCP notifications and control-channel events | planned |
+| US-L1-21 | Limits, pathological corpus and reader fuzzing | done |
+| US-L1-26 | Editor accessibility | done |
+| US-L1-27 | Light, dark and high-contrast themes | done |
+| US-L1-28 | Welcome screen, empty states and sample workspace | done |
+| US-L1-29 | Control-channel input methods | done |
 
 ## M2 — L2: Databases
 
