@@ -30,6 +30,8 @@ pub const UI_BLOCK_MENU: &str = "ui.blockMenu";
 pub const UI_SLASH_MENU: &str = "ui.slashMenu";
 /// Asks for an image or a file to add after the block at the caret.
 pub const UI_ADD_FILE: &str = "ui.addFile";
+/// Sets the theme.
+pub const UI_SET_THEME: &str = "ui.setTheme";
 /// Shows every keyboard shortcut.
 pub const UI_SHORTCUTS: &str = "ui.shortcuts";
 /// Makes the sample workspace in a folder the person picks, and opens it.
@@ -52,6 +54,13 @@ static PALETTE_FIELDS: [Field; 1] = [Field {
     kind: Kind::Enum(&["pages", "commands"]),
     required: false,
     description: "pages (default): open a page by title; commands: run a command",
+}];
+
+static THEME_FIELDS: [Field; 1] = [Field {
+    name: "theme",
+    kind: Kind::Enum(&["light", "dark", "highContrast", "system"]),
+    required: true,
+    description: "system: light or dark as the system is; highContrast: stronger contrast, light or dark as the system is",
 }];
 
 static SOURCE_MODE_FIELDS: [Field; 3] = [
@@ -102,7 +111,7 @@ fn only_in_the_window(_: &mut Ctx<'_>, _: &Map<String, Value>) -> CmdResult {
     Err(CmdError::new(ErrorCode::Disabled, "this command runs only in the app window").with_detail("reason", "headless"))
 }
 
-fn specs() -> [CommandSpec; 19] {
+fn specs() -> [CommandSpec; 20] {
     let spec = |id, label, params| CommandSpec {
         id,
         label,
@@ -128,6 +137,7 @@ fn specs() -> [CommandSpec; 19] {
         CommandSpec { shortcut: Some("Mod+Shift+Enter"), ..spec(UI_BLOCK_MENU, "Block options", ParamsSchema::NONE) },
         spec(UI_SLASH_MENU, "Insert a block", ParamsSchema::NONE),
         spec(UI_ADD_FILE, "Add an image or a file…", ParamsSchema(&ADD_FILE_FIELDS)),
+        spec(UI_SET_THEME, "Set the theme", ParamsSchema(&THEME_FIELDS)),
         CommandSpec { shortcut: Some("F1"), ..spec(UI_SHORTCUTS, "Keyboard shortcuts", ParamsSchema::NONE) },
         spec(UI_TRASH, "Open trash", ParamsSchema(&TRASH_FIELDS)),
         spec(UI_CONFLICTS, "Show conflicts", ParamsSchema(&CONFLICTS_FIELDS)),

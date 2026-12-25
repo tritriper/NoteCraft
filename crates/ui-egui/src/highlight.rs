@@ -1444,7 +1444,7 @@ pub(crate) fn coloured(app: &NotecraftApp, ui: &Ui, block: Option<&Block>, origi
             let [r, g, b, _] = app.colour(t, Color32::GRAY).to_array();
             Rgba::rgb(r, g, b)
         },
-        Contrast::Standard,
+        app.contrast(),
     );
     // Only the rows in sight get their colours, so that a key in a long block stays quick.
     let top = origin.y;

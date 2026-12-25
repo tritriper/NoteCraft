@@ -32,6 +32,9 @@ notify = { workspace = true }
 # The system's file dialogs, which do not build for the web.
 craft-dialogs = { workspace = true }
 arboard = { workspace = true }
+# The person's choices for this app, in the platform's settings folder.
+craft-settings = { workspace = true }
+serde = { workspace = true }
 craft-host = { workspace = true }
 
 [dev-dependencies]

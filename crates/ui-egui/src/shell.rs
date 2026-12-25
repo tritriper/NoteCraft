@@ -282,7 +282,7 @@ impl NotecraftApp {
         let drop_ok = dragging.is_some_and(|d| resp.hovered() && self.may_drop(d, &row.id));
         let drop_refused = dragging.is_some_and(|d| resp.hovered() && !self.may_drop(d, &row.id));
         if drop_ok {
-            p.rect_filled(rect, m.radius, self.colour(C::AccentSoft, ui.visuals().selection.bg_fill));
+            p.rect_filled(rect, m.radius, self.colour(C::StateSelected, ui.visuals().selection.bg_fill));
             p.rect_stroke(
                 rect,
                 m.radius,

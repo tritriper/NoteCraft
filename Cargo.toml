@@ -28,6 +28,7 @@ notecraft-ui-egui = { path = "crates/ui-egui" }
 
 # external (tooling, the engine and the store)
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 sha2 = { version = "0.10", default-features = false }
 # Which addresses a link may hand to the system (SPEC §5.1.5); the parser the launcher itself uses.
@@ -41,6 +42,7 @@ craft-format = { git = "https://github.com/storytold/craft-libs", rev = "110d4a7
 craft-theme = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-png = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-keymap = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
+craft-settings = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-dialogs = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-html = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }
 craft-host = { git = "https://github.com/storytold/craft-libs", rev = "110d4a794a899a562293a6e16c5645d908753da5", version = "=0.1.0" }

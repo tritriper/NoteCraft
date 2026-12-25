@@ -138,6 +138,7 @@ pub fn run_desktop_with(options: DesktopOptions) -> Result<(), UiError> {
         app.set_folder_watcher(Box::new(crate::watch::disk_watcher));
         app.set_file_help(true, Box::new(open_with_system));
         app.set_clipboard(Box::new(SystemClipboard(None)));
+        app.set_prefs(crate::prefs::open(craft_settings::Location::Auto));
     }
     if let Some(root) = options.write_root {
         app = app.with_write_root(root);

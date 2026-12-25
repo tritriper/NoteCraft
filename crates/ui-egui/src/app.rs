@@ -6,8 +6,8 @@
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use craft_theme::{Appearance, ColorToken, Contrast, Mode, SUITE_DEFAULT, Size, TextSize, Tokens, builtins, resolve};
-use egui::{Color32, Ui};
+use craft_theme::Tokens;
+use egui::Ui;
 use notecraft_engine::{Actor, CmdError, CmdResult, ErrorCode, IndexStatus, Registry, Session};
 use serde_json::{Value, json};
 
@@ -17,7 +17,8 @@ use crate::capture;
 use crate::clipboard::RichClipboard;
 use crate::commands::{
     UI_ADD_FILE, UI_BLOCK_MENU, UI_CONFLICTS, UI_CREATE_WORKSPACE, UI_FOCUS_NEXT, UI_FOCUS_PREVIOUS, UI_INSPECT, UI_LINK_MENU, UI_OPEN_PAGE,
-    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SHORTCUTS, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE, UI_TOGGLE_BLOCK, UI_TRASH,
+    UI_OPEN_SAMPLE, UI_OPEN_WORKSPACE, UI_PALETTE, UI_SCREENSHOT, UI_SET_THEME, UI_SHORTCUTS, UI_SIDEBAR, UI_SLASH_MENU, UI_SOURCE_MODE,
+    UI_TOGGLE_BLOCK, UI_TRASH,
 };
 use crate::conflicts::{Conflict, Conflicted, RESCAN};
 use crate::editor::{Block, EditorState};
@@ -28,6 +29,7 @@ use crate::pictures::Pictures;
 use crate::shell::ShellLayout;
 use crate::shortcut;
 use crate::source::Source;
+use crate::theme::{KeepTheme, ThemeChoice};
 use crate::tree::{DEPTH, Tree};
 use crate::watch::FolderWatcher;
 
@@ -107,8 +109,11 @@ pub(crate) enum Confirm {
 pub struct NotecraftApp {
     pub(crate) registry: Registry,
     pub(crate) session: Session,
-    dark: bool,
-    tokens: Option<Tokens>,
+    pub(crate) dark: bool,
+    pub(crate) theme: ThemeChoice,
+    pub(crate) keep_theme: Option<KeepTheme>,
+    pub(crate) marks: crate::theme::Marks,
+    pub(crate) tokens: Option<Tokens>,
     pub(crate) metrics: Metrics,
     last_command: Option<&'static str>,
     pub(crate) status: String,
@@ -167,6 +172,9 @@ impl NotecraftApp {
             registry,
             session,
             dark: false,
+            theme: ThemeChoice::System,
+            keep_theme: None,
+            marks: crate::theme::Marks::default(),
             tokens: None,
             metrics: Metrics::FALLBACK,
             last_command: None,
@@ -228,36 +236,6 @@ impl NotecraftApp {
         &self.session
     }
 
-    pub fn set_dark(&mut self, dark: bool) {
-        self.dark = dark;
-        self.resolve_theme();
-    }
-
-    fn resolve_theme(&mut self) {
-        let theme = builtins().iter().find(|t| t.id.as_str() == SUITE_DEFAULT).or_else(|| builtins().first());
-        let appearance = Appearance {
-            mode: if self.dark { Mode::Dark } else { Mode::Light },
-            contrast: Contrast::Standard,
-            size: Size::Compact,
-            text_size: TextSize::Small,
-            reduced_motion: false,
-        };
-        self.tokens = theme.map(|t| resolve(t, appearance, None).tokens);
-        self.metrics = self.tokens.as_ref().map_or(Metrics::FALLBACK, Metrics::from_tokens);
-    }
-
-    pub(crate) fn colour(&self, token: ColorToken, fallback: Color32) -> Color32 {
-        self.tokens.as_ref().map_or(fallback, |t| {
-            let [r, g, b, a] = t.color(token).0;
-            Color32::from_rgba_unmultiplied(r, g, b, a)
-        })
-    }
-
-    /// The window's background colour (the theme's `surface.background`).
-    pub fn background(&self) -> Color32 {
-        self.colour(ColorToken::SurfaceBackground, if self.dark { Color32::BLACK } else { Color32::WHITE })
-    }
-
     /// The last command the window ran.
     pub fn last_command(&self) -> Option<&'static str> {
         self.last_command
@@ -287,7 +265,7 @@ impl NotecraftApp {
                 UI_OPEN_PAGE => self.registry.get("page.get").is_some(),
                 UI_ADD_FILE | UI_OPEN_WORKSPACE | UI_CREATE_WORKSPACE | UI_OPEN_SAMPLE => self.file_help.dialogs,
                 UI_SCREENSHOT | UI_INSPECT | UI_LINK_MENU | UI_TOGGLE_BLOCK | UI_BLOCK_MENU | UI_SLASH_MENU | UI_SIDEBAR | UI_PALETTE | UI_TRASH
-                | UI_CONFLICTS | UI_SHORTCUTS | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
+                | UI_CONFLICTS | UI_SHORTCUTS | UI_SET_THEME | UI_FOCUS_NEXT | UI_FOCUS_PREVIOUS => true,
                 UI_SOURCE_MODE => self.registry.get("page.get").is_some() && self.registry.get("page.setMarkdown").is_some(),
                 _ => false,
             }
@@ -306,37 +284,6 @@ impl NotecraftApp {
         } else if let Some(kept) = self.kept_pictures.take() {
             self.pictures = kept;
         }
-    }
-
-    fn apply_theme(&self, ctx: &egui::Context) {
-        let key = egui::Id::unique("notecraft-theme");
-        if ctx.data(|d| d.get_temp::<bool>(key)) == Some(self.dark) {
-            return;
-        }
-        let m = self.metrics;
-        let mut visuals = if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-        visuals.panel_fill = self.background();
-        visuals.window_fill = self.colour(ColorToken::SurfacePanel, visuals.window_fill);
-        visuals.override_text_color = Some(self.colour(ColorToken::TextNormal, visuals.text_color()));
-        visuals.widgets.inactive.weak_bg_fill = self.colour(ColorToken::SurfaceControl, visuals.widgets.inactive.weak_bg_fill);
-        visuals.widgets.inactive.bg_fill = visuals.widgets.inactive.weak_bg_fill;
-        // A control is told apart by its edge, not by colour alone (rule 21).
-        visuals.widgets.inactive.bg_stroke.color = self.colour(ColorToken::LineControlEdge, visuals.widgets.inactive.bg_stroke.color);
-        visuals.widgets.inactive.bg_stroke.width = m.stroke_thin;
-        visuals.widgets.hovered.bg_stroke.color = self.colour(ColorToken::LineFocus, visuals.widgets.hovered.bg_stroke.color);
-        visuals.selection.bg_fill = self.colour(ColorToken::AccentSolid, visuals.selection.bg_fill);
-        visuals.selection.stroke.color = self.colour(ColorToken::AccentBorder, visuals.selection.stroke.color);
-        ctx.set_visuals(visuals);
-        ctx.global_style_mut(|s| {
-            s.spacing.item_spacing = egui::vec2(m.gap, m.gap);
-            s.spacing.button_padding = egui::vec2(m.pad, m.gap / 2.0);
-            s.spacing.interact_size.y = m.control_height;
-            s.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(m.body_size));
-            s.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(m.body_size));
-            s.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(m.heading_size));
-            s.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(m.caption_size));
-        });
-        ctx.data_mut(|d| d.insert_temp(key, self.dark));
     }
 
     /// Draws the window: the empty state without a workspace, else the shell.
@@ -652,6 +599,7 @@ impl NotecraftApp {
                     Err(CmdError::new(ErrorCode::Disabled, tr("Files cannot be chosen from here.")).with_detail("reason", "no_dialog"))
                 }
             }
+            UI_SET_THEME => self.choose_theme(params),
             UI_SHORTCUTS => {
                 self.open_shortcuts();
                 Ok(json!({ "open": true }))
