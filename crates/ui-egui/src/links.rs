@@ -187,7 +187,7 @@ fn visible(text: &str) -> String {
 /// The question asked before an address of another scheme opens.
 #[derive(Debug)]
 pub(crate) struct Ask {
-    block: String,
+    pub(crate) block: String,
     url: String,
     /// The block's text when it was asked.
     text: String,
@@ -204,7 +204,7 @@ enum Gone {
 /// The menu of one link.
 #[derive(Debug)]
 pub(crate) struct Menu {
-    block: String,
+    pub(crate) block: String,
     /// A character inside the link.
     at: usize,
     dest: String,
@@ -225,7 +225,7 @@ enum Purpose {
 /// The page picker under a block (SPEC §5.1.5).
 #[derive(Debug)]
 pub(crate) struct Picker {
-    block: String,
+    pub(crate) block: String,
     purpose: Purpose,
     /// The block's text when the picker opened: its offsets mean nothing in another.
     text: String,

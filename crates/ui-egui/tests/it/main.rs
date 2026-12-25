@@ -8,6 +8,7 @@ mod inline;
 mod limits;
 mod links;
 mod lists;
+mod long;
 mod parity;
 mod rename_file;
 mod reorder;

@@ -84,9 +84,9 @@ pub(crate) struct OpenPage {
 }
 
 pub(crate) enum Body {
-    Blocks(Vec<Block>),
+    Blocks(std::sync::Arc<Vec<Block>>),
     /// The first part of a page over the size limit: read-only, with a notice (US-L1-21).
-    Cut(Vec<Block>),
+    Cut(std::sync::Arc<Vec<Block>>),
     /// Why the text is not shown (rule 15).
     Missing(String),
     /// A conflicted page: read-only, with a notice (US-L1-13).

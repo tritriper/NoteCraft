@@ -135,6 +135,12 @@ pub(crate) struct Block {
     pub(crate) rect: egui::Rect,
 }
 
+impl Block {
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+}
+
 /// The editor's blocks as assistive technology sees them, top to bottom.
 pub(crate) fn blocks(h: &H) -> Vec<Block> {
     let mut out: Vec<Block> = [Role::Paragraph, Role::Heading, Role::Code]

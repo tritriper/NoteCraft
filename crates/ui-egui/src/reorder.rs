@@ -127,6 +127,11 @@ impl NotecraftApp {
         chord(&declared, key, mods)
     }
 
+    /// Whether the block `id` is being dragged.
+    pub(crate) fn is_dragged(&self, id: &str) -> bool {
+        self.editor.drag.as_ref().is_some_and(|d| d.block == id)
+    }
+
     /// Why the open page's blocks cannot be moved, when they cannot.
     fn no_move(&self) -> Option<&'static str> {
         let page = self.page.as_ref()?;
