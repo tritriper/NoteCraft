@@ -8,6 +8,7 @@ use notecraft_store::RelPath;
 use serde_json::{Value, json};
 
 use crate::pages::ROOT;
+use crate::pages::{strip_md, unnameable};
 use crate::session::Session;
 
 /// How long the folder has to be quiet before what changed is read.
@@ -82,6 +83,9 @@ impl Watching {
         for path in batch.paths {
             if path == ROOT {
                 (self.lost, arrived) = (true, true);
+            } else if unopened(&path) {
+                // The scopes of a rescan cannot name it: the whole tree is looked at.
+                (self.lost, arrived) = (true, true);
             } else if watched(&path) {
                 arrived = true;
                 if self.paths.len() < PATHS_MAX {
@@ -117,6 +121,12 @@ impl Watching {
 }
 
 /// A path `workspace.rescan` accepts, under `pages/`, with no dot file or dot folder in it.
+/// A Markdown file of the page tree that is not opened because of its name. No file has a NUL.
+fn unopened(path: &str) -> bool {
+    let mut parts = path.split('/');
+    parts.next() == Some(ROOT) && parts.all(|p| !p.starts_with('.')) && !path.contains('\0') && strip_md(path).is_some() && unnameable(path)
+}
+
 fn watched(path: &str) -> bool {
     let mut parts = path.split('/');
     parts.next() == Some(ROOT) && parts.all(|p| !p.starts_with('.')) && RelPath::parse(path).is_ok()

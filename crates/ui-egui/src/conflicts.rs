@@ -88,13 +88,20 @@ impl NotecraftApp {
             }
         };
         let any = |key: &str| found.get(key).and_then(Value::as_array).is_some_and(|a| !a.is_empty());
-        // Nothing changed: nothing on screen moves.
+        let notices: Vec<&Value> = found.get("notices").and_then(Value::as_array).into_iter().flatten().collect();
+        // Nothing changed: nothing on screen moves. A file that appeared and is not opened is no
+        // change of a page, and is said all the same.
         if !["changed", "added", "removed"].into_iter().any(any) {
+            let skipped: Vec<&str> = notices.iter().filter(|n| text(n, "code") == "file_skipped").map(|n| text(n, "message")).collect();
+            if !skipped.is_empty() {
+                self.notices += skipped.len();
+                self.status = skipped.join(". ");
+            }
             return result;
         }
-        let notices: Vec<&Value> = found.get("notices").and_then(Value::as_array).into_iter().flatten().collect();
         self.notices += notices.len();
-        let cleared: Vec<&str> = notices.iter().filter(|n| text(n, "code") == "undo_history_cleared").map(|n| text(n, "message")).collect();
+        let cleared: Vec<&str> =
+            notices.iter().filter(|n| matches!(text(n, "code"), "undo_history_cleared" | "file_skipped")).map(|n| text(n, "message")).collect();
         let said = if cleared.is_empty() { tr("Files changed outside NoteCraft were read again").to_owned() } else { cleared.join(". ") };
         self.refresh();
         if let Some(kept) = kept {
