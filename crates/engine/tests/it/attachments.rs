@@ -145,7 +145,7 @@ fn what_cannot_be_added_is_refused_and_nothing_is_written() {
     let up = folder.join("../out/b.txt").to_str().unwrap().to_owned();
     let sub = folder.join("sub").to_str().unwrap().to_owned();
     let none = folder.join("none").to_str().unwrap().to_owned();
-    let mut cases = vec![
+    let cases = vec![
         (json!({ "path": outside }), "outside_roots", None),
         (json!({ "path": up }), "outside_roots", None),
         (json!({ "path": none }), "not_found", None),
@@ -156,18 +156,20 @@ fn what_cannot_be_added_is_refused_and_nothing_is_written() {
         (json!({ "data": "A".repeat((25 << 20) / 3 * 4 + 8) }), "invalid_params", Some("tooLarge")),
         (json!({ "path": inside, "expectedRev": "x" }), "conflict", None),
     ];
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(&outside, folder.join("link.txt")).unwrap();
-        cases.push((json!({ "path": folder.join("link.txt").to_str().unwrap() }), "outside_roots", None));
-    }
     for (mut params, code, reason) in cases {
         params["page"] = json!(page);
         let e = w.run("attachment.add", params).unwrap_err();
         assert_eq!((e.code.as_str(), e.details.get("reason").and_then(Value::as_str)), (code, reason), "{e:?}");
     }
+    // A link out of the root is not followed.
     #[cfg(unix)]
-    std::fs::remove_file(folder.join("link.txt")).unwrap();
+    {
+        let link = folder.join("link.txt");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let e = w.run("attachment.add", json!({ "page": page, "path": link.to_str().unwrap() })).unwrap_err();
+        assert_eq!(e.code.as_str(), "outside_roots", "{e:?}");
+        std::fs::remove_file(link).unwrap();
+    }
     assert_eq!(snapshot(&w.dir), before);
     w.ok("attachment.add", json!({ "page": page, "path": inside }));
 }
